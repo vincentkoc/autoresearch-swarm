@@ -557,6 +557,16 @@ class SQLiteStore:
                 self._finish(db, row, result, spec["max_attempts"])
             return len(rows)
 
+    def trial_fidelities(self, campaign_id: str) -> dict[str, float]:
+        """Read the admitted IDs and fidelities from one queue snapshot."""
+        with connection(self.path) as db:
+            return dict(
+                db.execute(
+                    "SELECT trial_id, fidelity FROM swarm_trials WHERE campaign_id=?",
+                    (campaign_id,),
+                )
+            )
+
     def trials(self, campaign_id: str) -> list[Trial]:
         with connection(self.path) as db:
             return [

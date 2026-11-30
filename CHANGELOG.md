@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Calibrated CUDA benchmarks reject an incompatible static local worker before
+  calibration or dispatch. Capped SQLite campaigns read trial IDs and fidelities
+  to check remaining work without decoding candidate payloads on each poll.
+
 - Add a bounded single-GPU nanoGPT campaign and a reproducible Qwen inference
   benchmark with held-out measurements on RTX Spark. Batch nanoGPT minibatch
   index transfers while preserving the seeded training and evaluation results.

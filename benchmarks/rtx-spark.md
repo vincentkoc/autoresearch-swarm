@@ -24,7 +24,9 @@ done
 ~~~
 
 Use one GPU job at a time. The YAML binds the local backend to `cuda:0` and
-passes `--device cuda` to the workload. An initial configuration omitted the
+passes `--device cuda` to the workload. The calibrated benchmark rejects a
+static local CPU or MPS worker binding before it spends a calibration look or
+submits a CUDA trial. An initial configuration omitted the
 backend binding. All six child attempts failed with CUDA masked. The corrected
 campaign used a new identity and preserved the failed queue. It completed six
 of six attempts, lost zero, and stopped at 72 search-work units. It selected

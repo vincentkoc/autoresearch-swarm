@@ -150,10 +150,23 @@ async def test_search_work_fills_residual_after_a_full_refit_and_survives_resume
     )
     assert store.submit(initial)
 
+    class ResumeStore(SQLiteStore):
+        history_reads = 0
+
+        def trials(self, campaign_id: str) -> list[Trial]:
+            self.history_reads += 1
+            return super().trials(campaign_id)
+
     async def resume() -> RunSummary:
-        reopened = SQLiteStore(path)
+        reopened = ResumeStore(path)
         backend = Backend()
-        return await SwarmLoop(spec, reopened, backend, WorkerLoop(reopened, backend, "cpu")).run()
+        loop = SwarmLoop(spec, reopened, backend, WorkerLoop(reopened, backend, "cpu"))
+        summary = await loop.run()
+        assert reopened.history_reads <= 1
+        assert reopened.trial_fidelities(spec.campaign_id) == {
+            t.trial_id: t.fidelity for t in store.trials(spec.campaign_id)
+        }
+        return summary
 
     summary = await resume()
     assert summary.reason == "search_work_limit"
