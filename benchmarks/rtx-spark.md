@@ -34,6 +34,14 @@ Adam at constant learning rate 0.02 with confirmed loss **2.029916**. Its best s
 queue and matching panel study together for resume. Use a new study when the
 scorer or protocol changes.
 
+A fresh run at `d67cb4e` completed in 30.96 s with the same six attempts and
+confirmed loss of 2.029916. The 23 device-wide samples from `nvidia-smi`
+peaked at 7% utilization and 832 MiB used. One-second sampling can miss short
+training bursts. A second CLI process resumed the same queue and study. The
+journal stayed at 40 events, with 18 calibration looks, six search looks, 18
+selection looks and three confirmations. Before the selection checkpoint,
+resuming consumed six additional selection looks.
+
 ### Bounded queue polling
 
 On this ARM64 WSL2 worker, the median SQLite budget refresh fell from 0.129 to
