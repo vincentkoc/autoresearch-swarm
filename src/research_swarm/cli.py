@@ -12,10 +12,10 @@ from typing import Any, TextIO
 import httpx
 
 from research_swarm.client import ResearchClient
-from research_swarm.domain.canonical import canonical_bytes, record_digest, strict_json_loads
-from research_swarm.domain.errors import ErrorCode, ResearchError
-from research_swarm.state.private_files import read_private
-from research_swarm.swarm.reader import CampaignReader
+from research_swarm.swarm.canonical import canonical_bytes, record_digest, strict_json_loads
+from research_swarm.swarm.errors import ErrorCode, ResearchError
+from research_swarm.swarm.private_files import read_private
+from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.store import LegacyDatabaseError
 
 
@@ -58,9 +58,9 @@ def parser() -> argparse.ArgumentParser:
     remote_worker.add_argument("spec", type=Path)
     remote_worker.add_argument("--worker-id", required=True)
     remote_worker.add_argument("--once", action="store_true", help="Attempt one claim and exit")
-    from research_swarm.swarm import advice
+    from research_swarm.swarm.agents import add_arguments
 
-    advice.add_arguments(swarm_commands.add_parser("advise", help="Request campaign advice"))
+    add_arguments(swarm_commands.add_parser("advise", help="Request campaign advice"))
     commands.add_parser("init", help="Initialize a private campaign database")
     serve = commands.add_parser("serve", help="Serve the authenticated control API")
     serve.add_argument("--host", default="127.0.0.1")
@@ -185,8 +185,8 @@ def _read_json_object(path: Path, *, limit: int) -> dict[str, Any]:
 
 
 def _plot_reports(reports: list[dict[str, Any]], args: argparse.Namespace) -> dict[str, Any]:
-    from research_swarm.control.report_plot import render_hill_climb_svg
-    from research_swarm.domain.experiments import MetricDefinition
+    from research_swarm.swarm.records import MetricDefinition
+    from research_swarm.swarm.report.plot import render_hill_climb_svg
 
     snapshots = []
     for report in reports:
@@ -205,7 +205,7 @@ def _plot_reports(reports: list[dict[str, Any]], args: argparse.Namespace) -> di
     renderer = render_hill_climb_svg
     output_format = "svg"
     if args.report_action == "view":
-        from research_swarm.control.report_view import render_report_html
+        from research_swarm.swarm.report.view import render_report_html
 
         renderer = render_report_html
         output_format = "html"
@@ -226,7 +226,7 @@ def _plot_reports(reports: list[dict[str, Any]], args: argparse.Namespace) -> di
 
 
 def _database(args: argparse.Namespace) -> Path:
-    from research_swarm.state.private_files import campaign_database, default_state_directory
+    from research_swarm.swarm.private_files import campaign_database, default_state_directory
 
     if args.db is not None:
         if args.state_dir is not None:
@@ -315,8 +315,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 0
         if args.action == "campaign" and args.campaign_action == "gc":
-            from research_swarm.state.private_files import default_state_directory
             from research_swarm.swarm.campaign_gc import collect
+            from research_swarm.swarm.private_files import default_state_directory
 
             if args.controller or args.token_file:
                 raise ValueError("campaign gc operates on the local resource inventory")
@@ -324,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit_json(result)
             return code
         if args.action == "swarm" and args.swarm_action == "advise":
-            from research_swarm.swarm.advice import advise
+            from research_swarm.swarm.agents import advise
 
             if args.controller or args.token_file:
                 raise ValueError("Campaign advice reads a local campaign database")
@@ -359,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.controller or args.token_file or (args.db and args.state_dir):
                 raise ValueError("Choose a local swarm database with --db or --state-dir")
-            from research_swarm.state.private_files import campaign_database
+            from research_swarm.swarm.private_files import campaign_database
 
             database = args.db or campaign_database(
                 args.state_dir or args.spec.parent, project_directory=args.state_dir is None
@@ -403,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit_json(_plot_reports([snapshot], args))
             return 0
         if args.action == "report":
-            from research_swarm.control.report_plot import MAX_RUNS
+            from research_swarm.swarm.report.plot import MAX_RUNS
 
             if args.campaign or not all(
                 (args.metric, args.unit, args.direction, args.comparison_digest)
@@ -431,11 +431,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     "Reactive tools grant one local session, not controller credentials"
                 )
-            from research_swarm.reactive.client import DecisionClient
+            from research_swarm.swarm.reactive.client import DecisionClient
 
             decisions = DecisionClient(args.session)
             if args.reactive_action == "mcp":
-                from research_swarm.reactive.mcp import make_reactive_mcp
+                from research_swarm.swarm.reactive.mcp import make_reactive_mcp
 
                 make_reactive_mcp(decisions).run(transport="stdio")
                 return 0
@@ -451,8 +451,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     "Engine registration is a local operation without controller state"
                 )
-            from research_swarm.engines import ENGINE_DEFINITIONS, probe_engine
-            from research_swarm.engines.registration import (
+            from research_swarm.swarm.engines import ENGINE_DEFINITIONS, probe_engine
+            from research_swarm.swarm.engines.registration import (
                 ExecutionPolicy,
                 read_registration,
                 register_environment,
@@ -494,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit_json(result)
             return 0
         if args.action == "init":
-            from research_swarm.state.private_files import (
+            from research_swarm.swarm.private_files import (
                 campaign_database,
                 default_state_directory,
                 private_state_directory,

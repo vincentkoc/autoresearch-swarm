@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from research_swarm.swarm.workers.contracts import NativeOutcome
 from research_swarm.workers.contracts import NativeCommand, NativeIdentity
 from research_swarm.workers.supervision import base_environment, run_native
 
@@ -48,6 +50,8 @@ def test_start_barrier_precedes_project_execution_and_preserves_arguments(tmp_pa
         update={"argv": (*invocation.argv, "two words", 'a"b', "猫")}
     )
     outcome = run_native(invocation, tmp_path / "output", on_held=held)
+    assert isinstance(outcome, NativeOutcome)
+    assert NativeOutcome.model_validate_json(outcome.model_dump_json()) == outcome
     assert outcome.reason == "exited"
     assert outcome.exit_code == 0 and outcome.closure.scope_closed
     assert outcome.closure.identity == received[0]
@@ -79,6 +83,32 @@ def test_failed_journal_callback_closes_held_native_scope(tmp_path: Path) -> Non
     assert outcome.reason == "supervisor_error"
     assert outcome.released_at is None and outcome.closure.scope_closed
     require_closed(outcome.closure.identity.pid)
+
+
+@pytest.mark.parametrize(
+    "interruption", [KeyboardInterrupt(), SystemExit(23), asyncio.CancelledError()]
+)
+def test_control_exception_propagates_after_native_cleanup(
+    tmp_path: Path, interruption: BaseException
+):
+    identities: list[NativeIdentity] = []
+
+    def held(identity: NativeIdentity) -> bool:
+        identities.append(identity)
+        return True
+
+    def interrupted(_: str) -> None:
+        raise interruption
+
+    with pytest.raises(type(interruption)) as caught:
+        run_native(
+            command(tmp_path, "import time; time.sleep(15)"),
+            tmp_path / "out",
+            on_held=held,
+            on_released=interrupted,
+        )
+    assert caught.value is interruption
+    require_closed(identities[0].pid)
 
 
 def test_both_output_streams_drain_after_retention_is_full(tmp_path: Path) -> None:
