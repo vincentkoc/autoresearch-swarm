@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add a bounded single-GPU nanoGPT campaign and a reproducible Qwen inference
+  benchmark with held-out measurements on RTX Spark. Batch nanoGPT minibatch
+  index transfers while preserving the seeded training and evaluation results.
+
 - Campaigns can set `full_fidelity_work` and `max_search_work` with `max_attempts: 1`
   to cap search work across rungs. Each admitted trial reserves the rounded-up
   cost of a fresh fit, including the initial recipe and promotions. Queued and

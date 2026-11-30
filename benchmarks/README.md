@@ -83,3 +83,8 @@ The `confirmed_score` field reads the selected recipe's stored measurement.
 [Confirmatory comparison protocol](protocol-v2.md)
 
 [Campaign CLI comparison on fresh v1 panels](../docs/search-quality.md)
+
+## Single-GPU CUDA qualification
+
+Run the bounded nanoGPT campaign or reproduce the Qwen GGUF inference comparison
+on one CUDA device. [RTX Spark measurements and commands](rtx-spark.md)
