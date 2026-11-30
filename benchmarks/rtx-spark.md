@@ -34,6 +34,15 @@ Adam at constant learning rate 0.02 with confirmed loss **2.029916**. Its best s
 queue and matching panel study together for resume. Use a new study when the
 scorer or protocol changes.
 
+### Bounded queue polling
+
+On this ARM64 WSL2 worker, the median SQLite budget refresh fell from 0.129 to
+0.096 ms for six admitted trials and from 4.841 to 0.632 ms for 1,000. Each
+trial had a 1 KiB text payload. The comparison used one warm database per size,
+31 alternating pairs, fidelities cycling through 0.33, 0.5 and 1.0, and 12 work
+units per full fit. Both paths returned the same trial IDs and reserved 44 and
+7,330 work units respectively. These timings cover one scheduler poll.
+
 ### Qwen inference
 
 Use the existing Qwen3 4B Instruct 2507 Q4_K_M GGUF. The runner checks its

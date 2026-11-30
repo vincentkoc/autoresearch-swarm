@@ -280,6 +280,28 @@ class SQLiteStore:
                     promoted=outcome.promoted,
                     confirmation_gain=outcome.confirmation_gain,
                 )
+        self._record_panel_evidence(campaign_id, binding, kind, evidence)
+
+    def has_panel_checkpoint(self, campaign_id: str, key: str) -> bool:
+        with connection(self.path) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM swarm_events WHERE campaign_id=? AND kind='panel_checkpoint' "
+                    "AND panel_evidence IS NOT NULL AND json_extract(panel_evidence,'$.key')=?",
+                    (campaign_id, key),
+                ).fetchone()
+                is not None
+            )
+
+    def record_panel_checkpoint(self, campaign_id: str, binding: str, key: str) -> None:
+        """Record the exact prefix and incumbent processed before a clean return."""
+        self._record_panel_evidence(
+            campaign_id, binding, "panel_checkpoint", {"binding": binding, "key": key}
+        )
+
+    def _record_panel_evidence(
+        self, campaign_id: str, binding: str, kind: str, evidence: dict[str, Any]
+    ) -> None:
         with connection(self.path, write=True) as db:
             db.execute(
                 "INSERT INTO swarm_events(campaign_id,kind,at,panel_evidence) "

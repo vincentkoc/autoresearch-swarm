@@ -46,6 +46,12 @@ class _ExhaustionStore(Protocol):
     def mark_exhausted(self, campaign_id: str, observations: int) -> None: ...
 
 
+@runtime_checkable
+class _PanelCheckpointStore(Protocol):
+    def has_panel_checkpoint(self, campaign_id: str, key: str) -> bool: ...
+    def record_panel_checkpoint(self, campaign_id: str, binding: str, key: str) -> None: ...
+
+
 def candidate_key(candidate: Candidate) -> str:
     """Held-out evaluators can reconstruct the recipe independently of its trial or lineage."""
     return json.dumps(
@@ -326,7 +332,15 @@ class SwarmLoop:
             ):
                 score = result.metrics[s.metric] if incumbent[1] is None else incumbent[1]
                 self.incumbent = Ranked(result, score, incumbent[2])
-        if recorded:
+        checkpoints = self.store if isinstance(self.store, _PanelCheckpointStore) else None
+        binding = self._panel_binding
+        if recorded and not (
+            checkpoints
+            and binding
+            and checkpoints.has_panel_checkpoint(
+                s.campaign_id, json.dumps([binding, cursor + len(recorded), incumbent])
+            )
+        ):
             await self._select()
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
@@ -466,7 +480,15 @@ class SwarmLoop:
             finally:
                 allocations.close()
 
-        await self._observe(proposer, cursor)
+        cursor = await self._observe(proposer, cursor)
+        if checkpoints and binding:
+            best = self.incumbent
+            ranking = (
+                (best.result.attempt.trial.trial_id, best.score, best.replicates) if best else None
+            )
+            checkpoints.record_panel_checkpoint(
+                s.campaign_id, binding, json.dumps([binding, cursor, ranking])
+            )
         archive = self.population.archive
         return RunSummary(
             s.campaign_id,

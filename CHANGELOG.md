@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Resuming a completed, bound panel study reuses the archived selection when the
+  observation count and incumbent match its checkpoint. Interrupted runs can
+  still reconcile unprocessed results.
+
 - Calibrated CUDA benchmarks reject an incompatible static local worker before
   calibration or dispatch. Capped SQLite campaigns read trial IDs and fidelities
   to check remaining work without decoding candidate payloads on each poll.
