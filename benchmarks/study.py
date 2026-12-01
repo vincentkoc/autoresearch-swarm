@@ -155,7 +155,22 @@ def worker_policy(spec: CampaignInputs) -> WorkerPanelPolicy:
 
     if spec.command[1:3] != ("-m", "benchmarks.trial"):
         raise ValueError("panel_policy expects python -m benchmarks.trial TASK")
-    task = parse_task(spec.command[3:])
+    worker_device = None
+    backend = getattr(spec, "backend", None)
+    if backend in (None, "research_swarm.swarm.backends.local:from_spec") and not getattr(
+        spec, "worker", None
+    ):
+        options = getattr(spec, "options", {})
+        # A GPU demand allows the pool to override the backend device at claim time.
+        demand = options.get("demand")
+        gpu_demand = (
+            getattr(spec, "resource", "cpu") == "gpu"
+            if demand is None
+            else demand.get("gpu_profile") is not None
+        )
+        if not (gpu_demand and (options.get("resources") or {}).get("devices_mib")):
+            worker_device = options.get("backend", {}).get("device", "cpu")
+    task = parse_task(spec.command[3:], worker_device=worker_device)
     if spec.metric != task.metric or spec.direction != task.direction:
         raise ValueError("campaign objective differs from workload objective")
     namespace = hashlib.sha256(spec.campaign_id.encode()).hexdigest()

@@ -205,8 +205,10 @@ def nanogpt_loss(
         panel_seed(protocol, "train"), panel_size("nanogpt", size, "train"), context, device
     )
     generator = torch.Generator().manual_seed(seed)
-    for step in range(math.ceil(steps * fidelity)):
-        indices = torch.randint(len(train), (batch_size,), generator=generator).to(device)
+    # Draw the same CPU-seeded minibatches and transfer their indices once per fit.
+    num_steps = math.ceil(steps * fidelity)
+    batches = torch.randint(len(train), (num_steps, batch_size), generator=generator).to(device)
+    for step, indices in enumerate(batches.unbind()):
         for group in optimizer.param_groups:
             group["lr"] = schedule(step / steps)
         optimizer.zero_grad()

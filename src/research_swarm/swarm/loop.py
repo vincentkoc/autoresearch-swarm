@@ -46,6 +46,12 @@ class _ExhaustionStore(Protocol):
     def mark_exhausted(self, campaign_id: str, observations: int) -> None: ...
 
 
+@runtime_checkable
+class _PanelCheckpointStore(Protocol):
+    def has_panel_checkpoint(self, campaign_id: str, key: str) -> bool: ...
+    def record_panel_checkpoint(self, campaign_id: str, binding: str, key: str) -> None: ...
+
+
 def candidate_key(candidate: Candidate) -> str:
     """Held-out evaluators can reconstruct the recipe independently of its trial or lineage."""
     return json.dumps(
@@ -300,6 +306,7 @@ class SwarmLoop:
         def remaining_seconds() -> float:
             return math.inf if deadline is None else deadline - time.time()
 
+        read_fidelities = getattr(self.store, "trial_fidelities", None)
         previous = self.store.trials(s.campaign_id)
         seen = {trial.trial_id for trial in previous}
         proposer = self.proposer or SeedProposer(s, previous)
@@ -325,7 +332,15 @@ class SwarmLoop:
             ):
                 score = result.metrics[s.metric] if incumbent[1] is None else incumbent[1]
                 self.incumbent = Ranked(result, score, incumbent[2])
-        if recorded:
+        checkpoints = self.store if isinstance(self.store, _PanelCheckpointStore) else None
+        binding = self._panel_binding
+        if recorded and not (
+            checkpoints
+            and binding
+            and checkpoints.has_panel_checkpoint(
+                s.campaign_id, json.dumps([binding, cursor + len(recorded), incumbent])
+            )
+        ):
             await self._select()
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
@@ -343,10 +358,14 @@ class SwarmLoop:
                 slots = min(s.max_workers - len(pending), self.backend.free_slots(s))
                 work_left = None
                 if s.max_search_work is not None and s.full_fidelity_work is not None:
-                    admitted = self.store.trials(s.campaign_id)
-                    seen.update(t.trial_id for t in admitted)
+                    fidelities: dict[str, float] = (
+                        read_fidelities(s.campaign_id)
+                        if read_fidelities is not None
+                        else {t.trial_id: t.fidelity for t in self.store.trials(s.campaign_id)}
+                    )
+                    seen.update(fidelities)
                     work_left = s.max_search_work - sum(
-                        search_work(t.fidelity, s.full_fidelity_work) for t in admitted
+                        search_work(f, s.full_fidelity_work) for f in fidelities.values()
                     )
                 room = min(
                     s.max_trials - len(seen), s.max_workers - queued - running, slots - queued
@@ -461,7 +480,15 @@ class SwarmLoop:
             finally:
                 allocations.close()
 
-        await self._observe(proposer, cursor)
+        cursor = await self._observe(proposer, cursor)
+        if checkpoints and binding:
+            best = self.incumbent
+            ranking = (
+                (best.result.attempt.trial.trial_id, best.score, best.replicates) if best else None
+            )
+            checkpoints.record_panel_checkpoint(
+                s.campaign_id, binding, json.dumps([binding, cursor, ranking])
+            )
         archive = self.population.archive
         return RunSummary(
             s.campaign_id,

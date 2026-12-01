@@ -53,6 +53,25 @@ def test_run_reports_held_out_score_without_another_panel_look(
         assert db.execute("SELECT count(*) FROM panel_looks").fetchone() == looks
 
 
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_cuda_benchmark_refuses_incompatible_local_worker_before_calibration(
+    tmp_path: Path, device: str
+) -> None:
+    from research_swarm.swarm.command import run_campaign
+
+    spec = yaml.safe_load((REPO_ROOT / "benchmarks" / "nanogpt-cuda.yaml").read_text())
+    spec.update(resource="cpu", task_dir=".", max_trials=1)
+    spec["options"]["backend"]["device"] = device
+    spec_path, queue = tmp_path / "campaign.yaml", tmp_path / "queue.sqlite"
+    spec_path.write_text(yaml.safe_dump(spec))
+    with pytest.raises(ValueError, match="CUDA benchmark cannot run on a .*bound worker"):
+        run_campaign(spec_path, queue)
+
+    with sqlite3.connect(queue) as db:
+        assert db.execute("SELECT COUNT(*) FROM swarm_trials").fetchone() == (0,)
+    assert not (tmp_path / ".research" / "panels").exists()
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_refused_backend_leaves_queue_untouched(tmp_path: Path, existing: bool) -> None:
     from research_swarm.swarm.command import run_campaign

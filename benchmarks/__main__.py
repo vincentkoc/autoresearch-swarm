@@ -9,6 +9,7 @@ from pathlib import Path
 from benchmarks.ollama import OllamaPolicy
 from benchmarks.study import open_study, run_campaign
 from benchmarks.suite import Policy, comparison_seeds, get_task, greedy_search, random_search
+from benchmarks.trial import configure_training_device
 
 
 def main() -> int:
@@ -42,13 +43,12 @@ def main() -> int:
     if args.task != "program":
         import torch
 
-        torch.set_num_threads(1)
+        try:
+            configure_training_device(args.device)
+        except ValueError as exc:
+            parser.error(str(exc))
         runtime["torch"] = str(torch.__version__)
-        if args.device == "mps" and not torch.backends.mps.is_available():
-            parser.error("MPS is unavailable")
         if args.device == "cuda":
-            if not torch.cuda.is_available():
-                parser.error("CUDA is unavailable")
             runtime["accelerator"] = torch.cuda.get_device_name()
     strategies: dict[str, Policy] = {"random": random_search, "greedy": greedy_search}
     model = None

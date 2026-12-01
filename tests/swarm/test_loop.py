@@ -150,10 +150,23 @@ async def test_search_work_fills_residual_after_a_full_refit_and_survives_resume
     )
     assert store.submit(initial)
 
+    class ResumeStore(SQLiteStore):
+        history_reads = 0
+
+        def trials(self, campaign_id: str) -> list[Trial]:
+            self.history_reads += 1
+            return super().trials(campaign_id)
+
     async def resume() -> RunSummary:
-        reopened = SQLiteStore(path)
+        reopened = ResumeStore(path)
         backend = Backend()
-        return await SwarmLoop(spec, reopened, backend, WorkerLoop(reopened, backend, "cpu")).run()
+        loop = SwarmLoop(spec, reopened, backend, WorkerLoop(reopened, backend, "cpu"))
+        summary = await loop.run()
+        assert reopened.history_reads <= 1
+        assert reopened.trial_fidelities(spec.campaign_id) == {
+            t.trial_id: t.fidelity for t in store.trials(spec.campaign_id)
+        }
+        return summary
 
     summary = await resume()
     assert summary.reason == "search_work_limit"
@@ -479,6 +492,9 @@ async def test_rejected_leader_does_not_hide_valid_challenger(tmp_path: Path, cu
     calls: list[int] = []
 
     class Study:
+        def bind_campaign(self, campaign_id, digest, expected, prior):
+            return "bound-study"
+
         def record_search(self, key: str, seed: int) -> None:
             pass
 
@@ -499,6 +515,7 @@ async def test_rejected_leader_does_not_hide_valid_challenger(tmp_path: Path, cu
         evaluation_mode="calibrated",
         max_workers=1,
         top_k=1,
+        max_trials=4,
         candidates=tuple(
             Candidate(candidate_id=str(score), params={"score": score}) for score in (0, 100, 10)
         ),
@@ -507,16 +524,43 @@ async def test_rejected_leader_does_not_hide_valid_challenger(tmp_path: Path, cu
     def highest(archive: Sequence[Result]) -> Result:
         return max(archive, key=lambda r: r.metrics["score"])
 
-    summary = await SwarmLoop(
-        spec,
-        store,
-        backend,
-        WorkerLoop(store, backend, "worker"),
-        panels=Study(),
-        selection=highest if custom else None,
-    ).run()
+    async def resume() -> RunSummary:
+        reopened = SQLiteStore(store.path)
+        return await SwarmLoop(
+            spec,
+            reopened,
+            backend,
+            WorkerLoop(reopened, backend, "worker"),
+            panels=Study(),
+            selection=highest if custom else None,
+        ).run()
+
+    summary = await resume()
     assert calls == [0, 100, 10]
     assert summary.selected and summary.selected.score == 10
+    assert await resume() == summary
+    assert calls == [0, 100, 10]
+
+    # An interrupted or older queue may have results without a matching checkpoint.
+    with sqlite3.connect(store.path) as db:
+        db.execute("DELETE FROM swarm_events WHERE kind='panel_checkpoint'")
+    assert await resume() == summary
+    assert calls == [0, 100, 10, 100]
+
+    late = Trial(
+        trial_id="independent",
+        campaign_id=spec.campaign_id,
+        candidate=Candidate(candidate_id="late", params={"score": 150}),
+        seed=0,
+        fidelity=1,
+    )
+    assert store.submit(late)
+    assert await WorkerLoop(store, backend, "independent").run_once(spec)
+    changed = await resume()
+    assert changed.selected and changed.selected.score == 150
+    assert calls[-1] == 150
+    before = list(calls)
+    assert await resume() == changed and calls == before
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,42 @@
+campaign_id: nanogpt-cuda-ordinal0-small-v1
+metric: val_loss
+direction: minimize
+task_dir: ..
+command: [python, -m, benchmarks.trial, nanogpt, --device, cuda, --size, small, --protocol, v1]
+seed: 11
+max_trials: 6
+max_attempts: 1
+max_workers: 1
+resource: gpu
+full_fidelity_work: 12
+max_search_work: 72
+trial_timeout_seconds: 90
+evaluation_mode: calibrated
+panel_policy: benchmarks.study:worker_policy
+proposer: research_swarm.swarm.operators.config:from_spec
+search_panel: search
+selection_panel: selection
+confirmation_panel: confirmation
+candidates:
+  - candidate_id: initial
+    params:
+      optimizer: optimizer = AdamW(model.parameters(), lr=base_lr)
+      rate: base_lr = 0.001
+      schedule: return base_lr
+search_space:
+  optimizer:
+    - optimizer = AdamW(model.parameters(), lr=base_lr)
+    - optimizer = Adam(model.parameters(), lr=base_lr)
+    - optimizer = SGD(model.parameters(), lr=base_lr, momentum=0.9)
+  rate: ["base_lr = 0.001", "base_lr = 0.005", "base_lr = 0.02", "base_lr = 0.04"]
+  schedule:
+    - return base_lr
+    - return base_lr * (1 - progress)
+    - return base_lr * (0.1 + 0.9 * (1 + cos(pi * progress)) / 2)
+options:
+  backend:
+    device: cuda:0
+  search:
+    operators: [param-mutate]
+    fidelities: [1.0]
+    replicate: false
