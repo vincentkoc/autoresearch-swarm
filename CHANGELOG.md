@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Document the measured cost of starting CUDA trial processes on RTX Spark and
+  distinguish the lowest search loss from the recipe that passed selection.
+
 - Resuming a completed, bound panel study reuses the archived selection when the
   observation count and incumbent match its checkpoint. Interrupted runs can
   still reconcile unprocessed results.
