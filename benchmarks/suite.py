@@ -9,7 +9,7 @@ import re
 import statistics
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Literal
 
@@ -162,9 +162,17 @@ def run_search(
         score = None
         error = None
         try:
-            candidate = task.initial if not history else propose(task, tuple(history), rng)
+            # Proposers may edit a previous recipe in place or reuse a proposal buffer.
+            previous = tuple(
+                replace(trial, candidate=trial.candidate.copy())
+                if trial.candidate is not None
+                else trial
+                for trial in history
+            )
+            proposal = propose(task, previous, rng) if history else task.initial
+            candidate = proposal.copy()
             score = (
-                task.score(candidate, seed=seed) if evaluate is None else evaluate(candidate, seed)
+                task.score(proposal, seed=seed) if evaluate is None else evaluate(proposal, seed)
             )
             if best is None or task.improved(score, best):
                 best = score
