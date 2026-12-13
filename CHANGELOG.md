@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep each benchmark search score with its submitted recipe when a custom
+  proposer edits a prior candidate or reuses a dictionary between trials.
+
 - Document the measured cost of starting CUDA trial processes on RTX Spark and
   distinguish the lowest search loss from the recipe that passed selection.
 
