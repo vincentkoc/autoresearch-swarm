@@ -48,7 +48,9 @@ budget. Elapsed time and LLM token usage are separate measurements.
 
 Use `benchmarks.suite.run_search(task, policy, budget=12, seed=11)` to supply
 another proposer. It receives the task, trial history and a seeded RNG, and
-returns one candidate dictionary. For a campaign worker, use
+returns one candidate dictionary. A proposer can edit a recipe from its history
+or reuse a dictionary between proposals. Each trial keeps the recipe submitted
+for its score, including failed evaluations. For a campaign worker, use
 `python -m benchmarks.trial TASK`. It reads `SWARM_TRIAL`, evaluates the
 candidate's `params`, and writes one numeric metric to `SWARM_METRICS`.
 

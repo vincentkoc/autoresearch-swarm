@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from benchmarks.ollama import OllamaPolicy
+from benchmarks.study import open_study, run_campaign
 from benchmarks.suite import get_task, greedy_search, random_search, run_search
 
 
@@ -32,6 +33,41 @@ def test_common_budget_counts_initial_and_failed_trials():
         assert [r.score for r in a] == [r.score for r in b]
         assert len(a) == 12 and all(r.error is None for r in a)
         assert [r.best for r in a] == sorted(r.best for r in a)
+
+
+@pytest.mark.parametrize("reuse_previous", [True, False], ids=["history", "proposer-buffer"])
+def test_in_place_proposals_preserve_the_scored_finalist(tmp_path, reuse_previous):
+    task = get_task("program")
+    winner = dict(zip(task.space, ("lower", "hyphenate", "trim-hyphens", "strip"), strict=True))
+    buffer = task.initial
+
+    def propose(task, history, rng):
+        recipe = history[-1].candidate if reuse_previous else buffer
+        recipe.update(winner if len(history) == 1 else task.initial)
+        return recipe
+
+    study = open_study(task, tmp_path / "program.sqlite")
+    arm = run_campaign(task, study, propose, budget=3, seed=11)
+    assert [(t.candidate, t.score) for t in arm.trials] == [
+        (task.initial, 0),
+        (winner, 1),
+        (task.initial, 0),
+    ]
+    assert arm.selected == winner
+    assert arm.confirmed_score == 1
+
+
+def test_failed_evaluation_keeps_the_submitted_recipe():
+    task = get_task("program")
+
+    def evaluate(candidate, seed):
+        candidate.clear()
+        raise ValueError("scoring failed")
+
+    (trial,) = run_search(task, greedy_search, budget=1, seed=11, evaluate=evaluate)
+    assert trial.error == "ValueError: scoring failed"
+    assert trial.candidate == task.initial
+    assert trial.score is None
 
 
 def test_worker_entry_point(tmp_path):
