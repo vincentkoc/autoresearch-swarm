@@ -68,18 +68,47 @@ def island_parents(
     minimize: bool = True,
     per_family: int = 1,
     novelty_weight: float = 0.25,
+    clade_scores: Mapping[str, float] | None = None,
+    cmp_weight: float = 0.0,
 ) -> list[Parent]:
-    """Select across families without replacement using rank and Jaccard novelty."""
-    if count < 0 or per_family < 1 or not 0 <= novelty_weight <= 1:
+    """Select across families without replacement using rank, CMP, and Jaccard novelty."""
+    if (
+        count < 0
+        or per_family < 1
+        or not isfinite(novelty_weight)
+        or not 0 <= novelty_weight <= 1
+        or not isfinite(cmp_weight)
+        or not 0 <= cmp_weight <= 1
+        or novelty_weight + cmp_weight > 1
+    ):
         raise ValueError("invalid parent selection limits")
     if any(not isfinite(parent.score) for parent in population):
         raise ValueError("scores must be finite")
     if len({p.candidate_id for p in population}) != len(population):
         raise ValueError("expected one score per candidate")
 
+    cmp_norm: dict[str, float] = {}
+    if clade_scores is not None and cmp_weight > 0:
+        present: dict[str, float] = {}
+        for parent in population:
+            if parent.candidate_id in clade_scores:
+                val = clade_scores[parent.candidate_id]
+                if not isfinite(val):
+                    raise ValueError("clade scores must be finite")
+                present[parent.candidate_id] = float(val)
+        if present:
+            lo = min(present.values())
+            hi = max(present.values())
+            span = hi - lo
+            cmp_norm = {
+                cid: ((val - lo) / span if span > 0 else 1.0) for cid, val in present.items()
+            }
+
     ranked = sorted(population, key=lambda p: (p.score if minimize else -p.score, p.candidate_id))
     selected: list[Parent] = []
     used: dict[str, int] = defaultdict(int)
+    effective_cmp_weight = cmp_weight if cmp_norm else 0.0
+    quality_weight = 1 - novelty_weight - effective_cmp_weight
 
     def priority(item: tuple[int, Parent]) -> tuple[int, float, int]:
         rank, parent = item
@@ -90,7 +119,10 @@ def island_parents(
             distance = 1 - len(parent.features & other.features) / len(union) if union else 0
             distances.append(distance)
         novelty = min(distances, default=1.0)
-        priority_score = (1 - novelty_weight) * quality + novelty_weight * novelty
+        cmp_val = cmp_norm.get(parent.candidate_id, quality)
+        priority_score = (
+            quality_weight * quality + effective_cmp_weight * cmp_val + novelty_weight * novelty
+        )
         return -used[parent.family], priority_score, -rank
 
     remaining = list(enumerate(ranked))
