@@ -12,8 +12,9 @@ from tempfile import NamedTemporaryFile
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator
 
+from research_swarm.swarm.backends.local import MAX_FEEDBACK_BYTES, _validate_feedback_dict
 from research_swarm.swarm.files import CampaignFiles
 from research_swarm.swarm.interfaces import Attempt, FailureClass, Outcome, Result
 from research_swarm.swarm.resources import CostMeter
@@ -39,6 +40,12 @@ class Observation(BaseModel):
     output_tokens: int = Field(default=0, ge=0, strict=True)
     peak_vram_mib: float | None = Field(default=None, ge=0)
     failure_class: FailureClass | None = None
+    feedback: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("feedback")
+    @classmethod
+    def _check_feedback(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_feedback_dict(value, max_bytes=MAX_FEEDBACK_BYTES)
 
 
 def _grant_allows(grant: WorkerGrant, campaign_id: str, worker_id: str) -> bool:

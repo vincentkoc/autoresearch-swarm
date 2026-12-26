@@ -15,7 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.backends.capacity import Slots
-from research_swarm.swarm.backends.local import _device_env, _parse_metric_regex
+from research_swarm.swarm.backends.local import (
+    MAX_FEEDBACK_BYTES,
+    _device_env,
+    _parse_metric_regex,
+    _validate_feedback_dict,
+)
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
 from research_swarm.swarm.resources import workload_started
 
@@ -94,6 +99,16 @@ def _parse_usage(payload: dict[str, Any]) -> dict[str, float]:
     if counters.get("peak_vram_mib", 0.0) < 0:
         raise ValueError("peak_vram_mib must be nonnegative")
     return counters
+
+
+def _parse_feedback(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_feedback = payload.get("feedback")
+    if raw_feedback is None:
+        return {}
+    try:
+        return _validate_feedback_dict(raw_feedback, max_bytes=MAX_FEEDBACK_BYTES)
+    except (TypeError, ValueError, RecursionError) as exc:
+        return {"_feedback_error": str(exc)[:256]}
 
 
 def _parse_response(
@@ -184,6 +199,7 @@ def _parse_response(
     input_tokens = int(counters.get("input_tokens", 0))
     output_tokens = int(counters.get("output_tokens", 0))
     peak_vram_mib = counters.get("peak_vram_mib")
+    feedback = _parse_feedback(payload)
 
     raw_error = payload.get("error")
     if raw_error is not None and not isinstance(raw_error, str):
@@ -247,6 +263,7 @@ def _parse_response(
                 output_tokens=output_tokens,
                 peak_vram_mib=peak_vram_mib,
                 failure_class="command_exit",
+                feedback=feedback,
             ),
             True,
         )
@@ -270,6 +287,7 @@ def _parse_response(
                 output_tokens=output_tokens,
                 peak_vram_mib=peak_vram_mib,
                 failure_class="invalid_output",
+                feedback=feedback,
             ),
             True,
         )
@@ -283,6 +301,7 @@ def _parse_response(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             peak_vram_mib=peak_vram_mib,
+            feedback=feedback,
         ),
         True,
     )

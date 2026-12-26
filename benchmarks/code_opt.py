@@ -71,7 +71,9 @@ def load_candidate_module(source: str) -> ModuleType:
     return module
 
 
-def _run_correctness_suite(module: ModuleType) -> tuple[int, int]:
+def _run_correctness_suite(
+    module: ModuleType,
+) -> tuple[int, int, dict[str, float], list[str]]:
     dedup: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] = module.deduplicate_events
     query_totals: Callable[[list[dict[str, Any]], list[dict[str, Any]]], list[dict[str, Any]]] = (
         module.query_group_totals
@@ -179,8 +181,21 @@ def _run_correctness_suite(module: ModuleType) -> tuple[int, int]:
         test_missing_group_returns_zero,
         test_multiple_queries_order_and_rounding,
     )
-    passed = sum(1 for check in tests if check())
-    return passed, len(tests)
+    case_scores: dict[str, float] = {}
+    failing_tests: list[str] = []
+    passed = 0
+    for check in tests:
+        name = check.__name__
+        try:
+            ok = bool(check())
+        except Exception:
+            ok = False
+        case_scores[name] = 1.0 if ok else 0.0
+        if ok:
+            passed += 1
+        else:
+            failing_tests.append(name)
+    return passed, len(tests), case_scores, failing_tests
 
 
 def _generate_benchmark_workload(
@@ -225,8 +240,10 @@ def _generate_benchmark_workload(
     return events, queries
 
 
-def evaluate_trial(trial: dict[str, Any], *, base_source: str | None = None) -> dict[str, float]:
-    """Patch, test, and benchmark one trial payload, returning finite metrics."""
+def evaluate_trial_with_feedback(
+    trial: dict[str, Any], *, base_source: str | None = None
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Patch, test, and benchmark one trial payload, returning metrics and feedback."""
     source = TARGET_FILE.read_text(encoding="utf-8") if base_source is None else base_source
     candidate = trial.get("candidate")
     if not isinstance(candidate, dict):
@@ -243,7 +260,7 @@ def evaluate_trial(trial: dict[str, Any], *, base_source: str | None = None) -> 
     patched_source = apply_candidate_diff(source, diff_text)
     module = load_candidate_module(patched_source)
 
-    passed, total = _run_correctness_suite(module)
+    passed, total, case_scores, failing_tests = _run_correctness_suite(module)
     pass_rate = passed / total
 
     events, queries = _generate_benchmark_workload(seed, fidelity)
@@ -264,13 +281,33 @@ def evaluate_trial(trial: dict[str, Any], *, base_source: str | None = None) -> 
         kops_per_sec = (work_units / max(median_ms / 1000.0, 1e-6)) / 1000.0
         score = 1.0 + math.log1p(kops_per_sec / 25.0)
 
+    rounded_ms = round(median_ms, 4)
     metrics = {
         "score": round(score, 6),
         "pass_rate": round(pass_rate, 6),
-        "elapsed_ms": round(median_ms, 4),
+        "elapsed_ms": rounded_ms,
     }
     if any(not math.isfinite(value) for value in metrics.values()):
         raise ValueError("computed non-finite benchmark metric")
+    if failing_tests:
+        summary = (
+            f"Passed {passed}/{total} correctness tests; "
+            f"failing: {', '.join(failing_tests)} (median {rounded_ms} ms)."
+        )
+    else:
+        summary = f"Passed {passed}/{total} correctness tests (median {rounded_ms} ms)."
+    feedback: dict[str, Any] = {
+        "failing_tests": failing_tests,
+        "case_scores": case_scores,
+        "elapsed_ms": rounded_ms,
+        "summary": summary,
+    }
+    return metrics, feedback
+
+
+def evaluate_trial(trial: dict[str, Any], *, base_source: str | None = None) -> dict[str, float]:
+    """Patch, test, and benchmark one trial payload, returning finite metrics."""
+    metrics, _ = evaluate_trial_with_feedback(trial, base_source=base_source)
     return metrics
 
 
@@ -291,11 +328,12 @@ def _run_warm_loop() -> int:
                 raise ValueError("warm request must include trial object")
             captured = io.StringIO()
             with contextlib.redirect_stdout(captured):
-                metrics = evaluate_trial(trial, base_source=base_source)
+                metrics, feedback = evaluate_trial_with_feedback(trial, base_source=base_source)
             response: dict[str, Any] = {
                 "attempt_id": attempt_id,
                 "status": "ok",
                 "metrics": metrics,
+                "feedback": feedback,
             }
             if captured.getvalue():
                 response["logs"] = [captured.getvalue()]
@@ -303,14 +341,27 @@ def _run_warm_loop() -> int:
             if attempt_id is None:
                 print(f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 return 1
+            error_summary = f"{type(exc).__name__}: {exc}"
             response = {
                 "attempt_id": attempt_id,
                 "status": "failed",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": error_summary,
+                "feedback": {
+                    "failing_tests": [],
+                    "case_scores": {},
+                    "elapsed_ms": 0.0,
+                    "summary": error_summary,
+                },
             }
         sys.stdout.write(json.dumps(response, allow_nan=False) + "\n")
         sys.stdout.flush()
     return 0
+
+
+def _write_feedback_env(feedback: dict[str, Any]) -> None:
+    feedback_env = os.environ.get("SWARM_FEEDBACK")
+    if feedback_env:
+        Path(feedback_env).write_text(json.dumps(feedback, allow_nan=False), encoding="utf-8")
 
 
 def _run_one_shot() -> int:
@@ -318,10 +369,20 @@ def _run_one_shot() -> int:
         trial_path = Path(os.environ["SWARM_TRIAL"])
         metrics_path = Path(os.environ["SWARM_METRICS"])
         trial = json.loads(trial_path.read_text(encoding="utf-8"))
-        metrics = evaluate_trial(trial)
+        metrics, feedback = evaluate_trial_with_feedback(trial)
         metrics_path.write_text(json.dumps(metrics, allow_nan=False), encoding="utf-8")
+        _write_feedback_env(feedback)
     except Exception as exc:
-        print(f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        error_summary = f"{type(exc).__name__}: {exc}"
+        _write_feedback_env(
+            {
+                "failing_tests": [],
+                "case_scores": {},
+                "elapsed_ms": 0.0,
+                "summary": error_summary,
+            }
+        )
+        print(error_summary, file=sys.stderr, flush=True)
         return 1
     return 0
 

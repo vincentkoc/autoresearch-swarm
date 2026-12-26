@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from copy import copy
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from research_swarm.swarm.backends.capacity import Slots
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
@@ -31,6 +31,60 @@ async def _tail(stream: asyncio.StreamReader) -> bytes:
         tail.extend(chunk)
         del tail[:-16384]
     return bytes(tail)
+
+
+MAX_FEEDBACK_BYTES = 64 * 1024
+_MAX_FEEDBACK_DEPTH = 32
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant in feedback: {token}")
+
+
+def _validate_feedback_value(value: Any, *, depth: int = 0) -> None:
+    if depth > _MAX_FEEDBACK_DEPTH:
+        raise ValueError("feedback nesting depth exceeded")
+    if value is None or isinstance(value, (bool, int, str)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("feedback numbers must be finite")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _validate_feedback_value(item, depth=depth + 1)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("feedback object keys must be strings")
+            _validate_feedback_value(item, depth=depth + 1)
+        return
+    raise ValueError(f"unsupported feedback value type: {type(value).__name__}")
+
+
+def _validate_feedback_dict(raw: Any, *, max_bytes: int = MAX_FEEDBACK_BYTES) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("feedback must be a JSON object")
+    _validate_feedback_value(raw)
+    encoded = json.dumps(raw, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise ValueError(f"feedback exceeds {max_bytes} bytes")
+    return raw
+
+
+def _read_feedback(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        with path.open("rb") as reader:
+            data = reader.read(MAX_FEEDBACK_BYTES + 1)
+        if len(data) > MAX_FEEDBACK_BYTES:
+            return {"_feedback_error": f"{path.name} exceeds {MAX_FEEDBACK_BYTES} bytes"}
+        parsed = json.loads(data.decode("utf-8"), parse_constant=_reject_non_finite_constant)
+        return _validate_feedback_dict(parsed, max_bytes=MAX_FEEDBACK_BYTES)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return {"_feedback_error": str(exc)[:256]}
 
 
 def _numbers(path: Path) -> dict[str, float]:
@@ -301,8 +355,9 @@ class LocalBackend:
                 )
 
     async def _run(self, spec: CampaignSpec, attempt: Attempt, directory: Path) -> Result:
-        trial, metrics, usage = (
-            directory / name for name in ("trial.json", "metrics.json", "usage.json")
+        trial, metrics, usage, feedback_path = (
+            directory / name
+            for name in ("trial.json", "metrics.json", "usage.json", "feedback.json")
         )
         trial.write_text(json.dumps(asdict(attempt.trial), allow_nan=False), encoding="utf-8")
         env = {
@@ -312,6 +367,7 @@ class LocalBackend:
             "SWARM_ATTEMPT_ID": attempt.attempt_id,
             "SWARM_METRICS": str(metrics),
             "SWARM_USAGE": str(usage),
+            "SWARM_FEEDBACK": str(feedback_path),
         }
         backend_opts = getattr(spec, "options", {}).get("backend", {})
         opt_apply_diff = (
@@ -381,6 +437,7 @@ class LocalBackend:
             error_message = f"command timed out after {spec.trial_timeout_seconds:g} seconds"
             failure_class = "timeout"
         logs = tuple(item.decode(errors="replace") for item in output if item)
+        feedback = _read_feedback(feedback_path)
 
         counters: dict[str, float] = {}
         measurements: dict[str, float] = {}
@@ -400,6 +457,7 @@ class LocalBackend:
                 error=str(error),
                 logs=logs,
                 failure_class="invalid_output",
+                feedback=feedback,
             )
         if error_message is None:
             try:
@@ -423,6 +481,7 @@ class LocalBackend:
             input_tokens=int(counters.get("input_tokens", 0)),
             output_tokens=int(counters.get("output_tokens", 0)),
             peak_vram_mib=counters.get("peak_vram_mib"),
+            feedback=feedback,
         )
 
 

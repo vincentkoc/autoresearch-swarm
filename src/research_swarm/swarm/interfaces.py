@@ -152,6 +152,7 @@ class Result:
     output_tokens: int = 0
     peak_vram_mib: float | None = None
     failure_class: FailureClass | None = None
+    feedback: dict[str, Any] = field(default_factory=dict)
 
 
 class Proposer(Protocol):
@@ -176,7 +177,7 @@ class Backend(Protocol):
     def free_slots(self, spec: CampaignSpec) -> int: ...
 
     async def execute(self, spec: CampaignSpec, attempt: Attempt) -> Result:
-        """Run command with SWARM_TRIAL and SWARM_METRICS pointing to JSON files."""
+        """Run command with SWARM_TRIAL, SWARM_METRICS and SWARM_FEEDBACK pointing to JSON files."""
         ...
 
 
