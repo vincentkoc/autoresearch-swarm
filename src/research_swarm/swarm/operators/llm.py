@@ -18,6 +18,18 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from research_swarm.swarm.diff import (
+    DiffError as _RejectedEdit,
+)
+from research_swarm.swarm.diff import (
+    apply_unified_diff as _apply_unified_diff,  # noqa: F401
+)
+from research_swarm.swarm.diff import (
+    parse_diff_header_path as _parse_diff_header_path,  # noqa: F401
+)
+from research_swarm.swarm.diff import (
+    validate_relative_path as _validate_relative_path,  # noqa: F401
+)
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result
 from research_swarm.swarm.loop import candidate_key
 from research_swarm.swarm.operators.novelty import NoveltyFilter
@@ -221,11 +233,6 @@ class FailureDiagnosis(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     cause: Literal["workload", "environment", "unknown"]
     reason: str = Field(min_length=1, max_length=1024)
-
-
-from research_swarm.swarm.diff import (
-    DiffError as _RejectedEdit,
-)
 
 
 class TextRewrite:
@@ -773,7 +780,7 @@ class TextRewrite:
 
 
 from research_swarm.swarm.operators.code import CodeCrossover as CodeCrossover  # noqa: E402
-from research_swarm.swarm.operators.code import CodeDiff as CodeDiff
-from research_swarm.swarm.operators.code import FileEdit as FileEdit
-from research_swarm.swarm.operators.code import MultiFileEdit as MultiFileEdit
-from research_swarm.swarm.operators.code import SourceEdit as SourceEdit
+from research_swarm.swarm.operators.code import CodeDiff as CodeDiff  # noqa: E402
+from research_swarm.swarm.operators.code import FileEdit as FileEdit  # noqa: E402
+from research_swarm.swarm.operators.code import MultiFileEdit as MultiFileEdit  # noqa: E402
+from research_swarm.swarm.operators.code import SourceEdit as SourceEdit  # noqa: E402

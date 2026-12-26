@@ -25,10 +25,13 @@ from research_swarm.api.campaign import CandidateSubmission, submit_candidate
 from research_swarm.swarm import command as swarm_command
 from research_swarm.swarm.canonical import strict_json_loads
 from research_swarm.swarm.db import read_proposer_usage
-from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
-from research_swarm.swarm.operators.llm import (
-    _apply_unified_diff,
+from research_swarm.swarm.diff import (
+    apply_unified_diff as _apply_unified_diff,
 )
+from research_swarm.swarm.diff import (
+    extract_diff_paths,
+)
+from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.report import _read
 from research_swarm.swarm.spec import load_spec

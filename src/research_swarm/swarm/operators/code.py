@@ -6,13 +6,20 @@ import asyncio
 import difflib
 import json
 import math
+import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from pathlib import Path
+from socket import gaierror
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from research_swarm.swarm.archive import ArchiveRecord, complementary_pair
+from research_swarm.swarm.diff import (
+    DiffError as _RejectedEdit,
+)
 from research_swarm.swarm.diff import (
     apply_unified_diff,
     load_repo_file,
@@ -25,11 +32,10 @@ from research_swarm.swarm.operators.llm import (
     _MIN_RETRY_BUDGET_SECONDS,
     TextRewrite,
     _format_edit_error,
-    _RejectedEdit,
 )
 from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.params import child
-from research_swarm.swarm.operators.providers import Generate
+from research_swarm.swarm.operators.providers import Generate, ProviderError
 
 
 class SourceEdit(BaseModel):
