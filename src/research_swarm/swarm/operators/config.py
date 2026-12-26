@@ -71,6 +71,8 @@ class SearchOptions(BaseModel):
     max_retries: int = Field(default=3, ge=0)
     retry_base_delay: float = Field(default=0.5, ge=0.0, allow_inf_nan=False)
     agent_command: list[str] | None = None
+    binary: str | None = None
+    extra_args: list[str] = Field(default_factory=list)
     objective: str = ""
     path: str | None = None
     paths: list[str] | None = None
@@ -146,7 +148,7 @@ class SearchOptions(BaseModel):
                 if self.provider == "agent":
                     if not self.agent_command:
                         raise ValueError("agent provider requires agent_command")
-                elif not self.model:
+                elif self.provider not in ("claude-cli", "codex-cli") and not self.model:
                     raise ValueError("model operators need a model and objective")
                 task_path = (
                     Path(self.repo_dir) if self.repo_dir is not None else Path(spec.task_dir)
@@ -162,6 +164,8 @@ class SearchOptions(BaseModel):
                     max_tokens=self.max_tokens,
                     json_mode=self.json_mode,
                     agent_command=self.agent_command,
+                    binary=self.binary,
+                    extra_args=self.extra_args,
                     cwd=agent_cwd,
                     max_retries=self.max_retries,
                     retry_base_delay=self.retry_base_delay,

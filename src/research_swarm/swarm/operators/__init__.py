@@ -11,6 +11,8 @@ from research_swarm.swarm.operators.params import (
 )
 from research_swarm.swarm.operators.providers import (
     Anthropic,
+    ClaudeCLI,
+    CodexCLI,
     Generate,
     Ollama,
     OpenAICompatible,
@@ -23,7 +25,9 @@ from research_swarm.swarm.operators.providers import (
 
 __all__ = [
     "Anthropic",
+    "ClaudeCLI",
     "CodeCrossover",
+    "CodexCLI",
     "CodeDiff",
     "Crossover",
     "EnsembleAdd",

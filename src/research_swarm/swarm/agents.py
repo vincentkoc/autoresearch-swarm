@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from research_swarm.swarm.operators.providers import PROVIDER_NAMES, ProviderName, build_provider
 
 Role = Literal["proposer", "diagnoser", "reporter"]
+_OPTIONAL_MODEL_PROVIDERS: frozenset[str] = frozenset({"claude-cli", "codex-cli"})
 
 
 class Advice(BaseModel):
@@ -92,8 +93,10 @@ async def _generate(
     base_url: str | None,
     api_key_env: str | None,
     agent_command: Sequence[str] | None,
+    binary: str | None = None,
+    extra_args: Sequence[str] = (),
 ) -> Advice:
-    if model is None and agent_command is None:
+    if model is None and agent_command is None and provider not in _OPTIONAL_MODEL_PROVIDERS:
         raw = _fake(role, context, seed)
     else:
         prompt = json.dumps(
@@ -106,6 +109,8 @@ async def _generate(
             base_url=base_url,
             api_key_env=api_key_env,
             agent_command=agent_command,
+            binary=binary,
+            extra_args=extra_args,
         )
         raw = await generate(prompt, SCHEMAS[role].model_json_schema(), seed)
     advice = SCHEMAS[role].model_validate_json(raw)
@@ -131,6 +136,8 @@ async def ask_agent(
     base_url: str | None = None,
     api_key_env: str | None = None,
     agent_command: Sequence[str] | None = None,
+    binary: str | None = None,
+    extra_args: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return typed advice or an explicit failure. A null model selects the deterministic fake."""
     del jobs
@@ -159,6 +166,8 @@ async def ask_agent(
                 base_url=base_url,
                 api_key_env=api_key_env,
                 agent_command=agent_command,
+                binary=binary,
+                extra_args=extra_args,
             )
     except TimeoutError:
         return {"role": role, "status": "timed_out", "timeout_seconds": timeout}
@@ -177,7 +186,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("campaign")
     parser.add_argument("--db", type=Path, help="Local swarm campaign database")
     parser.add_argument("--attempt", help="Failed attempt ID for the diagnoser")
-    selector = parser.add_mutually_exclusive_group(required=True)
+    selector = parser.add_mutually_exclusive_group(required=False)
     selector.add_argument("--model", help="Model name for the configured provider")
     selector.add_argument("--fake", action="store_true", help="Use the deterministic test provider")
     selector.add_argument(
@@ -291,15 +300,28 @@ async def _advise(
     context = _inputs(database, args)
     raw_command = getattr(args, "agent_command", None)
     agent_command = shlex.split(raw_command) if isinstance(raw_command, str) else raw_command
+    selected_provider: ProviderName = getattr(args, "provider", "ollama")
+    use_fake = bool(getattr(args, "fake", False))
+    if (
+        not use_fake
+        and args.model is None
+        and agent_command is None
+        and selected_provider not in _OPTIONAL_MODEL_PROVIDERS
+    ):
+        raise ValueError(
+            "Specify --model, --fake, --agent-command, or a CLI provider "
+            "(--provider claude-cli / codex-cli)"
+        )
+    effective_provider: ProviderName = "ollama" if use_fake else selected_provider
     replies = await asyncio.gather(
         *(
             provider(
                 args.role,
                 context,
-                model=args.model,
+                model=None if use_fake else args.model,
                 timeout=args.timeout,
                 seed=args.seed + i,
-                provider=getattr(args, "provider", "ollama"),
+                provider=effective_provider,
                 base_url=getattr(args, "base_url", None),
                 api_key_env=getattr(args, "api_key_env", None),
                 agent_command=agent_command,

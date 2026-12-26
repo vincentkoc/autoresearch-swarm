@@ -30,6 +30,12 @@ from research_swarm.swarm.operators.providers import (
     Anthropic as Anthropic,
 )
 from research_swarm.swarm.operators.providers import (
+    ClaudeCLI as ClaudeCLI,
+)
+from research_swarm.swarm.operators.providers import (
+    CodexCLI as CodexCLI,
+)
+from research_swarm.swarm.operators.providers import (
     Generate as Generate,
 )
 from research_swarm.swarm.operators.providers import (
@@ -57,7 +63,9 @@ from research_swarm.swarm.operators.providers import (
 __all__ = [
     "Anthropic",
     "ArtifactEdit",
+    "ClaudeCLI",
     "CodeCrossover",
+    "CodexCLI",
     "CodeDiff",
     "FailureDiagnosis",
     "FileEdit",
