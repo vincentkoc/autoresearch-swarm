@@ -17,3 +17,5 @@ node_modules/
 .wrangler/
 target/
 artifacts/report-view/
+
+.openclaw/
