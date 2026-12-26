@@ -306,290 +306,313 @@ def _token(path: Path) -> str:
     return read_private(path.parent, path.name, limit=256).decode("ascii").strip()
 
 
+def _require_local(args: argparse.Namespace, message: str) -> None:
+    if args.controller or args.token_file:
+        raise ValueError(message)
+
+
+def _cmd_artifact(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.files import CampaignFiles
+
+    _require_local(args, "Artifact operations require a local campaign database")
+    database = _database(args)
+    if args.artifact_action == "download":
+        if not database.is_file():
+            raise FileNotFoundError(database)
+    else:
+        database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    files = CampaignFiles(database)
+    if args.artifact_action == "upload":
+        result = files.put(args.path).model_dump(mode="json")
+    else:
+        result = files.download(args.identifier, args.destination).model_dump(mode="json")
+    _emit_json(result)
+    return 0
+
+
+def _cmd_serve_or_mcp(args: argparse.Namespace) -> int:
+    from research_swarm.api.campaign import campaign_app, campaign_tools
+
+    if args.controller:
+        raise ValueError("This service reads a local campaign database")
+    reader = CampaignReader(_database(args))
+    if args.action == "mcp":
+        if args.token_file:
+            raise ValueError("Local campaign MCP reads the selected database directly")
+        campaign_tools(reader).run(transport="stdio")
+        return 0
+    import uvicorn
+
+    if not args.token_file:
+        raise ValueError("Campaign HTTP reads require --token-file")
+    token = _token(args.token_file)
+    from research_swarm.api.worker import WorkerGrant
+
+    worker = None
+    if any((args.worker_campaign, args.worker_id, args.worker_token_file)):
+        if not (args.worker_campaign and args.worker_token_file):
+            raise ValueError("Supply --worker-campaign and --worker-token-file together")
+        worker = WorkerGrant(args.worker_campaign, args.worker_id, _token(args.worker_token_file))
+    uvicorn.run(campaign_app(reader, token, worker=worker), host=args.host, port=args.port)
+    return 0
+
+
+def _cmd_swarm(args: argparse.Namespace) -> int:
+    if args.swarm_action == "advise":
+        from research_swarm.swarm.agents import advise
+
+        _require_local(args, "Campaign advice reads a local campaign database")
+        result = asyncio.run(advise(_database(args), args))
+        _emit_json(result)
+        return 0 if result["status"] == "ok" else 3
+    if args.swarm_action == "worker":
+        from research_swarm.swarm.http_worker import run_worker
+
+        if args.state_dir or not args.controller or not args.token_file:
+            raise ValueError("Remote worker requires --controller and --token-file")
+        secret = _token(args.token_file)
+        try:
+            ran = asyncio.run(
+                run_worker(args.spec, args.controller, secret, args.worker_id, once=args.once)
+            )
+        except httpx.HTTPStatusError as error:
+            raise ValueError(
+                f"Worker request returned HTTP {error.response.status_code}"
+            ) from error
+        _emit_json({"worker_id": args.worker_id, "ran": ran})
+        return 0
+    from research_swarm.swarm.command import run_campaign
+    from research_swarm.swarm.private_files import campaign_database
+
+    if args.controller or args.token_file or (args.db and args.state_dir):
+        raise ValueError("Choose a local swarm database with --db or --state-dir")
+    database = args.db or campaign_database(
+        args.state_dir or args.spec.parent, project_directory=args.state_dir is None
+    )
+    try:
+        result, code = run_campaign(args.spec, database, retry_exhausted=args.retry_exhausted)
+    except ValueError as error:
+        raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
+    _emit_json(result)
+    return code
+
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import write_scaffold_campaign
+
+    if args.controller or args.token_file or args.state_dir:
+        raise ValueError("Scaffolding a campaign writes a local YAML file")
+    result = write_scaffold_campaign(
+        args.path,
+        template=args.template,
+        campaign_id=args.campaign_id,
+        target=args.target,
+        command=args.command,
+        metric=args.metric,
+        direction=args.direction,
+        provider=args.provider,
+        model=args.model,
+        metric_regex=args.metric_regex,
+        force=args.force,
+    )
+    _emit_json(result)
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import run_spec_overrides
+    from research_swarm.swarm.private_files import campaign_database
+
+    if args.controller or args.token_file or (args.db and args.state_dir):
+        raise ValueError("Choose a local swarm database with --db or --state-dir")
+    database = args.db or campaign_database(
+        args.state_dir or args.spec.parent, project_directory=args.state_dir is None
+    )
+    try:
+        result, code = run_spec_overrides(
+            args.spec,
+            database,
+            retry_exhausted=args.retry_exhausted,
+            workers=args.workers,
+            trials=args.trials,
+            provider=args.provider,
+            model=args.model,
+            warm=args.warm,
+            quiet=args.quiet,
+        )
+    except ValueError as error:
+        raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
+    _emit_json(result)
+    return code
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import campaign_status, render_status
+
+    _require_local(args, "Campaign status reads a local campaign database")
+    data = campaign_status(_database(args), args.campaign)
+    if args.as_json:
+        _emit_json(data)
+    else:
+        _emit_text(render_status(data) + "\n")
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import watch_campaign
+
+    if args.controller:
+        with _read_client(args) as reader_client:
+            watch_campaign(
+                None, args.campaign, client=reader_client, interval=args.interval, once=args.once
+            )
+    else:
+        if args.token_file:
+            raise ValueError("Local campaign watch uses filesystem access")
+        watch_campaign(_database(args), args.campaign, interval=args.interval, once=args.once)
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import candidate_diff
+
+    _require_local(args, "Campaign diff reads a local campaign database")
+    _, _, diff_text = candidate_diff(_database(args), args.campaign, args.candidate)
+    _emit_text(diff_text if diff_text.endswith("\n") else diff_text + "\n")
+    return 0
+
+
+def _cmd_apply(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import apply_candidate_diff
+
+    _require_local(args, "Applying a candidate diff requires a local campaign database")
+    result = apply_candidate_diff(
+        _database(args),
+        campaign_id=args.campaign,
+        candidate_id=args.candidate,
+        directory=args.directory,
+        dry_run=args.dry_run,
+    )
+    _emit_json(result)
+    return 0
+
+
+def _cmd_submit(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.cli_ux import submit_cli_candidate
+
+    _require_local(args, "Submitting a candidate requires a local campaign database")
+    result = submit_cli_candidate(
+        _database(args),
+        args.campaign,
+        candidate_id=args.candidate_id,
+        params_json=args.params,
+        diff_file=args.diff,
+        text_file=args.text,
+        operator=args.operator,
+        family=args.family,
+        seed=args.seed,
+        fidelity=args.fidelity,
+    )
+    _emit_json(result)
+    return 0
+
+
+def _cmd_budget_or_events(args: argparse.Namespace) -> int:
+    with _read_client(args) as reader_client:
+        if args.action == "budget":
+            result = reader_client.budget(args.campaign_id)
+        else:
+            result = reader_client.events(
+                after=args.after, limit=args.limit, campaign_id=args.campaign
+            )
+    _emit_json(result)
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    if args.file is None:
+        if not args.campaign or args.compare_file:
+            raise ValueError("Select one campaign with --campaign")
+        with _read_client(args) as reader_client:
+            snapshot = reader_client.snapshot(args.campaign)
+        objective = snapshot["research"]["objective"]["primary_metric"]
+        selectors = {
+            "metric": objective["name"],
+            "unit": objective["unit"],
+            "direction": objective["direction"],
+        }
+        for name, recorded in selectors.items():
+            requested = getattr(args, name)
+            if requested is not None and requested != recorded:
+                raise ValueError(f"{name} does not match the recorded campaign")
+            setattr(args, name, recorded)
+        if args.comparison_digest is None:
+            args.comparison_digest = snapshot["comparison_digest"]
+        _emit_json(_plot_reports([snapshot], args))
+        return 0
+
+    from research_swarm.swarm.report.plot import MAX_RUNS
+
+    if args.campaign or not all((args.metric, args.unit, args.direction, args.comparison_digest)):
+        raise ValueError("Archived reports require a metric, unit, direction and comparison digest")
+    if args.controller or args.state_dir or args.token_file:
+        raise ValueError("Offline reports cannot mix live controller inputs")
+    if len(args.compare_file) >= MAX_RUNS:
+        raise ValueError("At most eight reports may be plotted")
+    _emit_json(
+        _plot_reports(
+            [
+                _read_json_object(path, limit=2 * 1024 * 1024)
+                for path in [args.file, *args.compare_file]
+            ],
+            args,
+        )
+    )
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    from research_swarm.swarm.private_files import (
+        campaign_database,
+        default_state_directory,
+        private_state_directory,
+    )
+    from research_swarm.swarm.store import SQLiteStore
+
+    _require_local(args, "Campaign initialization requires a local state directory")
+    database = campaign_database(args.state_dir or default_state_directory())
+    with private_state_directory(database.parent):
+        SQLiteStore(database)
+    _emit_json({"database": str(database)})
+    return 0
+
+
+_COMMAND_HANDLERS = {
+    "artifact": _cmd_artifact,
+    "serve": _cmd_serve_or_mcp,
+    "mcp": _cmd_serve_or_mcp,
+    "swarm": _cmd_swarm,
+    "new": _cmd_new,
+    "run": _cmd_run,
+    "status": _cmd_status,
+    "watch": _cmd_watch,
+    "diff": _cmd_diff,
+    "apply": _cmd_apply,
+    "submit": _cmd_submit,
+    "budget": _cmd_budget_or_events,
+    "events": _cmd_budget_or_events,
+    "report": _cmd_report,
+    "init": _cmd_init,
+}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    result: Any
     try:
-        if args.action == "artifact":
-            from research_swarm.swarm.files import CampaignFiles
-
-            if args.controller or args.token_file:
-                raise ValueError("Artifact operations require a local campaign database")
-            database = _database(args)
-            if args.artifact_action == "download":
-                if not database.is_file():
-                    raise FileNotFoundError(database)
-            else:
-                database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            files = CampaignFiles(database)
-            if args.artifact_action == "upload":
-                result = files.put(args.path).model_dump(mode="json")
-            else:
-                result = files.download(args.identifier, args.destination).model_dump(mode="json")
-            _emit_json(result)
-            return 0
-        if args.action in {"serve", "mcp"}:
-            from research_swarm.api.campaign import campaign_app, campaign_tools
-
-            if args.controller:
-                raise ValueError("This service reads a local campaign database")
-            reader = CampaignReader(_database(args))
-            if args.action == "mcp":
-                if args.token_file:
-                    raise ValueError("Local campaign MCP reads the selected database directly")
-                campaign_tools(reader).run(transport="stdio")
-            else:
-                import uvicorn
-
-                if not args.token_file:
-                    raise ValueError("Campaign HTTP reads require --token-file")
-                token = _token(args.token_file)
-                from research_swarm.api.worker import WorkerGrant
-
-                worker = None
-                if any((args.worker_campaign, args.worker_id, args.worker_token_file)):
-                    if not (args.worker_campaign and args.worker_token_file):
-                        raise ValueError(
-                            "Supply --worker-campaign and --worker-token-file together"
-                        )
-                    worker = WorkerGrant(
-                        args.worker_campaign, args.worker_id, _token(args.worker_token_file)
-                    )
-                uvicorn.run(
-                    campaign_app(reader, token, worker=worker), host=args.host, port=args.port
-                )
-            return 0
-        if args.action == "swarm" and args.swarm_action == "advise":
-            from research_swarm.swarm.agents import advise
-
-            if args.controller or args.token_file:
-                raise ValueError("Campaign advice reads a local campaign database")
-            result = asyncio.run(advise(_database(args), args))
-            _emit_json(result)
-            return 0 if result["status"] == "ok" else 3
-        if args.action == "swarm" and args.swarm_action == "worker":
-            from research_swarm.swarm.http_worker import run_worker
-
-            if args.state_dir or not args.controller or not args.token_file:
-                raise ValueError("Remote worker requires --controller and --token-file")
-            secret = _token(args.token_file)
-            try:
-                ran = asyncio.run(
-                    run_worker(args.spec, args.controller, secret, args.worker_id, once=args.once)
-                )
-            except httpx.HTTPStatusError as error:
-                raise ValueError(
-                    f"Worker request returned HTTP {error.response.status_code}"
-                ) from error
-            _emit_json({"worker_id": args.worker_id, "ran": ran})
-            return 0
-        if args.action == "new":
-            from research_swarm.swarm.cli_ux import write_scaffold_campaign
-
-            if args.controller or args.token_file or args.state_dir:
-                raise ValueError("Scaffolding a campaign writes a local YAML file")
-            result = write_scaffold_campaign(
-                args.path,
-                template=args.template,
-                campaign_id=args.campaign_id,
-                target=args.target,
-                command=args.command,
-                metric=args.metric,
-                direction=args.direction,
-                provider=args.provider,
-                model=args.model,
-                metric_regex=args.metric_regex,
-                force=args.force,
-            )
-            _emit_json(result)
-            return 0
-        if args.action == "run":
-            from research_swarm.swarm.cli_ux import run_spec_overrides
-            from research_swarm.swarm.private_files import campaign_database
-
-            if args.controller or args.token_file or (args.db and args.state_dir):
-                raise ValueError("Choose a local swarm database with --db or --state-dir")
-            database = args.db or campaign_database(
-                args.state_dir or args.spec.parent, project_directory=args.state_dir is None
-            )
-            try:
-                result, code = run_spec_overrides(
-                    args.spec,
-                    database,
-                    retry_exhausted=args.retry_exhausted,
-                    workers=args.workers,
-                    trials=args.trials,
-                    provider=args.provider,
-                    model=args.model,
-                    warm=args.warm,
-                    quiet=args.quiet,
-                )
-            except ValueError as error:
-                raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
-            _emit_json(result)
-            return code
-        if args.action == "status":
-            from research_swarm.swarm.cli_ux import campaign_status, render_status
-
-            if args.controller or args.token_file:
-                raise ValueError("Campaign status reads a local campaign database")
-            data = campaign_status(_database(args), args.campaign)
-            if args.as_json:
-                _emit_json(data)
-            else:
-                _emit_text(render_status(data) + "\n")
-            return 0
-        if args.action == "watch":
-            from research_swarm.swarm.cli_ux import watch_campaign
-
-            if args.controller:
-                with _read_client(args) as reader_client:
-                    watch_campaign(
-                        None,
-                        args.campaign,
-                        client=reader_client,
-                        interval=args.interval,
-                        once=args.once,
-                    )
-            else:
-                if args.token_file:
-                    raise ValueError("Local campaign watch uses filesystem access")
-                watch_campaign(
-                    _database(args),
-                    args.campaign,
-                    interval=args.interval,
-                    once=args.once,
-                )
-            return 0
-        if args.action == "diff":
-            from research_swarm.swarm.cli_ux import candidate_diff
-
-            if args.controller or args.token_file:
-                raise ValueError("Campaign diff reads a local campaign database")
-            _, _, diff_text = candidate_diff(_database(args), args.campaign, args.candidate)
-            _emit_text(diff_text if diff_text.endswith("\n") else diff_text + "\n")
-            return 0
-        if args.action == "apply":
-            from research_swarm.swarm.cli_ux import apply_candidate_diff
-
-            if args.controller or args.token_file:
-                raise ValueError("Applying a candidate diff requires a local campaign database")
-            result = apply_candidate_diff(
-                _database(args),
-                campaign_id=args.campaign,
-                candidate_id=args.candidate,
-                directory=args.directory,
-                dry_run=args.dry_run,
-            )
-            _emit_json(result)
-            return 0
-        if args.action == "submit":
-            from research_swarm.swarm.cli_ux import submit_cli_candidate
-
-            if args.controller or args.token_file:
-                raise ValueError("Submitting a candidate requires a local campaign database")
-            result = submit_cli_candidate(
-                _database(args),
-                args.campaign,
-                candidate_id=args.candidate_id,
-                params_json=args.params,
-                diff_file=args.diff,
-                text_file=args.text,
-                operator=args.operator,
-                family=args.family,
-                seed=args.seed,
-                fidelity=args.fidelity,
-            )
-            _emit_json(result)
-            return 0
-        if args.action == "swarm":
-            from research_swarm.swarm.command import run_campaign
-
-            if args.controller or args.token_file or (args.db and args.state_dir):
-                raise ValueError("Choose a local swarm database with --db or --state-dir")
-            from research_swarm.swarm.private_files import campaign_database
-
-            database = args.db or campaign_database(
-                args.state_dir or args.spec.parent, project_directory=args.state_dir is None
-            )
-            try:
-                result, code = run_campaign(
-                    args.spec, database, retry_exhausted=args.retry_exhausted
-                )
-            except ValueError as error:
-                raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
-            _emit_json(result)
-            return code
-        if args.action in {"budget", "events"}:
-            with _read_client(args) as reader_client:
-                if args.action == "budget":
-                    result = reader_client.budget(args.campaign_id)
-                else:
-                    result = reader_client.events(
-                        after=args.after, limit=args.limit, campaign_id=args.campaign
-                    )
-            _emit_json(result)
-            return 0
-        if args.action == "report" and args.file is None:
-            if not args.campaign or args.compare_file:
-                raise ValueError("Select one campaign with --campaign")
-            with _read_client(args) as reader_client:
-                snapshot = reader_client.snapshot(args.campaign)
-            objective = snapshot["research"]["objective"]["primary_metric"]
-            selectors = {
-                "metric": objective["name"],
-                "unit": objective["unit"],
-                "direction": objective["direction"],
-            }
-            for name, recorded in selectors.items():
-                requested = getattr(args, name)
-                if requested is not None and requested != recorded:
-                    raise ValueError(f"{name} does not match the recorded campaign")
-                setattr(args, name, recorded)
-            if args.comparison_digest is None:
-                args.comparison_digest = snapshot["comparison_digest"]
-            _emit_json(_plot_reports([snapshot], args))
-            return 0
-        if args.action == "report":
-            from research_swarm.swarm.report.plot import MAX_RUNS
-
-            if args.campaign or not all(
-                (args.metric, args.unit, args.direction, args.comparison_digest)
-            ):
-                raise ValueError(
-                    "Archived reports require a metric, unit, direction and comparison digest"
-                )
-
-            if args.controller or args.state_dir or args.token_file:
-                raise ValueError("Offline reports cannot mix live controller inputs")
-            if len(args.compare_file) >= MAX_RUNS:
-                raise ValueError("At most eight reports may be plotted")
-            _emit_json(
-                _plot_reports(
-                    [
-                        _read_json_object(path, limit=2 * 1024 * 1024)
-                        for path in [args.file, *args.compare_file]
-                    ],
-                    args,
-                )
-            )
-            return 0
-        if args.action == "init":
-            from research_swarm.swarm.private_files import (
-                campaign_database,
-                default_state_directory,
-                private_state_directory,
-            )
-            from research_swarm.swarm.store import SQLiteStore
-
-            if args.controller or args.token_file:
-                raise ValueError("Campaign initialization requires a local state directory")
-            database = campaign_database(args.state_dir or default_state_directory())
-            with private_state_directory(database.parent):
-                SQLiteStore(database)
-            _emit_json({"database": str(database)})
-            return 0
-        raise ValueError("Unknown campaign operation")
+        handler = _COMMAND_HANDLERS.get(args.action)
+        if handler is None:
+            raise ValueError("Unknown campaign operation")
+        return handler(args)
     except ResearchError as error:
         _emit_json(error.as_dict(), stream=sys.stderr)
         return 2
