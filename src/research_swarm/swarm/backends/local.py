@@ -7,11 +7,13 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from copy import copy
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from research_swarm.swarm.backends.capacity import Slots
@@ -44,6 +46,132 @@ def _numbers(path: Path) -> dict[str, float]:
     return {key: float(value) for key, value in values.items()}
 
 
+_WORKSPACE_IGNORED_NAMES = frozenset(
+    {".git", ".venv", "node_modules", ".research", "__pycache__", ".openclaw"}
+)
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _parse_metric_regex(pattern: str, metric_name: str, logs: Sequence[str]) -> dict[str, float]:
+    compiled = re.compile(pattern, re.MULTILINE)
+    combined = "\n".join(logs)
+    matches = list(compiled.finditer(combined))
+    if not matches:
+        raise ValueError(
+            f"metric_regex {pattern!r} did not match command output for metric {metric_name!r}"
+        )
+    last = matches[-1]
+    if compiled.groups >= 1:
+        raw = last.group(1)
+        if raw is None:
+            raw = next((group for group in last.groups() if group is not None), last.group(0))
+    else:
+        raw = last.group(0)
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"metric_regex matched {raw!r}, which is not a valid float for metric {metric_name!r}"
+        ) from exc
+    if not math.isfinite(value):
+        raise ValueError(
+            f"metric_regex matched non-finite value {raw!r} for metric {metric_name!r}"
+        )
+    return {metric_name: value}
+
+
+def _extract_diff_paths(diff_text: str) -> list[str]:
+    """Collect relative file paths referenced by unified diff headers outside hunks."""
+    from research_swarm.swarm.operators.llm import _parse_diff_header_path
+
+    lines = diff_text.splitlines(keepends=True)
+    idx = 0
+    paths: list[str] = []
+    seen: set[str] = set()
+    while idx < len(lines):
+        if lines[idx].startswith(("diff --git ", "index ", "old mode ", "new mode ")):
+            idx += 1
+            continue
+        if not lines[idx].startswith("--- ") or idx + 1 >= len(lines):
+            break
+        if not lines[idx + 1].startswith("+++ "):
+            break
+        from_path = _parse_diff_header_path(lines[idx], "--- ", "a/")
+        to_path = _parse_diff_header_path(lines[idx + 1], "+++ ", "b/")
+        idx += 2
+        if from_path == to_path and from_path not in seen:
+            seen.add(from_path)
+            paths.append(from_path)
+        while idx < len(lines) and lines[idx].startswith("@@ "):
+            match = _HUNK_HEADER.match(lines[idx])
+            if match is None:
+                return paths
+            old_count = int(match.group(2)) if match.group(2) is not None else 1
+            new_count = int(match.group(4)) if match.group(4) is not None else 1
+            idx += 1
+            seen_old = 0
+            seen_new = 0
+            while seen_old < old_count or seen_new < new_count:
+                if idx >= len(lines):
+                    return paths
+                raw_line = lines[idx]
+                idx += 1
+                if raw_line.startswith("\\ No newline at end of file"):
+                    continue
+                if not raw_line or raw_line[0] not in (" ", "-", "+"):
+                    return paths
+                if raw_line[0] in (" ", "-"):
+                    seen_old += 1
+                if raw_line[0] in (" ", "+"):
+                    seen_new += 1
+            if idx < len(lines) and lines[idx].startswith("\\ No newline at end of file"):
+                idx += 1
+    return paths
+
+
+def _prepare_workspace(task_dir: Path, workspace: Path, diff_text: str | None) -> Path:
+    """Copy task_dir into an isolated workspace and apply candidate.diff if present."""
+    source_root = task_dir.resolve(strict=True)
+    temp_parent = workspace.parent.parent.resolve()
+    temp_name = workspace.parent.name
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = {name for name in names if name in _WORKSPACE_IGNORED_NAMES}
+        if Path(directory).resolve() == temp_parent and temp_name in names:
+            ignored.add(temp_name)
+        return ignored
+
+    shutil.copytree(source_root, workspace, ignore=_ignore, symlinks=True)
+    if not diff_text:
+        return workspace
+
+    from research_swarm.swarm.operators.llm import (
+        _apply_unified_diff,
+        _validate_relative_path,
+    )
+
+    workspace_root = workspace.resolve()
+    base_files: dict[str, str] = {}
+    for raw_path in _extract_diff_paths(diff_text):
+        rel_path = _validate_relative_path(raw_path)
+        target = workspace_root / PurePosixPath(rel_path)
+        resolved = target.resolve()
+        if not resolved.is_relative_to(workspace_root):
+            raise ValueError(f"diff target {rel_path!r} escapes workspace")
+        if not resolved.is_file():
+            raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
+        base_files[rel_path] = resolved.read_text(encoding="utf-8")
+
+    patched = _apply_unified_diff(base_files, diff_text)
+    for rel_path, new_content in patched.items():
+        if new_content != base_files.get(rel_path):
+            target = workspace_root / PurePosixPath(rel_path)
+            if target.is_symlink():
+                target.unlink()
+            target.write_text(new_content, encoding="utf-8")
+    return workspace
+
+
 GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -66,8 +194,12 @@ class LocalBackend:
         *,
         device: str = "cpu",
         data_dir: Path | None = None,
+        apply_diff: bool = False,
     ) -> None:
+        if type(apply_diff) is not bool:
+            raise ValueError("apply_diff must be a boolean")
         self._slots = Slots(slots)
+        self._apply_diff = apply_diff
         self._env = _device_env(device)
         if data_dir is not None:
             data = data_dir.resolve(strict=True)
@@ -109,12 +241,41 @@ class LocalBackend:
             "SWARM_METRICS": str(metrics),
             "SWARM_USAGE": str(usage),
         }
+        backend_opts = getattr(spec, "options", {}).get("backend", {})
+        opt_apply_diff = (
+            backend_opts.get("apply_diff", False) if isinstance(backend_opts, dict) else False
+        )
+        if type(opt_apply_diff) is not bool:
+            raise ValueError("options.backend.apply_diff must be a boolean")
+        use_isolated = bool(spec.apply_diff or self._apply_diff or opt_apply_diff)
+        run_cwd: str | Path = spec.task_dir
+        if use_isolated:
+            workspace = directory / "workspace"
+            candidate_diff = attempt.trial.candidate.diff
+            try:
+                await asyncio.to_thread(
+                    _prepare_workspace, Path(spec.task_dir), workspace, candidate_diff
+                )
+            except (OSError, ValueError, UnicodeDecodeError) as error:
+                prefix = (
+                    "failed to apply candidate diff"
+                    if candidate_diff
+                    else "failed to prepare isolated workspace"
+                )
+                return Result(
+                    attempt=attempt,
+                    status="failed",
+                    error=f"{prefix}: {error}",
+                    failure_class="backend_setup",
+                )
+            run_cwd = workspace
+            env["SWARM_WORKDIR"] = str(workspace)
         error_message = None
         failure_class: FailureClass | None = None
         try:
             result = await run_async(
                 spec.command,
-                cwd=spec.task_dir,
+                cwd=run_cwd,
                 env=env,
                 timeout=spec.trial_timeout_seconds,
                 started=lambda: workload_started(attempt.attempt_id),
@@ -152,9 +313,12 @@ class LocalBackend:
             )
         if error_message is None:
             try:
-                measurements = _numbers(metrics)
-                if spec.metric not in measurements:
-                    raise ValueError(f"missing objective metric: {spec.metric}")
+                if metrics.exists() or spec.metric_regex is None:
+                    measurements = _numbers(metrics)
+                    if spec.metric not in measurements:
+                        raise ValueError(f"missing objective metric: {spec.metric}")
+                else:
+                    measurements = _parse_metric_regex(spec.metric_regex, spec.metric, logs)
             except (ValueError, OSError, OverflowError) as error:
                 error_message = str(error)
                 failure_class = "invalid_output"

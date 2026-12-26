@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +61,8 @@ class CampaignSpec:
     confirm_policy: Literal["end", "every"] = "end"
     backend: str | None = None
     worker: str | None = None
+    apply_diff: bool = False
+    metric_regex: str | None = None
     options: dict[str, Any] = field(default_factory=dict)
     seed: int = 0
     fidelity: float = 1.0
@@ -84,6 +87,13 @@ class CampaignSpec:
     confirmation_panel: str | None = None
 
     def __post_init__(self) -> None:
+        if self.metric_regex is not None:
+            if not self.metric_regex:
+                raise ValueError("metric_regex must be a non-empty regular expression")
+            try:
+                re.compile(self.metric_regex, re.MULTILINE)
+            except re.error as exc:
+                raise ValueError(f"Invalid metric_regex {self.metric_regex!r}: {exc}") from exc
         if self.full_fidelity_work is None and self.max_search_work is None:
             return
         if any(

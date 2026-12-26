@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.backends.capacity import Slots
-from research_swarm.swarm.backends.local import _device_env
+from research_swarm.swarm.backends.local import _device_env, _parse_metric_regex
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
 from research_swarm.swarm.resources import workload_started
 
@@ -252,9 +252,13 @@ def _parse_response(
         )
 
     try:
-        measurements = _validate_numbers(payload.get("metrics"), "metrics")
-        if spec.metric not in measurements:
-            raise ValueError(f"missing objective metric: {spec.metric}")
+        raw_metrics = payload.get("metrics")
+        if raw_metrics is None and spec.metric_regex is not None:
+            measurements = _parse_metric_regex(spec.metric_regex, spec.metric, logs)
+        else:
+            measurements = _validate_numbers(raw_metrics, "metrics")
+            if spec.metric not in measurements:
+                raise ValueError(f"missing objective metric: {spec.metric}")
     except (ValueError, OverflowError) as error:
         return (
             Result(
@@ -544,6 +548,11 @@ def from_spec(spec: CampaignSpec) -> WarmBackend:
     """Bind a warm persistent worker pool from campaign options.backend."""
     options = dict(getattr(spec, "options", {}).get("backend", {}))
     options.pop("warm", None)
+    opt_apply_diff = options.pop("apply_diff", False)
+    if type(opt_apply_diff) is not bool:
+        raise ValueError("options.backend.apply_diff must be a boolean")
+    if spec.apply_diff or opt_apply_diff:
+        raise ValueError("WarmBackend does not support apply_diff; use LocalBackend")
     data = options.pop("data_dir", None)
     if spec.resource == "gpu" and options.get("device", "cpu") == "cpu":
         raise ValueError("set options.backend.device to mps or cuda for GPU trials")
