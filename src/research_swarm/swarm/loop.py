@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from itertools import chain, islice, product
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from uuid import NAMESPACE_URL, uuid5
 
 from research_swarm.swarm.interfaces import (
@@ -353,17 +353,16 @@ class SwarmLoop:
 
         return await self.worker.run_once(self.spec, before_execute=record_search)
 
-    async def run(self, *, retry_exhausted: bool = False) -> RunSummary:
+    def _resolve_evaluation_mode(self) -> str:
         s = self.spec
         has_declared_panels = any(
             (s.panel_policy, s.search_panel, s.selection_panel, s.confirmation_panel)
         )
-        if s.evaluation_mode == "auto":
-            effective_mode = (
-                "calibrated" if (self.panels is not None or has_declared_panels) else "direct"
-            )
-        else:
-            effective_mode = s.evaluation_mode
+        effective_mode = (
+            ("calibrated" if (self.panels is not None or has_declared_panels) else "direct")
+            if s.evaluation_mode == "auto"
+            else s.evaluation_mode
+        )
         if effective_mode == "calibrated" and self.panels is None:
             raise ValueError("Configure a panel_policy or use evaluation_mode: direct/smoke")
         if effective_mode in {"direct", "smoke"} and (
@@ -372,6 +371,106 @@ class SwarmLoop:
             raise ValueError(
                 "Direct/smoke campaigns use direct metrics and cannot declare evaluation panels"
             )
+        return effective_mode
+
+    async def _restore_campaign_history(
+        self,
+        proposer: Proposer,
+        recorded: Sequence[Result],
+        cursor: int,
+        defer_confirm: bool,
+        checkpoints: _PanelCheckpointStore | None,
+        binding: str | None,
+    ) -> int:
+        s = self.spec
+        incumbent = self.store.incumbent(s.campaign_id)
+        for result in recorded:
+            self.population.add(result)
+            self._observed_trials.add(result.attempt.trial.trial_id)
+            proposer.tell(result)
+            if (
+                incumbent
+                and result.status == "ok"
+                and result.attempt.trial.trial_id == incumbent[0]
+            ):
+                score = result.metrics[s.metric] if incumbent[1] is None else incumbent[1]
+                self.incumbent = Ranked(result, score, incumbent[2])
+        checkpoint_matched = bool(
+            checkpoints
+            and binding
+            and checkpoints.has_panel_checkpoint(
+                s.campaign_id, json.dumps([binding, cursor + len(recorded), incumbent])
+            )
+        )
+        if recorded and not checkpoint_matched:
+            if defer_confirm:
+                if any(result.status == "ok" for result in recorded):
+                    self._needs_confirm = True
+            else:
+                await self._select(confirm=True)
+        return cursor + len(recorded)
+
+    def _search_work_left(self, seen: set[str], read_fidelities: Any) -> int | None:
+        s = self.spec
+        if s.max_search_work is None or s.full_fidelity_work is None:
+            return None
+        fidelities: dict[str, float] = (
+            read_fidelities(s.campaign_id)
+            if read_fidelities is not None
+            else {t.trial_id: t.fidelity for t in self.store.trials(s.campaign_id)}
+        )
+        seen.update(fidelities)
+        return s.max_search_work - sum(
+            search_work(f, s.full_fidelity_work) for f in fidelities.values()
+        )
+
+    def _filter_static_candidates(
+        self, batch: Sequence[Candidate], room: int
+    ) -> tuple[Sequence[Candidate], list[tuple[Candidate, VerificationResult]]]:
+        proposed = len(batch)
+        if not (
+            proposed and proposed <= room and isinstance(self.verifier, StaticCandidateVerifier)
+        ):
+            return batch, []
+        approved: list[Candidate] = []
+        rejected: list[tuple[Candidate, VerificationResult]] = []
+        for candidate in batch:
+            if not isinstance(candidate, Candidate):
+                approved.append(candidate)
+                continue
+            check = self.verifier.verify_candidate(candidate)
+            if check.approved:
+                approved.append(candidate)
+            else:
+                rejected.append((candidate, check))
+                self.verification_rejections.append((candidate.candidate_id, check))
+                _LOGGER.warning(
+                    "Static verifier rejected candidate %s (%s): %s",
+                    candidate.candidate_id,
+                    ",".join(check.flags) or check.stage,
+                    check.reason,
+                )
+        return approved, rejected
+
+    def _collect_proposer_usage(
+        self, read_usage: Any, read_store_usage: Any
+    ) -> dict[str, int] | None:
+        if callable(read_store_usage):
+            persisted = read_store_usage(self.spec.campaign_id)
+            if callable(read_usage) or any(
+                int(persisted[key]) > 0 for key in ("requests", "input_tokens", "output_tokens")
+            ):
+                return {
+                    "requests": int(persisted["requests"]),
+                    "input_tokens": int(persisted["input_tokens"]),
+                    "output_tokens": int(persisted["output_tokens"]),
+                }
+            return None
+        return dict(read_usage()) if callable(read_usage) else None
+
+    async def run(self, *, retry_exhausted: bool = False) -> RunSummary:
+        s = self.spec
+        effective_mode = self._resolve_evaluation_mode()
         defer_confirm = self.panels is not None and s.confirm_policy == "end"
         self._needs_confirm = False
         register_panels = getattr(self.store, "register_panel_campaign", None)
@@ -407,36 +506,15 @@ class SwarmLoop:
             record = getattr(self.store, "record_panel_outcome", None)
             if self._panel_binding and record is not None:
                 record(s.campaign_id, self._panel_binding, calibration)
-        incumbent = self.store.incumbent(s.campaign_id)
-        for result in recorded:
-            self.population.add(result)
-            self._observed_trials.add(result.attempt.trial.trial_id)
-            proposer.tell(result)
-            if (
-                incumbent
-                and result.status == "ok"
-                and result.attempt.trial.trial_id == incumbent[0]
-            ):
-                score = result.metrics[s.metric] if incumbent[1] is None else incumbent[1]
-                self.incumbent = Ranked(result, score, incumbent[2])
         checkpoints = self.store if isinstance(self.store, _PanelCheckpointStore) else None
         binding = self._panel_binding
-        checkpoint_matched = bool(
-            checkpoints
-            and binding
-            and checkpoints.has_panel_checkpoint(
-                s.campaign_id, json.dumps([binding, cursor + len(recorded), incumbent])
-            )
+        cursor = await self._restore_campaign_history(
+            proposer, recorded, cursor, defer_confirm, checkpoints, binding
         )
-        if recorded and not checkpoint_matched:
-            if defer_confirm:
-                if any(result.status == "ok" for result in recorded):
-                    self._needs_confirm = True
-            else:
-                await self._select(confirm=True)
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
             restore(previous)
+
         read_usage = getattr(proposer, "proposer_usage", None)
         record_proposer_usage = getattr(self.store, "record_proposer_usage", None)
         read_store_usage = getattr(self.store, "proposer_usage", None)
@@ -471,28 +549,23 @@ class SwarmLoop:
             d_in = max(0, cur_in - prev_in)
             d_out = max(0, cur_out - prev_out)
             prev_requests, prev_in, prev_out = cur_req, cur_in, cur_out
-            if not (d_req or d_in or d_out):
+            if not (d_req or d_in or d_out) or not callable(record_proposer_usage):
                 return
-            if callable(record_proposer_usage):
-                delta_cost = _price(s, 0.0, d_in, d_out)
-                record_proposer_usage(
-                    s.campaign_id,
-                    requests=d_req,
-                    input_tokens=d_in,
-                    output_tokens=d_out,
-                    cost=delta_cost,
-                )
+            record_proposer_usage(
+                s.campaign_id,
+                requests=d_req,
+                input_tokens=d_in,
+                output_tokens=d_out,
+                cost=_price(s, 0.0, d_in, d_out),
+            )
 
         def _cost_exhausted() -> bool:
             if s.max_cost is None or not callable(read_spent_cost):
                 return False
             spent = Decimal(str(read_spent_cost(s.campaign_id)))
             limit = Decimal(str(s.max_cost))
-            if spent > limit:
-                return True
-            return spent >= limit and (limit > 0 or proposer_priced)
+            return spent > limit or (spent >= limit and (limit > 0 or proposer_priced))
 
-        cursor += len(recorded)
         pending: set[asyncio.Task[bool]] = set()
         no_claim = False
         declined_offers: set[str] = set()
@@ -505,17 +578,7 @@ class SwarmLoop:
                     seen.update(trial.trial_id for trial in self.store.trials(s.campaign_id))
                 queued, running = self.store.queue_depth(s.campaign_id)
                 slots = min(s.max_workers - len(pending), self.backend.free_slots(s))
-                work_left = None
-                if s.max_search_work is not None and s.full_fidelity_work is not None:
-                    fidelities: dict[str, float] = (
-                        read_fidelities(s.campaign_id)
-                        if read_fidelities is not None
-                        else {t.trial_id: t.fidelity for t in self.store.trials(s.campaign_id)}
-                    )
-                    seen.update(fidelities)
-                    work_left = s.max_search_work - sum(
-                        search_work(f, s.full_fidelity_work) for f in fidelities.values()
-                    )
+                work_left = self._search_work_left(seen, read_fidelities)
                 room = min(
                     s.max_trials - len(seen), s.max_workers - queued - running, slots - queued
                 )
@@ -547,33 +610,9 @@ class SwarmLoop:
                             if isinstance(candidate, Candidate):
                                 validate_seed(candidate.seed)
                     if proposed or reason == "proposal_timeout":
-                        filtered_batch: Sequence[Candidate] = batch
-                        static_rejected_in_batch: list[tuple[Candidate, VerificationResult]] = []
-                        if (
-                            proposed
-                            and proposed <= room
-                            and isinstance(self.verifier, StaticCandidateVerifier)
-                        ):
-                            approved_candidates: list[Candidate] = []
-                            for candidate in batch:
-                                if not isinstance(candidate, Candidate):
-                                    approved_candidates.append(candidate)
-                                    continue
-                                check = self.verifier.verify_candidate(candidate)
-                                if check.approved:
-                                    approved_candidates.append(candidate)
-                                else:
-                                    static_rejected_in_batch.append((candidate, check))
-                                    self.verification_rejections.append(
-                                        (candidate.candidate_id, check)
-                                    )
-                                    _LOGGER.warning(
-                                        "Static verifier rejected candidate %s (%s): %s",
-                                        candidate.candidate_id,
-                                        ",".join(check.flags) or check.stage,
-                                        check.reason,
-                                    )
-                            filtered_batch = approved_candidates
+                        filtered_batch, static_rejected_in_batch = self._filter_static_candidates(
+                            batch, room
+                        )
                         trials = _returned_trials(s, filtered_batch, room, remaining_seconds)
                         if work_left is not None and s.full_fidelity_work is not None:
                             trials = _affordable_trials(
@@ -619,8 +658,6 @@ class SwarmLoop:
                             and not queued
                             and remaining_seconds() > 0
                         ):
-                            # A serial proposer may offer a full refit before its next short screen.
-                            # Bound unsuccessful asks from a plugin that only emits oversized work.
                             offered = {_trial(s, candidate).trial_id for candidate in batch}
                             new_offers = offered - seen - declined_offers
                             if not (pending or running) and (
@@ -663,7 +700,6 @@ class SwarmLoop:
                     no_claim = not any(await asyncio.gather(*done))
                     continue
                 if running:
-                    # Another worker may finish or expire. run_once also sweeps old heartbeats.
                     await asyncio.sleep(0.25)
                     await self._run_worker()
                     continue
@@ -703,21 +739,6 @@ class SwarmLoop:
             )
         _flush_proposer_usage()
         archive = self.population.archive
-        proposer_usage: dict[str, int] | None
-        if callable(read_store_usage):
-            persisted = read_store_usage(s.campaign_id)
-            if callable(read_usage) or any(
-                int(persisted[key]) > 0 for key in ("requests", "input_tokens", "output_tokens")
-            ):
-                proposer_usage = {
-                    "requests": int(persisted["requests"]),
-                    "input_tokens": int(persisted["input_tokens"]),
-                    "output_tokens": int(persisted["output_tokens"]),
-                }
-            else:
-                proposer_usage = None
-        else:
-            proposer_usage = dict(read_usage()) if callable(read_usage) else None
         return RunSummary(
             s.campaign_id,
             effective_mode,
@@ -728,5 +749,5 @@ class SwarmLoop:
             sum(r.status == "lost" for r in archive),
             self.incumbent,
             tuple(self.population.top()),
-            proposer_usage,
+            self._collect_proposer_usage(read_usage, read_store_usage),
         )
