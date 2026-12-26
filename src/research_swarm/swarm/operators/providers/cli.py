@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -13,80 +12,12 @@ from typing import Any
 from research_swarm.swarm.operators.providers.base import (
     ProviderError,
     UsageTotals,
+    _extract_json_object,
     _non_negative_int,
     _strip_code_fences,
+    _validate_timeout,
 )
 from research_swarm.swarm.process import run_async
-
-
-class SubprocessAgent:
-    def __init__(
-        self,
-        command: Sequence[str],
-        *,
-        cwd: Path | None = None,
-        env: Mapping[str, str] | None = None,
-        timeout: float = 300.0,
-    ) -> None:
-        if not command or any(not part for part in command):
-            raise ValueError("SubprocessAgent command must be a non-empty sequence of strings")
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be finite and positive")
-        self.command = tuple(command)
-        self.cwd = cwd
-        self.env = dict(env) if env is not None else None
-        self.timeout = timeout
-        self.usage = UsageTotals()
-
-    def __repr__(self) -> str:
-        return f"SubprocessAgent(command={self.command!r}, cwd={self.cwd!r})"
-
-    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
-        payload = json.dumps({"prompt": prompt, "schema": schema, "seed": seed}).encode("utf-8")
-        merged_env = {**os.environ, **self.env} if self.env is not None else None
-        try:
-            completed = await run_async(
-                self.command,
-                timeout=self.timeout,
-                input=payload,
-                cwd=self.cwd,
-                env=merged_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"Agent command timed out after {self.timeout}s") from exc
-
-        if completed.returncode != 0:
-            stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()[:512]
-            detail = f": {stderr}" if stderr else ""
-            raise ProviderError(f"Agent command exited with status {completed.returncode}{detail}")
-
-        raw = (completed.stdout or b"").decode("utf-8", errors="replace")
-        cleaned = _strip_code_fences(raw)
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError as exc:
-            raise ProviderError("Agent command stdout did not contain valid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise ProviderError("Agent command stdout must be a JSON object")
-        usage = parsed.get("usage")
-        if isinstance(usage, Mapping):
-            in_tokens = usage.get("input_tokens")
-            if in_tokens is None:
-                in_tokens = usage.get("prompt_tokens")
-            out_tokens = usage.get("output_tokens")
-            if out_tokens is None:
-                out_tokens = usage.get("completion_tokens")
-            self.usage.record(
-                requests=1,
-                input_tokens=_non_negative_int(in_tokens),
-                output_tokens=_non_negative_int(out_tokens),
-            )
-            schema_props = schema.get("properties")
-            if not (isinstance(schema_props, Mapping) and "usage" in schema_props):
-                parsed = {k: v for k, v in parsed.items() if k != "usage"}
-        else:
-            self.usage.record(requests=1)
-        return json.dumps(parsed)
 
 
 def _format_cli_prompt(prompt: str, schema: dict[str, Any], seed: int) -> str:
@@ -98,20 +29,66 @@ def _format_cli_prompt(prompt: str, schema: dict[str, Any], seed: int) -> str:
     )
 
 
-def _extract_usage_counts(usage: Mapping[str, Any]) -> tuple[int, int]:
+def _extract_usage_counts(
+    usage: Mapping[str, Any], *, include_cache: bool = True
+) -> tuple[int, int]:
     in_raw = usage.get("input_tokens")
     if in_raw is None:
         in_raw = usage.get("prompt_tokens")
-    input_tokens = (
-        _non_negative_int(in_raw)
-        + _non_negative_int(usage.get("cache_creation_input_tokens"))
-        + _non_negative_int(usage.get("cache_read_input_tokens"))
-    )
+    input_tokens = _non_negative_int(in_raw)
+    if include_cache:
+        input_tokens += _non_negative_int(
+            usage.get("cache_creation_input_tokens")
+        ) + _non_negative_int(usage.get("cache_read_input_tokens"))
     out_raw = usage.get("output_tokens")
     if out_raw is None:
         out_raw = usage.get("completion_tokens")
     output_tokens = _non_negative_int(out_raw)
     return input_tokens, output_tokens
+
+
+def _strip_unrequested_usage(parsed: dict[str, Any], schema: Mapping[str, Any]) -> dict[str, Any]:
+    schema_props = schema.get("properties")
+    if isinstance(schema_props, Mapping) and "usage" in schema_props:
+        return parsed
+    return {k: v for k, v in parsed.items() if k != "usage"}
+
+
+async def _run_cli_subprocess(
+    argv: Sequence[str],
+    *,
+    label: str,
+    timeout: float,
+    cwd: Path | None,
+    env: Mapping[str, str] | None,
+    stdin_bytes: bytes | None = None,
+    wrap_os_error: bool = False,
+    fallback_stdout_on_error: bool = False,
+) -> str:
+    merged_env = {**os.environ, **env} if env is not None else None
+    try:
+        completed = await run_async(
+            argv,
+            timeout=timeout,
+            input=stdin_bytes,
+            cwd=cwd,
+            env=merged_env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"{label} timed out after {timeout}s") from exc
+    except OSError as exc:
+        if wrap_os_error:
+            raise ProviderError(f"{label} failed to start: {exc}") from exc
+        raise
+
+    if completed.returncode != 0:
+        stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
+        if fallback_stdout_on_error and not stderr:
+            stderr = (completed.stdout or b"").decode("utf-8", errors="replace").strip()
+        detail = f": {stderr[:512]}" if stderr else ""
+        raise ProviderError(f"{label} exited with status {completed.returncode}{detail}")
+
+    return (completed.stdout or b"").decode("utf-8", errors="replace")
 
 
 def _extract_text_value(value: Any) -> str | None:
@@ -210,7 +187,99 @@ def _parse_codex_events(raw: str) -> list[dict[str, Any]]:
     raise ProviderError("Codex CLI stdout did not contain valid JSON")
 
 
-class ClaudeCLI:
+class SubprocessAgent:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        if not command or any(not part for part in command):
+            raise ValueError("SubprocessAgent command must be a non-empty sequence of strings")
+        _validate_timeout(timeout, allow_none=False)
+        self.command = tuple(command)
+        self.cwd = cwd
+        self.env = dict(env) if env is not None else None
+        self.timeout = timeout
+        self.usage = UsageTotals()
+
+    def __repr__(self) -> str:
+        return f"SubprocessAgent(command={self.command!r}, cwd={self.cwd!r})"
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        payload = json.dumps({"prompt": prompt, "schema": schema, "seed": seed}).encode("utf-8")
+        raw = await _run_cli_subprocess(
+            self.command,
+            label="Agent command",
+            timeout=self.timeout,
+            cwd=self.cwd,
+            env=self.env,
+            stdin_bytes=payload,
+        )
+        parsed = _extract_json_object(
+            raw,
+            invalid_json_error="Agent command stdout did not contain valid JSON",
+            non_object_error="Agent command stdout must be a JSON object",
+        )
+        usage = parsed.get("usage")
+        if isinstance(usage, Mapping):
+            in_tokens, out_tokens = _extract_usage_counts(usage, include_cache=False)
+            self.usage.record(requests=1, input_tokens=in_tokens, output_tokens=out_tokens)
+            parsed = _strip_unrequested_usage(parsed, schema)
+        else:
+            self.usage.record(requests=1)
+        return json.dumps(parsed)
+
+
+class _CLIProvider:
+    """Shared initialization and subprocess execution for native coding-agent CLIs."""
+
+    def __init__(
+        self,
+        model: str | None,
+        *,
+        binary: str,
+        extra_args: Sequence[str] = (),
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        cls_name = type(self).__name__
+        if not binary or not binary.strip():
+            raise ValueError(f"{cls_name} binary must be non-empty")
+        if model is not None and not model.strip():
+            raise ValueError(f"{cls_name} model must be non-empty when provided")
+        if any(not isinstance(arg, str) or not arg for arg in extra_args):
+            raise ValueError("extra_args entries must be non-empty strings")
+        _validate_timeout(timeout, allow_none=False)
+        self.model = model.strip() if model is not None else None
+        self.binary = binary.strip()
+        self.extra_args = tuple(extra_args)
+        self.cwd = cwd
+        self.env = dict(env) if env is not None else None
+        self.timeout = timeout
+        self.usage = UsageTotals()
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(model={self.model!r}, binary={self.binary!r}, cwd={self.cwd!r})"
+        )
+
+    async def _invoke(self, argv: Sequence[str], *, label: str) -> str:
+        return await _run_cli_subprocess(
+            argv,
+            label=label,
+            timeout=self.timeout,
+            cwd=self.cwd,
+            env=self.env,
+            wrap_os_error=True,
+            fallback_stdout_on_error=True,
+        )
+
+
+class ClaudeCLI(_CLIProvider):
     """Native provider invoking Claude Code CLI directly via claude -p --output-format json."""
 
     def __init__(
@@ -223,61 +292,29 @@ class ClaudeCLI:
         env: Mapping[str, str] | None = None,
         timeout: float = 300.0,
     ) -> None:
-        if not binary or not binary.strip():
-            raise ValueError("ClaudeCLI binary must be non-empty")
-        if model is not None and not model.strip():
-            raise ValueError("ClaudeCLI model must be non-empty when provided")
-        if any(not isinstance(arg, str) or not arg for arg in extra_args):
-            raise ValueError("extra_args entries must be non-empty strings")
-        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be finite and positive")
-        self.model = model.strip() if model is not None else None
-        self.binary = binary.strip()
-        self.extra_args = tuple(extra_args)
-        self.cwd = cwd
-        self.env = dict(env) if env is not None else None
-        self.timeout = timeout
-        self.usage = UsageTotals()
+        super().__init__(
+            model,
+            binary=binary,
+            extra_args=extra_args,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+        )
 
-    def __repr__(self) -> str:
-        return f"ClaudeCLI(model={self.model!r}, binary={self.binary!r}, cwd={self.cwd!r})"
-
-    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
-        prompt_with_schema = _format_cli_prompt(prompt, schema, seed)
+    def _build_argv(self, prompt_with_schema: str) -> list[str]:
         argv: list[str] = [self.binary, "-p", "--output-format", "json"]
         if self.model is not None:
             argv.extend(["--model", self.model])
         argv.extend(self.extra_args)
         argv.append(prompt_with_schema)
-        merged_env = {**os.environ, **self.env} if self.env is not None else None
-        try:
-            completed = await run_async(
-                argv,
-                timeout=self.timeout,
-                cwd=self.cwd,
-                env=merged_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"Claude CLI timed out after {self.timeout}s") from exc
-        except OSError as exc:
-            raise ProviderError(f"Claude CLI failed to start: {exc}") from exc
+        return argv
 
-        if completed.returncode != 0:
-            stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
-            if not stderr:
-                stderr = (completed.stdout or b"").decode("utf-8", errors="replace").strip()
-            detail = f": {stderr[:512]}" if stderr else ""
-            raise ProviderError(f"Claude CLI exited with status {completed.returncode}{detail}")
-
-        raw = (completed.stdout or b"").decode("utf-8", errors="replace")
-        cleaned = _strip_code_fences(raw)
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError as exc:
-            raise ProviderError("Claude CLI stdout did not contain valid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise ProviderError("Claude CLI stdout must be a JSON object")
-
+    def _parse_response(self, raw: str, schema: dict[str, Any]) -> str:
+        parsed = _extract_json_object(
+            raw,
+            invalid_json_error="Claude CLI stdout did not contain valid JSON",
+            non_object_error="Claude CLI stdout must be a JSON object",
+        )
         if parsed.get("is_error") is True:
             err_detail = str(parsed.get("result") or parsed.get("error") or "unknown error")[:512]
             raise ProviderError(f"Claude CLI reported an error: {err_detail}")
@@ -296,24 +333,24 @@ class ClaudeCLI:
             if isinstance(result_val, Mapping):
                 return json.dumps(result_val)
             if isinstance(result_val, str):
-                inner = _strip_code_fences(result_val)
-                if not inner:
-                    raise ProviderError("Claude CLI envelope contained an empty result")
-                try:
-                    inner_parsed = json.loads(inner)
-                except json.JSONDecodeError as exc:
-                    raise ProviderError("Claude CLI result did not contain valid JSON") from exc
-                if not isinstance(inner_parsed, dict):
-                    raise ProviderError("Claude CLI result must be a JSON object")
+                inner_parsed = _extract_json_object(
+                    result_val,
+                    empty_error="Claude CLI envelope contained an empty result",
+                    invalid_json_error="Claude CLI result did not contain valid JSON",
+                    non_object_error="Claude CLI result must be a JSON object",
+                )
                 return json.dumps(inner_parsed)
             raise ProviderError("Claude CLI envelope contained an unsupported result type")
 
-        if not (isinstance(schema_props, Mapping) and "usage" in schema_props):
-            parsed = {k: v for k, v in parsed.items() if k != "usage"}
-        return json.dumps(parsed)
+        return json.dumps(_strip_unrequested_usage(parsed, schema))
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        argv = self._build_argv(_format_cli_prompt(prompt, schema, seed))
+        raw = await self._invoke(argv, label="Claude CLI")
+        return self._parse_response(raw, schema)
 
 
-class CodexCLI:
+class CodexCLI(_CLIProvider):
     """Native provider invoking OpenAI Codex CLI directly via codex exec --json."""
 
     def __init__(
@@ -326,55 +363,24 @@ class CodexCLI:
         env: Mapping[str, str] | None = None,
         timeout: float = 300.0,
     ) -> None:
-        if not binary or not binary.strip():
-            raise ValueError("CodexCLI binary must be non-empty")
-        if model is not None and not model.strip():
-            raise ValueError("CodexCLI model must be non-empty when provided")
-        if any(not isinstance(arg, str) or not arg for arg in extra_args):
-            raise ValueError("extra_args entries must be non-empty strings")
-        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be finite and positive")
-        self.model = model.strip() if model is not None else None
-        self.binary = binary.strip()
-        self.extra_args = tuple(extra_args)
-        self.cwd = cwd
-        self.env = dict(env) if env is not None else None
-        self.timeout = timeout
-        self.usage = UsageTotals()
+        super().__init__(
+            model,
+            binary=binary,
+            extra_args=extra_args,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+        )
 
-    def __repr__(self) -> str:
-        return f"CodexCLI(model={self.model!r}, binary={self.binary!r}, cwd={self.cwd!r})"
-
-    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
-        prompt_with_schema = _format_cli_prompt(prompt, schema, seed)
+    def _build_argv(self, prompt_with_schema: str) -> list[str]:
         argv: list[str] = [self.binary, "exec", "--json"]
         if self.model is not None:
             argv.extend(["-m", self.model])
         argv.extend(self.extra_args)
         argv.append(prompt_with_schema)
-        merged_env = {**os.environ, **self.env} if self.env is not None else None
-        try:
-            completed = await run_async(
-                argv,
-                timeout=self.timeout,
-                cwd=self.cwd,
-                env=merged_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"Codex CLI timed out after {self.timeout}s") from exc
-        except OSError as exc:
-            raise ProviderError(f"Codex CLI failed to start: {exc}") from exc
+        return argv
 
-        if completed.returncode != 0:
-            stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
-            if not stderr:
-                stderr = (completed.stdout or b"").decode("utf-8", errors="replace").strip()
-            detail = f": {stderr[:512]}" if stderr else ""
-            raise ProviderError(f"Codex CLI exited with status {completed.returncode}{detail}")
-
-        raw = (completed.stdout or b"").decode("utf-8", errors="replace")
-        events = _parse_codex_events(raw)
-
+    def _parse_events(self, events: list[dict[str, Any]], schema: dict[str, Any]) -> str:
         total_in = 0
         total_out = 0
         last_text: str | None = None
@@ -393,15 +399,12 @@ class CodexCLI:
                 last_error = err_text
 
         if last_text is not None:
-            cleaned = _strip_code_fences(last_text)
-            if not cleaned:
-                raise ProviderError("Codex CLI final message was empty")
-            try:
-                parsed_msg = json.loads(cleaned)
-            except json.JSONDecodeError as exc:
-                raise ProviderError("Codex CLI final message did not contain valid JSON") from exc
-            if not isinstance(parsed_msg, dict):
-                raise ProviderError("Codex CLI final message must be a JSON object")
+            parsed_msg = _extract_json_object(
+                last_text,
+                empty_error="Codex CLI final message was empty",
+                invalid_json_error="Codex CLI final message did not contain valid JSON",
+                non_object_error="Codex CLI final message must be a JSON object",
+            )
             self.usage.record(requests=1, input_tokens=total_in, output_tokens=total_out)
             return json.dumps(parsed_msg)
 
@@ -409,11 +412,12 @@ class CodexCLI:
             raise ProviderError(f"Codex CLI reported an error: {last_error[:512]}")
 
         if len(events) == 1 and "type" not in events[0]:
-            single = events[0]
             self.usage.record(requests=1, input_tokens=total_in, output_tokens=total_out)
-            schema_props = schema.get("properties")
-            if not (isinstance(schema_props, Mapping) and "usage" in schema_props):
-                single = {k: v for k, v in single.items() if k != "usage"}
-            return json.dumps(single)
+            return json.dumps(_strip_unrequested_usage(events[0], schema))
 
         raise ProviderError("Codex CLI output did not contain an agent message")
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        argv = self._build_argv(_format_cli_prompt(prompt, schema, seed))
+        raw = await self._invoke(argv, label="Codex CLI")
+        return self._parse_events(_parse_codex_events(raw), schema)

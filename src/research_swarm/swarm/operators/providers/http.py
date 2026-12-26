@@ -23,6 +23,7 @@ from research_swarm.swarm.operators.providers.base import (
     _sanitize_httpx_error,
     _strip_code_fences,
     _validate_retry_config,
+    _validate_timeout,
 )
 
 
@@ -30,6 +31,55 @@ class _OllamaResponse(BaseModel):
     response: str
     prompt_eval_count: int | None = None
     eval_count: int | None = None
+
+
+def _resolve_ollama_base_url(base_url: str | None, host: str | None, port: int) -> str:
+    if base_url is not None and base_url.strip():
+        return _normalize_base_url(base_url)
+    if host is not None and host.strip():
+        cleaned_host = host.strip()
+        return (
+            _normalize_base_url(cleaned_host)
+            if "://" in cleaned_host
+            else f"http://{cleaned_host}:{port}"
+        )
+    if env_host := os.environ.get("OLLAMA_HOST", "").strip():
+        return _normalize_base_url(env_host)
+    return f"http://127.0.0.1:{port}"
+
+
+async def _post_json_endpoint(
+    *,
+    url: str,
+    base_url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    secret: str | None,
+    timeout: float | None,
+    max_retries: int,
+    retry_base_delay: float,
+    endpoint_label: str,
+) -> Any:
+    try:
+        async with httpx.AsyncClient(
+            trust_env=not _is_loopback(base_url), timeout=timeout
+        ) as client:
+            response = await _post_with_retry(
+                client,
+                url,
+                json_body=body,
+                headers=headers,
+                max_retries=max_retries,
+                retry_base_delay=retry_base_delay,
+            )
+            return response.json()
+    except httpx.HTTPError as exc:
+        sanitized = _sanitize_httpx_error(exc, secret)
+        if sanitized is not exc:
+            raise sanitized from None
+        raise
+    except json.JSONDecodeError as exc:
+        raise ProviderError(f"{endpoint_label} endpoint returned invalid JSON") from exc
 
 
 class Ollama:
@@ -49,27 +99,14 @@ class Ollama:
             raise ValueError("Ollama model must be non-empty")
         if num_predict < 1:
             raise ValueError("num_predict must be positive")
-        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
-            raise ValueError("timeout must be finite and positive")
+        _validate_timeout(timeout)
         _validate_retry_config(max_retries, retry_base_delay)
         self.model = model
         self.num_predict = num_predict
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
-        if base_url is not None and base_url.strip():
-            resolved = _normalize_base_url(base_url)
-        elif host is not None and host.strip():
-            cleaned_host = host.strip()
-            resolved = (
-                _normalize_base_url(cleaned_host)
-                if "://" in cleaned_host
-                else f"http://{cleaned_host}:{port}"
-            )
-        elif env_host := os.environ.get("OLLAMA_HOST", "").strip():
-            resolved = _normalize_base_url(env_host)
-        else:
-            resolved = f"http://127.0.0.1:{port}"
+        resolved = _resolve_ollama_base_url(base_url, host, port)
         self.base_url = resolved
         self.url = resolved if resolved.endswith("/api/generate") else f"{resolved}/api/generate"
         self.usage = UsageTotals()
@@ -125,8 +162,7 @@ class OpenAICompatible:
             raise ValueError(f"Unsupported json_mode: {json_mode!r}")
         if temperature is not None and not math.isfinite(temperature):
             raise ValueError("temperature must be finite")
-        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
-            raise ValueError("timeout must be finite and positive")
+        _validate_timeout(timeout)
         _validate_retry_config(max_retries, retry_base_delay)
         self.model = model
         self.base_url = _normalize_base_url(base_url)
@@ -148,12 +184,13 @@ class OpenAICompatible:
             f"json_mode={self.json_mode!r})"
         )
 
-    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
-        key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
+    def _build_headers(self, key: str | None) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json", **self.extra_headers}
         if key is not None:
             headers["Authorization"] = f"Bearer {key}"
+        return headers
 
+    def _build_body(self, prompt: str, schema: dict[str, Any], seed: int) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -171,51 +208,26 @@ class OpenAICompatible:
                     "schema": schema,
                 },
             }
-        elif self.json_mode == "json_object":
-            body["messages"] = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Respond with a single JSON object conforming to this JSON Schema:\n"
-                        + json.dumps(schema)
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ]
+            return body
+
+        if self.json_mode == "json_object":
+            instruction = (
+                "Respond with a single JSON object conforming to this JSON Schema:\n"
+                + json.dumps(schema)
+            )
             body["response_format"] = {"type": "json_object"}
         else:
-            body["messages"] = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Respond ONLY with a valid JSON object matching this JSON Schema:\n"
-                        + json.dumps(schema)
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ]
+            instruction = (
+                "Respond ONLY with a valid JSON object matching this JSON Schema:\n"
+                + json.dumps(schema)
+            )
+        body["messages"] = [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": prompt},
+        ]
+        return body
 
-        try:
-            async with httpx.AsyncClient(
-                trust_env=not _is_loopback(self.base_url), timeout=self.timeout
-            ) as client:
-                response = await _post_with_retry(
-                    client,
-                    self.url,
-                    json_body=body,
-                    headers=headers,
-                    max_retries=self.max_retries,
-                    retry_base_delay=self.retry_base_delay,
-                )
-                data = response.json()
-        except httpx.HTTPError as exc:
-            sanitized = _sanitize_httpx_error(exc, key)
-            if sanitized is not exc:
-                raise sanitized from None
-            raise
-        except json.JSONDecodeError as exc:
-            raise ProviderError("OpenAI-compatible endpoint returned invalid JSON") from exc
-
+    def _extract_content(self, data: Any) -> str:
         if not isinstance(data, dict):
             raise ProviderError("OpenAI-compatible response was not a JSON object")
         usage = data.get("usage")
@@ -227,6 +239,7 @@ class OpenAICompatible:
             )
         else:
             self.usage.record(requests=1)
+
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError("OpenAI-compatible response contained no choices")
@@ -244,10 +257,26 @@ class OpenAICompatible:
             text = content
         else:
             raise ProviderError("OpenAI-compatible response contained no text content")
+
         cleaned = _strip_code_fences(text)
         if not cleaned:
             raise ProviderError("OpenAI-compatible response contained empty content")
         return cleaned
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
+        data = await _post_json_endpoint(
+            url=self.url,
+            base_url=self.base_url,
+            body=self._build_body(prompt, schema, seed),
+            headers=self._build_headers(key),
+            secret=key,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+            retry_base_delay=self.retry_base_delay,
+            endpoint_label="OpenAI-compatible",
+        )
+        return self._extract_content(data)
 
 
 class Anthropic:
@@ -267,8 +296,7 @@ class Anthropic:
             raise ValueError("Anthropic model must be non-empty")
         if max_tokens < 1:
             raise ValueError("max_tokens must be positive")
-        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
-            raise ValueError("timeout must be finite and positive")
+        _validate_timeout(timeout)
         _validate_retry_config(max_retries, retry_base_delay)
         self.model = model
         self._api_key = api_key
@@ -284,17 +312,8 @@ class Anthropic:
     def __repr__(self) -> str:
         return f"Anthropic(model={self.model!r}, base_url={self.base_url!r})"
 
-    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
-        del seed
-        key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
-        headers: dict[str, str] = {
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        }
-        if key is not None:
-            headers["x-api-key"] = key
-
-        body: dict[str, Any] = {
+    def _build_body(self, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        return {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "messages": [{"role": "user", "content": prompt}],
@@ -308,27 +327,7 @@ class Anthropic:
             "tool_choice": {"type": "tool", "name": "emit_proposal"},
         }
 
-        try:
-            async with httpx.AsyncClient(
-                trust_env=not _is_loopback(self.base_url), timeout=self.timeout
-            ) as client:
-                response = await _post_with_retry(
-                    client,
-                    self.url,
-                    json_body=body,
-                    headers=headers,
-                    max_retries=self.max_retries,
-                    retry_base_delay=self.retry_base_delay,
-                )
-                data = response.json()
-        except httpx.HTTPError as exc:
-            sanitized = _sanitize_httpx_error(exc, key)
-            if sanitized is not exc:
-                raise sanitized from None
-            raise
-        except json.JSONDecodeError as exc:
-            raise ProviderError("Anthropic endpoint returned invalid JSON") from exc
-
+    def _extract_tool_input(self, data: Any) -> str:
         if not isinstance(data, dict) or not isinstance(data.get("content"), list):
             raise ProviderError("Anthropic response did not contain content blocks")
         usage = data.get("usage")
@@ -349,3 +348,25 @@ class Anthropic:
             ):
                 return json.dumps(block["input"])
         raise ProviderError("Anthropic response did not contain an emit_proposal tool_use block")
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        del seed
+        key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
+        headers: dict[str, str] = {
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        if key is not None:
+            headers["x-api-key"] = key
+        data = await _post_json_endpoint(
+            url=self.url,
+            base_url=self.base_url,
+            body=self._build_body(prompt, schema),
+            headers=headers,
+            secret=key,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+            retry_base_delay=self.retry_base_delay,
+            endpoint_label="Anthropic",
+        )
+        return self._extract_tool_input(data)

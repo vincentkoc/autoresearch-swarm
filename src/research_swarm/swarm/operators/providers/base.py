@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import math
 import os
 import random
@@ -134,6 +135,25 @@ def _strip_code_fences(raw: str) -> str:
     return text
 
 
+def _extract_json_object(
+    raw: str,
+    *,
+    invalid_json_error: str,
+    non_object_error: str,
+    empty_error: str | None = None,
+) -> dict[str, Any]:
+    cleaned = _strip_code_fences(raw)
+    if empty_error is not None and not cleaned:
+        raise ProviderError(empty_error)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ProviderError(invalid_json_error) from exc
+    if not isinstance(parsed, dict):
+        raise ProviderError(non_object_error)
+    return parsed
+
+
 def _redact_secret(text: str, secret: str | None) -> str:
     if secret:
         return text.replace(secret, "[REDACTED]")
@@ -153,6 +173,15 @@ def _resolve_api_key(api_key: str | None, api_key_env: str, base_url: str) -> st
     if _is_loopback(base_url):
         return None
     raise ValueError(f"API key required: set {api_key_env} or pass api_key")
+
+
+def _validate_timeout(timeout: float | None, *, allow_none: bool = True) -> None:
+    if timeout is None:
+        if not allow_none:
+            raise ValueError("timeout must be finite and positive")
+        return
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
 
 
 def _validate_retry_config(max_retries: int, retry_base_delay: float) -> None:
