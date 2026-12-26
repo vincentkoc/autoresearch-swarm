@@ -24,7 +24,14 @@ class FiniteMutation:
 
     name = "param-mutate"
 
-    def __init__(self, spec: CampaignSpec, space: Mapping[str, Sequence[str]]) -> None:
+    def __init__(
+        self,
+        spec: CampaignSpec,
+        space: Mapping[str, Sequence[str]],
+        *,
+        name: str = "param-mutate",
+    ) -> None:
+        self.name = name
         self.spec = spec
         self.keys = tuple(space)
         self.domains = tuple(tuple(space[k]) for k in self.keys)

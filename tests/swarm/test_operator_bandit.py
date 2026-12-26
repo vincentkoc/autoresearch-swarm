@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import sqlite3
 import subprocess
 import sys
@@ -13,8 +14,11 @@ import pytest
 
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators import llm
-from research_swarm.swarm.operators.bandit import BanditProposer
+from research_swarm.swarm.operators.bandit import BanditProposer, OperatorBandit
+from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.factorial import FiniteMutation
 from research_swarm.swarm.operators.llm import TextRewrite
+from research_swarm.swarm.operators.params import ParamMutation
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 
 SPEC = CampaignSpec(
@@ -220,3 +224,143 @@ def test_installed_bandit_runs_and_resumes_without_repeating_recipes(tmp_path):
     assert {(c["params"]["x"], c["params"]["y"]) for c in recipes} == {
         (x, y) for x in range(3) for y in range(3)
     }
+
+
+def test_operator_bandit_penalizes_regressions_and_keeps_negative_rates_ordered():
+    bandit = OperatorBandit(["productive", "regressing"], exploration=0.25)
+    assert bandit.choose(bandit.arms) == "productive"
+    bandit.observe("productive", 1.0, 1.0)
+    assert bandit.choose(bandit.arms) == "regressing"
+    bandit.observe("regressing", 1.0, 1.0)
+    # Feed many regressions into "regressing"; it must score strictly below "productive".
+    for _ in range(20):
+        bandit.observe("regressing", -1.0, 1.0)
+    assert bandit.arms["regressing"].regressions == 20
+    assert bandit.arms["regressing"].gain == 1.0
+    assert bandit.arms["regressing"].net_gain == -19.0
+    assert bandit.arms["regressing"].rate < 0 < bandit.arms["productive"].rate
+    picks = [bandit.choose(bandit.arms) for _ in range(10)]
+    assert picks.count("productive") > picks.count("regressing")
+
+    # When every arm has negative net gain, the less-bad operator must still win (no sign flip).
+    all_negative = OperatorBandit(["mild", "terrible"], exploration=0.0)
+    for name, loss in [("mild", -1.0), ("terrible", -10.0)]:
+        assert all_negative.choose(all_negative.arms) == name
+        all_negative.observe(name, loss, 1.0)
+    assert all_negative.choose(all_negative.arms) == "mild"
+    assert math.isfinite(all_negative.arms["mild"].rate)
+    assert math.isfinite(all_negative.arms["terrible"].rate)
+
+
+@pytest.mark.parametrize("proposer_cls", [SearchPortfolio, BanditProposer])
+async def test_empty_and_duplicate_asks_do_not_inflate_pulls_or_loop(proposer_cls):
+    class EmptyOp:
+        name = "empty"
+        calls = 0
+
+        async def propose(self, spec, parents, k):
+            self.calls += 1
+            return []
+
+    class DuplicateOp:
+        name = "dup"
+
+        async def propose(self, spec, parents, k):
+            return [
+                Candidate(candidate_id=f"dup-{i}", operator=self.name, params={"x": "same"})
+                for i in range(k)
+            ]
+
+    class ProductiveOp:
+        name = "good"
+        n = 0
+
+        async def propose(self, spec, parents, k):
+            out = []
+            for _ in range(k):
+                self.n += 1
+                out.append(
+                    Candidate(
+                        candidate_id=f"good-{self.n}", operator=self.name, params={"x": self.n}
+                    )
+                )
+            return out
+
+    empty, dup, good = EmptyOp(), DuplicateOp(), ProductiveOp()
+    policy = proposer_cls(SPEC, {empty.name: empty, dup.name: dup, good.name: good})
+    arms = policy.bandit.arms if isinstance(policy, SearchPortfolio) else policy.arms
+
+    first_batch = await policy.ask(SPEC, [], 3)
+    assert len(first_batch) == 2
+    # Empty never produced a candidate, so its real pulls must remain 0 (not inflated).
+    assert arms["empty"].pulls == 0
+    assert arms["empty"].empty_pulls == 1
+    assert arms["dup"].pulls == 1
+    assert arms["good"].pulls == 1
+
+    # Ask again: dup only emits duplicates of its earlier recipe, so its pulls must not inflate.
+    second_batch = await policy.ask(SPEC, [], 2)
+    assert len(second_batch) >= 1
+    assert all(c.operator == "good" for c in second_batch)
+    assert arms["empty"].pulls == 0
+    assert arms["dup"].pulls == 1
+    assert arms["good"].pulls == 1 + len(second_batch)
+
+    # Give "good" positive realized gain, then ask repeatedly: "empty" must not starve or loop.
+    good_cand = next(c for c in first_batch if c.operator == "good")
+    archive = [
+        result("seed", "base", 0.0, 1.0),
+        Result(
+            attempt=Attempt(
+                attempt_id="g1",
+                trial=Trial(
+                    trial_id="g1",
+                    campaign_id=SPEC.campaign_id,
+                    candidate=replace(good_cand, seed=None, fidelity=None),
+                    seed=0,
+                    fidelity=1.0,
+                ),
+                worker_id="cpu",
+                number=1,
+                started_at=0,
+            ),
+            status="ok",
+            metrics={"score": 5.0},
+            cost=1.0,
+        ),
+    ]
+    calls_before = empty.calls
+    for _ in range(4):
+        batch = await policy.ask(SPEC, archive, 1)
+        assert len(batch) == 1
+        assert batch[0].operator == "good"
+    assert arms["empty"].pulls == 0
+    assert empty.calls == calls_before
+
+
+def test_search_options_explicit_finite_factorial_and_param_random_mutate():
+    string_space = {"x": ["a", "b"], "y": ["1", "2"]}
+    mixed_space = {"x": ["a", "b"], "lr": [0.01, 0.1]}
+
+    explicit = SearchOptions.model_validate(
+        {
+            "space": string_space,
+            "operators": ["finite-factorial", "param-random-mutate", "param-mutate"],
+            "replicate": False,
+        }
+    ).build(SPEC)
+    assert isinstance(explicit.operators["finite-factorial"], FiniteMutation)
+    assert explicit.operators["finite-factorial"].name == "finite-factorial"
+    assert isinstance(explicit.operators["param-random-mutate"], ParamMutation)
+    assert explicit.operators["param-random-mutate"].name == "param-random-mutate"
+    assert isinstance(explicit.operators["param-mutate"], FiniteMutation)
+
+    numeric = SearchOptions.model_validate(
+        {"space": mixed_space, "operators": ["param-mutate"], "replicate": False}
+    ).build(SPEC)
+    assert isinstance(numeric.operators["param-mutate"], ParamMutation)
+
+    with pytest.raises(ValueError, match="string-valued domains"):
+        SearchOptions.model_validate(
+            {"space": mixed_space, "operators": ["finite-factorial"], "replicate": False}
+        ).build(SPEC)

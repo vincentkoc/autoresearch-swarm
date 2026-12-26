@@ -74,8 +74,9 @@ class ParamMutation:
 
     name = "param-mutate"
 
-    def __init__(self, space: Space, rng: random.Random) -> None:
+    def __init__(self, space: Space, rng: random.Random, *, name: str = "param-mutate") -> None:
         validate_space(space)
+        self.name = name
         self.space = space
         self.rng = rng
 

@@ -32,6 +32,8 @@ class SearchOptions(BaseModel):
     operators: list[
         Literal[
             "param-mutate",
+            "finite-factorial",
+            "param-random-mutate",
             "optuna",
             "crossover",
             "ensemble-add",
@@ -83,11 +85,20 @@ class SearchOptions(BaseModel):
         operators: dict[str, Operator] = {}
         for name in self.operators:
             if name == "param-mutate":
+                # Preserve FiniteMutation for string-only categorical spaces used by
+                # existing benchmark suites; choose "finite-factorial" or
+                # "param-random-mutate" to select an implementation explicitly.
                 operators[name] = (
                     FiniteMutation(spec, finite)
                     if finite and finite.keys() == self.space.keys()
                     else ParamMutation(self.space, rng)
                 )
+            elif name == "finite-factorial":
+                if not finite or finite.keys() != self.space.keys():
+                    raise ValueError("finite-factorial requires string-valued domains")
+                operators[name] = FiniteMutation(spec, finite, name=name)
+            elif name == "param-random-mutate":
+                operators[name] = ParamMutation(self.space, rng, name=name)
             elif name == "optuna":
                 operators[name] = OptunaSampler(self.space)
             elif name == "crossover":

@@ -60,6 +60,7 @@ def campaign_file(directory, name, panel, candidates):
                 "max_trials": len(candidates),
                 "max_workers": 1,
                 "panel_policy": "tests.swarm.test_panel_kpis:replay_policy",
+                "confirm_policy": "every",
                 "options": {"study": panel},
                 "candidates": [
                     {"candidate_id": f"trial-{i}", "params": {"x": x}, "text": str(i)}

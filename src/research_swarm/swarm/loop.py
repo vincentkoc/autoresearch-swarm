@@ -174,14 +174,18 @@ class SwarmLoop:
         self.population = Population(spec, min_replicates=spec.min_replicates)
         self.incumbent: Ranked | None = None
         self._rejected: set[str] = set()
+        self._needs_confirm: bool = False
 
-    async def _observe(self, proposer: Proposer, offset: int) -> int:
+    async def _observe(self, proposer: Proposer, offset: int, *, confirm: bool = True) -> int:
         observations = self.store.results(self.spec.campaign_id, after=offset)
         for result in observations:
             self.population.add(result)
             proposer.tell(result)
             if result.status == "ok":
-                await self._select()
+                if confirm or self.panels is None:
+                    await self._select(confirm=True)
+                else:
+                    self._needs_confirm = True
         return offset + len(observations)
 
     def _eligible(self, result: Result) -> bool:
@@ -211,7 +215,9 @@ class SwarmLoop:
             raise ValueError("Selection requires a finite score and positive replicate count")
         return best
 
-    async def _select(self) -> None:
+    async def _select(self, *, confirm: bool = True) -> None:
+        if self.panels is not None and not confirm:
+            return
         previous = self.incumbent
         if previous and self.selection is None:
             prior = previous.result.attempt.trial
@@ -259,12 +265,21 @@ class SwarmLoop:
         )
         self.incumbent = best
 
-    def _at_target(self) -> bool:
-        if self.spec.target is None or self.incumbent is None:
-            return False
+    def _meets_target(self, score: float) -> bool:
+        assert self.spec.target is not None
         if self.spec.direction == "minimize":
-            return self.incumbent.score <= self.spec.target
-        return self.incumbent.score >= self.spec.target
+            return score <= self.spec.target
+        return score >= self.spec.target
+
+    def _at_target(self) -> bool:
+        if self.spec.target is None:
+            return False
+        if self.incumbent is not None and self._meets_target(self.incumbent.score):
+            return True
+        if self.panels is not None and self.spec.confirm_policy == "end":
+            nominee = self._nominate()
+            return nominee is not None and self._meets_target(nominee.score)
+        return False
 
     async def _run_worker(self) -> bool:
         panels = self.panels
@@ -281,15 +296,25 @@ class SwarmLoop:
 
     async def run(self, *, retry_exhausted: bool = False) -> RunSummary:
         s = self.spec
-        if s.evaluation_mode == "calibrated" and self.panels is None:
-            raise ValueError("Configure a panel_policy or explicitly set evaluation_mode: smoke")
-        if s.evaluation_mode == "smoke" and (
-            self.panels is not None
-            or any((s.search_panel, s.selection_panel, s.confirmation_panel))
+        has_declared_panels = any(
+            (s.panel_policy, s.search_panel, s.selection_panel, s.confirmation_panel)
+        )
+        if s.evaluation_mode == "auto":
+            effective_mode = (
+                "calibrated" if (self.panels is not None or has_declared_panels) else "direct"
+            )
+        else:
+            effective_mode = s.evaluation_mode
+        if effective_mode == "calibrated" and self.panels is None:
+            raise ValueError("Configure a panel_policy or use evaluation_mode: direct/smoke")
+        if effective_mode in {"direct", "smoke"} and (
+            self.panels is not None or has_declared_panels
         ):
             raise ValueError(
-                "Smoke campaigns use direct metrics and cannot declare evaluation panels"
+                "Direct/smoke campaigns use direct metrics and cannot declare evaluation panels"
             )
+        defer_confirm = self.panels is not None and s.confirm_policy == "end"
+        self._needs_confirm = False
         register_panels = getattr(self.store, "register_panel_campaign", None)
         if self.panels is not None and register_panels is not None:
             self._panel_binding = register_panels(s, self.panels)
@@ -334,14 +359,19 @@ class SwarmLoop:
                 self.incumbent = Ranked(result, score, incumbent[2])
         checkpoints = self.store if isinstance(self.store, _PanelCheckpointStore) else None
         binding = self._panel_binding
-        if recorded and not (
+        checkpoint_matched = bool(
             checkpoints
             and binding
             and checkpoints.has_panel_checkpoint(
                 s.campaign_id, json.dumps([binding, cursor + len(recorded), incumbent])
             )
-        ):
-            await self._select()
+        )
+        if recorded and not checkpoint_matched:
+            if defer_confirm:
+                if any(result.status == "ok" for result in recorded):
+                    self._needs_confirm = True
+            else:
+                await self._select(confirm=True)
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
             restore(previous)
@@ -353,7 +383,7 @@ class SwarmLoop:
         monitor = getattr(self.backend, "monitor_gpu_allocation", None)
         try:
             while True:
-                cursor = await self._observe(proposer, cursor)
+                cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
                 queued, running = self.store.queue_depth(s.campaign_id)
                 slots = min(s.max_workers - len(pending), self.backend.free_slots(s))
                 work_left = None
@@ -480,7 +510,9 @@ class SwarmLoop:
             finally:
                 allocations.close()
 
-        cursor = await self._observe(proposer, cursor)
+        cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
+        if defer_confirm and self._needs_confirm:
+            await self._select(confirm=True)
         if checkpoints and binding:
             best = self.incumbent
             ranking = (
@@ -492,7 +524,7 @@ class SwarmLoop:
         archive = self.population.archive
         return RunSummary(
             s.campaign_id,
-            s.evaluation_mode,
+            effective_mode,
             reason,
             len(seen),
             len(archive),

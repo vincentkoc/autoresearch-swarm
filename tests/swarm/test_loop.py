@@ -12,6 +12,7 @@ import pytest
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.loop import RunSummary, SwarmLoop
 from research_swarm.swarm.population import Population, Ranked
+from research_swarm.swarm.spec import load_spec
 from research_swarm.swarm.store import SQLiteStore
 from research_swarm.swarm.worker import WorkerLoop
 
@@ -513,6 +514,7 @@ async def test_rejected_leader_does_not_hide_valid_challenger(tmp_path: Path, cu
     store, backend = SQLiteStore(tmp_path / "queue"), Scores()
     spec = campaign(
         evaluation_mode="calibrated",
+        confirm_policy="every",
         max_workers=1,
         top_k=1,
         max_trials=4,
@@ -595,6 +597,7 @@ async def test_slow_held_out_scoring_keeps_sibling_worker_heartbeating(tmp_path:
     store, backend = Store(tmp_path / "queue"), Scores()
     spec = campaign(
         evaluation_mode="calibrated",
+        confirm_policy="every",
         candidates=(Candidate(candidate_id="fast"), Candidate(candidate_id="slow")),
     )
     worker = WorkerLoop(store, backend, "worker", heartbeat_seconds=0.01, lost_after_seconds=1)
@@ -677,3 +680,207 @@ async def test_policy_score_drives_target_and_survives_resume(tmp_path: Path) ->
     assert (summary.selected.score, summary.selected.replicates) == (15, 2)
     replay = await SwarmLoop(spec, store, backend, worker, selection=lambda _: None).run()
     assert replay == summary
+
+
+@pytest.mark.asyncio
+async def test_default_spec_and_yaml_run_in_direct_mode_without_panels(tmp_path: Path) -> None:
+    spec_path = tmp_path / "minimal.yaml"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "campaign_id": "minimal-direct",
+                "metric": "score",
+                "direction": "maximize",
+                "command": ["test"],
+                "max_trials": 3,
+                "max_workers": 1,
+                "candidates": [
+                    {"candidate_id": "a", "params": {"score": 1}},
+                    {"candidate_id": "b", "params": {"score": 5}},
+                    {"candidate_id": "c", "params": {"score": 3}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_spec(spec_path)
+    assert loaded.evaluation_mode == "auto"
+    assert loaded.confirm_policy == "end"
+
+    class ParamScores(Backend):
+        async def execute(self, spec: CampaignSpec, attempt: Attempt) -> Result:
+            return Result(attempt=attempt, status="ok", metrics=attempt.trial.candidate.params)
+
+    store, backend = SQLiteStore(tmp_path / "queue.sqlite"), ParamScores()
+    worker = WorkerLoop(store, backend, "worker")
+    summary = await SwarmLoop(loaded, store, backend, worker).run()
+    assert summary.evaluation_mode == "direct"
+    assert summary.attempts == 3
+    assert summary.selected is not None and summary.selected.score == 5
+
+    # Auto mode resolves to calibrated when panels are provided or declared.
+    class AcceptStudy:
+        def calibrate(self) -> None:
+            pass
+
+        def record_search(self, key: str, seed: int) -> None:
+            pass
+
+        def consider(self, key: str, previous: str | None) -> object:
+            return SimpleNamespace(promoted=True)
+
+    calibrated_spec = replace(loaded, campaign_id="auto-calibrated")
+    cal_summary = await SwarmLoop(
+        calibrated_spec, store, backend, worker, panels=AcceptStudy()
+    ).run()
+    assert cal_summary.evaluation_mode == "calibrated"
+    assert cal_summary.selected is not None and cal_summary.selected.score == 5
+
+    # Auto mode with declared panels but no policy raises the calibrated error.
+    with pytest.raises(ValueError, match="panel_policy"):
+        await SwarmLoop(
+            replace(loaded, campaign_id="missing-policy", selection_panel="held-out"),
+            store,
+            backend,
+            worker,
+        ).run()
+
+    # Explicit direct mode forbids panels in both SwarmLoop and YAML loading.
+    with pytest.raises(ValueError, match="cannot declare"):
+        await SwarmLoop(
+            replace(loaded, campaign_id="direct-with-panels", evaluation_mode="direct"),
+            store,
+            backend,
+            worker,
+            panels=AcceptStudy(),
+        ).run()
+    bad_yaml = tmp_path / "bad-direct.yaml"
+    bad_yaml.write_text(
+        json.dumps(
+            {
+                "campaign_id": "bad-direct",
+                "evaluation_mode": "direct",
+                "selection_panel": "held-out",
+                "metric": "score",
+                "direction": "maximize",
+                "command": ["test"],
+                "max_trials": 1,
+                "max_workers": 1,
+                "candidates": [{"candidate_id": "a"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot declare"):
+        load_spec(bad_yaml)
+
+
+@pytest.mark.asyncio
+async def test_confirm_policy_end_avoids_mid_search_burns_and_falls_back_on_overfit(
+    tmp_path: Path,
+) -> None:
+    class ParamScores(Backend):
+        async def execute(self, spec: CampaignSpec, attempt: Attempt) -> Result:
+            return Result(attempt=attempt, status="ok", metrics=attempt.trial.candidate.params)
+
+    # Monotonically improving search scores where the top candidate (100) is overfit.
+    candidates = tuple(
+        Candidate(candidate_id=f"c-{score}", params={"score": score})
+        for score in (1, 2, 3, 4, 5, 6, 100)
+    )
+
+    def make_study(calls: list[int]) -> object:
+        class Study:
+            def bind_campaign(self, campaign_id, digest, expected, prior):
+                return f"study-{campaign_id}"
+
+            def calibrate(self) -> None:
+                pass
+
+            def record_search(self, key: str, seed: int) -> None:
+                pass
+
+            def consider(self, key: str, previous: str | None) -> object:
+                score = json.loads(key)["params"]["score"]
+                calls.append(score)
+                return SimpleNamespace(promoted=score != 100)
+
+        return Study()
+
+    backend = ParamScores()
+    end_calls: list[int] = []
+    every_calls: list[int] = []
+
+    end_spec = CampaignSpec(
+        campaign_id="confirm-end",
+        metric="score",
+        direction="maximize",
+        command=("test",),
+        max_workers=1,
+        max_trials=len(candidates),
+        candidates=candidates,
+        confirm_policy="end",
+    )
+    end_store = SQLiteStore(tmp_path / "end.sqlite")
+    end_study = make_study(end_calls)
+    end_summary = await SwarmLoop(
+        end_spec,
+        end_store,
+        backend,
+        WorkerLoop(end_store, backend, "worker"),
+        panels=end_study,  # type: ignore[arg-type]
+    ).run()
+
+    every_spec = replace(end_spec, campaign_id="confirm-every", confirm_policy="every")
+    every_store = SQLiteStore(tmp_path / "every.sqlite")
+    every_summary = await SwarmLoop(
+        every_spec,
+        every_store,
+        backend,
+        WorkerLoop(every_store, backend, "worker"),
+        panels=make_study(every_calls),  # type: ignore[arg-type]
+    ).run()
+
+    # End-of-search confirmation only checks the top overfit nominee (100) and falls back to 6.
+    assert end_calls == [100, 6]
+    assert every_calls == [1, 2, 3, 4, 5, 6, 100]
+    assert len(end_calls) < len(every_calls)
+    assert end_summary.evaluation_mode == "calibrated"
+    assert end_summary.selected is not None and end_summary.selected.score == 6
+    assert every_summary.selected is not None and every_summary.selected.score == 6
+
+    # Clean resume of confirm_policy="end" uses panel_checkpoint and burns 0 extra looks.
+    reopened = SQLiteStore(tmp_path / "end.sqlite")
+    replay = await SwarmLoop(
+        end_spec,
+        reopened,
+        backend,
+        WorkerLoop(reopened, backend, "worker"),
+        panels=end_study,  # type: ignore[arg-type]
+    ).run()
+    assert replay == end_summary
+    assert end_calls == [100, 6]
+
+    # A target reached during confirm_policy="end" still stops search and confirms once at end.
+    target_calls: list[int] = []
+    target_spec = replace(
+        end_spec,
+        campaign_id="confirm-end-target",
+        target=4.0,
+        candidates=tuple(
+            Candidate(candidate_id=f"t-{score}", params={"score": score})
+            for score in (1, 2, 4, 5, 6)
+        ),
+    )
+    target_store = SQLiteStore(tmp_path / "target.sqlite")
+    target_summary = await SwarmLoop(
+        target_spec,
+        target_store,
+        backend,
+        WorkerLoop(target_store, backend, "worker"),
+        panels=make_study(target_calls),  # type: ignore[arg-type]
+    ).run()
+    assert target_summary.reason == "target"
+    assert target_summary.attempts == 3
+    assert target_calls == [4]
+    assert target_summary.selected is not None and target_summary.selected.score == 4

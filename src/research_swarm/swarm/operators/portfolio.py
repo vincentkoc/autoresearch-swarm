@@ -373,19 +373,29 @@ class SearchPortfolio:
             self._arm_jobs.update(jobs)
             for job in jobs:
                 job.add_done_callback(self._finished)
+            accepted_by_name: Counter[str] = Counter()
             try:
                 done, _ = await asyncio.wait(jobs, timeout=max(0, end - loop.time()))
                 for job, name in jobs.items():
                     if job in done:
                         for candidate in proposal_result(job)[: counts[name]]:
-                            if (proposal := self._reserve(candidate)) is not None:
+                            attributed = (
+                                candidate
+                                if candidate.operator == name
+                                else replace(candidate, operator=name)
+                            )
+                            if (proposal := self._reserve(attributed)) is not None:
                                 batch.append(proposal)
+                                accepted_by_name[name] += 1
                             else:
                                 discard = getattr(self.operators[name], "discard", None)
                                 if discard is not None:
                                     discard(candidate)
                     eligible.remove(name)
             finally:
+                for name, count in counts.items():
+                    if accepted_by_name[name] < count:
+                        self.bandit.cancel_pull(name, count - accepted_by_name[name])
                 for job in jobs:
                     if not job.done():
                         job.cancel()

@@ -82,6 +82,7 @@ def run_fixture(tmp_path, queue, campaign, recipes, workers, slope):
                 ],
                 "candidates": [{"candidate_id": str(x), "params": {"x": x}} for x in recipes],
                 "panel_policy": f"{__name__}:generated_policy",
+                "confirm_policy": "every",
                 "options": {"fixture_slope": slope},
             }
         )

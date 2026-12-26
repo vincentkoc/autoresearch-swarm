@@ -42,7 +42,14 @@ def proposal_result(job: ProposalJob) -> Sequence[Candidate]:
 @dataclass
 class _ArmTotals:
     pulls: int = 0
+    empty_pulls: int = 0
     gain: float = 0.0
+    loss: float = 0.0
+    regressions: int = 0
+
+    @property
+    def net_gain(self) -> float:
+        return self.gain - self.loss
 
 
 @dataclass
@@ -52,7 +59,7 @@ class Arm(_ArmTotals):
 
     def rate(self, priced: bool) -> float:
         cost = self.spend if priced else self.effort
-        return self.gain / cost if cost else 0.0
+        return self.net_gain / cost if cost else 0.0
 
 
 @dataclass
@@ -61,7 +68,7 @@ class _MeasuredArm(_ArmTotals):
 
     @property
     def rate(self) -> float:
-        return self.gain / self.cost if self.cost else 0.0
+        return self.net_gain / self.cost if self.cost else 0.0
 
 
 def _allocate(
@@ -69,18 +76,38 @@ def _allocate(
 ) -> str:
     if not rates:
         raise ValueError("no eligible operators")
-    scale = max(rates.values()) or 1.0
+    pos_scale = max((r for r in rates.values() if r > 0.0), default=0.0)
+    neg_scale = max((-r for r in rates.values() if r < 0.0), default=0.0)
+    all_scale = max(pos_scale, neg_scale) or 1.0
     total = sum(arm.pulls for arm in arms.values())
 
+    def normalize(rate: float) -> float:
+        if rate > 0.0:
+            return rate / pos_scale
+        if rate < 0.0:
+            return rate / all_scale
+        return 0.0
+
     def priority(name: str) -> float:
-        pulls = arms[name].pulls
-        if not pulls:
+        arm = arms[name]
+        if arm.pulls:
+            return normalize(rates[name]) + exploration * math.sqrt(math.log1p(total) / arm.pulls)
+        if not arm.empty_pulls:
             return math.inf
-        return rates[name] / scale + exploration * math.sqrt(math.log1p(total) / pulls)
+        return normalize(rates[name]) + exploration * math.sqrt(math.log1p(total) / arm.empty_pulls)
 
     chosen = max(rates, key=priority)
     arms[chosen].pulls += 1
     return chosen
+
+
+def _cancel_pull(arm: _ArmTotals, count: int) -> None:
+    if count < 0:
+        raise ValueError("expected nonnegative cancel count")
+    released = min(arm.pulls, count)
+    arm.pulls -= released
+    if released:
+        arm.empty_pulls += released
 
 
 class OperatorBandit:
@@ -96,11 +123,18 @@ class OperatorBandit:
         rates = {name: self.arms[name].rate for name in eligible}
         return _allocate(self.arms, rates, self.exploration)
 
+    def cancel_pull(self, name: str, count: int = 1) -> None:
+        _cancel_pull(self.arms[name], count)
+
     def observe(self, name: str, gain: float, cost: float) -> None:
         if not math.isfinite(gain) or not math.isfinite(cost) or cost < 0:
             raise ValueError("expected finite gain and finite nonnegative measured cost")
         arm = self.arms[name]
-        arm.gain += max(0.0, gain)
+        if gain >= 0.0:
+            arm.gain += gain
+        else:
+            arm.loss += -gain
+            arm.regressions += 1
         arm.cost += cost
 
 
@@ -149,14 +183,18 @@ class BanditProposer:
         trial = attempt.trial
         self.restore_trials([trial])
         score = result.metrics.get(self.spec.metric)
-        gain = 0.0
+        delta = 0.0
         if result.status == "ok" and score is not None and math.isfinite(score):
             value = -score if self.spec.direction == "minimize" else score
             best = self.best.get(trial.fidelity, value)
-            gain = max(0.0, value - best)
+            delta = value - best
             self.best[trial.fidelity] = max(best, value)
         if arm := self.arms.get(trial.candidate.operator):
-            arm.gain += gain
+            if delta >= 0.0:
+                arm.gain += delta
+            else:
+                arm.loss += -delta
+                arm.regressions += 1
             arm.spend += result.cost
             arm.effort += trial.fidelity
         for op in self.operators.values():
@@ -187,6 +225,7 @@ class BanditProposer:
                 for name, count in counts.items()
             }
             self.jobs.update(jobs)
+            accepted_by_name: Counter[str] = Counter()
             try:
                 done, _ = await asyncio.wait(jobs.values(), timeout=max(0, end - loop.time()))
                 for name, job in jobs.items():
@@ -196,9 +235,13 @@ class BanditProposer:
                     for candidate in proposal_result(job)[: counts[name]]:
                         if self._remember(candidate, candidate.seed, candidate.fidelity):
                             batch.append(replace(candidate, operator=name))
+                            accepted_by_name[name] += 1
                         elif discard := getattr(self.operators[name], "discard", None):
                             discard(candidate)
             finally:
+                for name, count in counts.items():
+                    if accepted_by_name[name] < count:
+                        _cancel_pull(self.arms[name], count - accepted_by_name[name])
                 for job in jobs.values():
                     job.cancel()
         while len(batch) < k and loop.time() < end and (grid := next(self.grid, None)) is not None:

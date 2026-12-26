@@ -96,6 +96,12 @@ def load_spec(path: Path) -> CampaignSpec:
         raise ValueError("Supply candidates, a search_space or a proposer")
     if any(not values for values in spec.search_space.values()):
         raise ValueError("Search space dimensions require at least one value")
+    if spec.evaluation_mode in {"direct", "smoke"} and any(
+        (spec.panel_policy, spec.search_panel, spec.selection_panel, spec.confirmation_panel)
+    ):
+        raise ValueError(
+            "Direct/smoke campaigns use direct metrics and cannot declare evaluation panels"
+        )
     recipes: dict[str, Candidate] = {}
     for candidate in spec.candidates:
         validate_seed(candidate.seed)
