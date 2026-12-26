@@ -27,7 +27,6 @@ optuna = ["optuna>=4.0,<6"]
 skypilot = ["uv>=0.10,<1"]
 mlx = ["mlx>=0.30"]
 torch = ["torch>=2.6"]
-s3 = ["boto3>=1.35,<2"]
 
 [dependency-groups]
 release = ["build==1.6.1", "hatchling==1.33.0", "twine==7.0.0"]
