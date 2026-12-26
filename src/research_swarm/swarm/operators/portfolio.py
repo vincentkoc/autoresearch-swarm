@@ -20,8 +20,9 @@ from research_swarm.swarm.operators.bandit import (
     proposal_result,
     start_proposal,
 )
-from research_swarm.swarm.operators.llm import TextRewrite
+from research_swarm.swarm.operators.llm import CodeCrossover, TextRewrite
 from research_swarm.swarm.operators.params import child
+from research_swarm.swarm.operators.providers import UsageTotals
 from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.resources import price_rates
 from research_swarm.swarm.schedule import ASHA
@@ -133,6 +134,25 @@ class SearchPortfolio:
         self._arm_jobs: dict[ProposalJob, str] = {}
         self._failed: set[tuple[str, int, float]] = set()
         self._handled_failures: set[str] = set()
+
+    def proposer_usage(self) -> dict[str, int]:
+        totals = UsageTotals()
+        seen_providers: set[int] = set()
+        for op in self.operators.values():
+            provider_usage = getattr(getattr(op, "generate", None), "usage", None)
+            if isinstance(provider_usage, UsageTotals):
+                provider_id = id(provider_usage)
+                if provider_id in seen_providers:
+                    continue
+                seen_providers.add(provider_id)
+                totals.add(provider_usage)
+                continue
+            read_usage = getattr(op, "usage", None)
+            if callable(read_usage):
+                op_usage = read_usage()
+                if isinstance(op_usage, UsageTotals):
+                    totals.add(op_usage)
+        return totals.to_dict()
 
     def _family_room(self, family: str) -> bool:
         return (
@@ -332,9 +352,17 @@ class SearchPortfolio:
         parents = self._parents()
         eligible = [name for name in self.operators if name not in self._arm_jobs.values()]
         if len(parents) < 2:
-            eligible = [name for name in eligible if name not in {"crossover", "ensemble-add"}]
+            eligible = [
+                name
+                for name in eligible
+                if name not in {"crossover", "ensemble-add", "llm-code-crossover"}
+            ]
         failure = None
-        if any(isinstance(self.operators[name], TextRewrite) for name in eligible):
+        if any(
+            isinstance(self.operators[name], TextRewrite)
+            and not isinstance(self.operators[name], CodeCrossover)
+            for name in eligible
+        ):
             failure = next(
                 (
                     result
@@ -351,7 +379,10 @@ class SearchPortfolio:
                 name
                 for name in eligible
                 if name != "new-seed"
-                and (not isinstance(self.operators[name], TextRewrite) or failure is not None)
+                and (
+                    not isinstance(self.operators[name], TextRewrite)
+                    or (failure is not None and not isinstance(self.operators[name], CodeCrossover))
+                )
             ]
 
         # Keep some of the loop's outer deadline for returning fast siblings.
@@ -370,6 +401,7 @@ class SearchPortfolio:
                     failure is not None
                     and not failure_assigned
                     and isinstance(operator, TextRewrite)
+                    and not isinstance(operator, CodeCrossover)
                 ):
                     job = start_proposal(
                         partial(operator.propose, inner, parents, count, failure=failure)

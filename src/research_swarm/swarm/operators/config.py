@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from research_swarm.swarm.interfaces import CampaignSpec, Operator
 from research_swarm.swarm.operators import (
+    CodeCrossover,
     CodeDiff,
     Crossover,
     EnsembleAdd,
@@ -37,6 +38,7 @@ OperatorName = Literal[
     "new-seed",
     "llm-text-rewrite",
     "llm-code-diff",
+    "llm-code-crossover",
     "llm-choice-rewrite",
 ]
 
@@ -79,7 +81,7 @@ class SearchOptions(BaseModel):
         if "operators" in self.model_fields_set:
             return self
         if self.path or self.paths:
-            self.operators = ["llm-code-diff"]
+            self.operators = ["llm-code-diff", "llm-code-crossover"]
             return self
         has_llm_config = (
             "provider" in self.model_fields_set
@@ -160,11 +162,15 @@ class SearchOptions(BaseModel):
                     agent_command=self.agent_command,
                     cwd=agent_cwd,
                 )
-                if name == "llm-code-diff":
+                if name in ("llm-code-diff", "llm-code-crossover"):
+                    code_op_cls: type[CodeDiff] = (
+                        CodeCrossover if name == "llm-code-crossover" else CodeDiff
+                    )
+                    label = "code-crossover" if name == "llm-code-crossover" else "code-diff"
                     if self.source is not None:
                         if not self.path or self.paths is not None:
-                            raise ValueError("code-diff with inline source requires path only")
-                        operators[name] = CodeDiff(
+                            raise ValueError(f"{label} with inline source requires path only")
+                        operators[name] = code_op_cls(
                             llm,
                             self.objective,
                             path=self.path,
@@ -173,8 +179,8 @@ class SearchOptions(BaseModel):
                         )
                     else:
                         if not self.path and not self.paths:
-                            raise ValueError("code-diff requires path or paths")
-                        operators[name] = CodeDiff(
+                            raise ValueError(f"{label} requires path or paths")
+                        operators[name] = code_op_cls(
                             llm,
                             self.objective,
                             path=self.path,

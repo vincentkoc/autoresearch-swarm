@@ -1,6 +1,6 @@
 """Composable search operators for the swarm ask/tell protocols."""
 
-from research_swarm.swarm.operators.llm import CodeDiff, TextRewrite
+from research_swarm.swarm.operators.llm import CodeCrossover, CodeDiff, TextRewrite
 from research_swarm.swarm.operators.optuna import OptunaSampler
 from research_swarm.swarm.operators.params import (
     Crossover,
@@ -17,11 +17,13 @@ from research_swarm.swarm.operators.providers import (
     ProviderError,
     ProviderName,
     SubprocessAgent,
+    UsageTotals,
     build_provider,
 )
 
 __all__ = [
     "Anthropic",
+    "CodeCrossover",
     "CodeDiff",
     "Crossover",
     "EnsembleAdd",
@@ -36,5 +38,6 @@ __all__ = [
     "Range",
     "SubprocessAgent",
     "TextRewrite",
+    "UsageTotals",
     "build_provider",
 ]

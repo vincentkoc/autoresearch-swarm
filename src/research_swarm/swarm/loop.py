@@ -160,6 +160,7 @@ class RunSummary:
     lost: int
     selected: Ranked | None
     top: tuple[Ranked, ...]
+    proposer_usage: dict[str, int] | None = None
 
 
 class SwarmLoop:
@@ -553,6 +554,8 @@ class SwarmLoop:
                 s.campaign_id, binding, json.dumps([binding, cursor, ranking])
             )
         archive = self.population.archive
+        read_usage = getattr(proposer, "proposer_usage", None)
+        proposer_usage = dict(read_usage()) if callable(read_usage) else None
         return RunSummary(
             s.campaign_id,
             effective_mode,
@@ -563,4 +566,5 @@ class SwarmLoop:
             sum(r.status == "lost" for r in archive),
             self.incumbent,
             tuple(self.population.top()),
+            proposer_usage,
         )

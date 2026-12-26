@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
-from research_swarm.swarm.operators import CodeDiff, TextRewrite
+from research_swarm.swarm.operators import CodeCrossover, CodeDiff, TextRewrite
 from research_swarm.swarm.operators.choices import ChoiceRewrite
 from research_swarm.swarm.operators.config import SearchOptions
 from research_swarm.swarm.operators.params import Crossover, ParamMutation
@@ -432,14 +432,16 @@ def test_search_options_auto_infers_default_operators(tmp_path: Path) -> None:
     assert isinstance(default_portfolio.operators["param-mutate"], ParamMutation)
     assert isinstance(default_portfolio.operators["crossover"], Crossover)
 
-    # 2) path set -> ["llm-code-diff"]
+    # 2) path set -> ["llm-code-diff", "llm-code-crossover"]
     code_single = SearchOptions.model_validate(
         {"path": "train.py", "model": "gpt-4o", "provider": "openai", "objective": "lower loss"}
     )
-    assert code_single.operators == ["llm-code-diff"]
-    assert isinstance(code_single.build(spec).operators["llm-code-diff"], CodeDiff)
+    assert code_single.operators == ["llm-code-diff", "llm-code-crossover"]
+    code_single_portfolio = code_single.build(spec)
+    assert isinstance(code_single_portfolio.operators["llm-code-diff"], CodeDiff)
+    assert isinstance(code_single_portfolio.operators["llm-code-crossover"], CodeCrossover)
 
-    # 3) paths set -> ["llm-code-diff"]
+    # 3) paths set -> ["llm-code-diff", "llm-code-crossover"]
     code_multi = SearchOptions.model_validate(
         {
             "paths": ["train.py", "model.py"],
@@ -448,8 +450,10 @@ def test_search_options_auto_infers_default_operators(tmp_path: Path) -> None:
             "objective": "lower loss",
         }
     )
-    assert code_multi.operators == ["llm-code-diff"]
-    assert isinstance(code_multi.build(spec).operators["llm-code-diff"], CodeDiff)
+    assert code_multi.operators == ["llm-code-diff", "llm-code-crossover"]
+    code_multi_portfolio = code_multi.build(spec)
+    assert isinstance(code_multi_portfolio.operators["llm-code-diff"], CodeDiff)
+    assert isinstance(code_multi_portfolio.operators["llm-code-crossover"], CodeCrossover)
 
     # 4) model + objective (no space) -> ["llm-text-rewrite"]
     text_by_model = SearchOptions.model_validate({"model": "qwen2.5", "objective": "shorten"})

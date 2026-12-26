@@ -8,7 +8,9 @@ import math
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -29,8 +31,57 @@ class ProviderError(RuntimeError):
     """Recoverable error raised when a model or agent provider returns unusable output."""
 
 
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
+@dataclass
+class UsageTotals:
+    """Thread-safe cumulative request and token counters for a proposer provider."""
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+
+    def record(self, *, requests: int = 1, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        with self._lock:
+            self.requests += max(0, int(requests))
+            self.input_tokens += max(0, int(input_tokens))
+            self.output_tokens += max(0, int(output_tokens))
+
+    def add(self, other: UsageTotals) -> None:
+        snap = other.snapshot()
+        with self._lock:
+            self.requests += snap.requests
+            self.input_tokens += snap.input_tokens
+            self.output_tokens += snap.output_tokens
+
+    def snapshot(self) -> UsageTotals:
+        with self._lock:
+            return UsageTotals(
+                requests=self.requests,
+                input_tokens=self.input_tokens,
+                output_tokens=self.output_tokens,
+            )
+
+    def to_dict(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "requests": self.requests,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+            }
+
+
 class _OllamaResponse(BaseModel):
     response: str
+    prompt_eval_count: int | None = None
+    eval_count: int | None = None
 
 
 def _normalize_base_url(url: str) -> str:
@@ -126,6 +177,7 @@ class Ollama:
             resolved = f"http://127.0.0.1:{port}"
         self.base_url = resolved
         self.url = resolved if resolved.endswith("/api/generate") else f"{resolved}/api/generate"
+        self.usage = UsageTotals()
 
     def __repr__(self) -> str:
         return f"Ollama(model={self.model!r}, url={self.url!r})"
@@ -143,9 +195,13 @@ class Ollama:
                 },
             )
             response.raise_for_status()
-            return _strip_code_fences(
-                _OllamaResponse.model_validate_json(response.content).response
+            parsed = _OllamaResponse.model_validate_json(response.content)
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(parsed.prompt_eval_count),
+                output_tokens=_non_negative_int(parsed.eval_count),
             )
+            return _strip_code_fences(parsed.response)
 
 
 class OpenAICompatible:
@@ -182,6 +238,7 @@ class OpenAICompatible:
         self.json_mode = json_mode
         self.extra_headers = dict(extra_headers) if extra_headers is not None else {}
         self.timeout = timeout
+        self.usage = UsageTotals()
 
     def __repr__(self) -> str:
         return (
@@ -253,6 +310,15 @@ class OpenAICompatible:
 
         if not isinstance(data, dict):
             raise ProviderError("OpenAI-compatible response was not a JSON object")
+        usage = data.get("usage")
+        if isinstance(usage, Mapping):
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(usage.get("prompt_tokens")),
+                output_tokens=_non_negative_int(usage.get("completion_tokens")),
+            )
+        else:
+            self.usage.record(requests=1)
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ProviderError("OpenAI-compatible response contained no choices")
@@ -300,6 +366,7 @@ class Anthropic:
         self.url = f"{self.base_url}/v1/messages"
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.usage = UsageTotals()
 
     def __repr__(self) -> str:
         return f"Anthropic(model={self.model!r}, base_url={self.base_url!r})"
@@ -345,6 +412,15 @@ class Anthropic:
 
         if not isinstance(data, dict) or not isinstance(data.get("content"), list):
             raise ProviderError("Anthropic response did not contain content blocks")
+        usage = data.get("usage")
+        if isinstance(usage, Mapping):
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(usage.get("input_tokens")),
+                output_tokens=_non_negative_int(usage.get("output_tokens")),
+            )
+        else:
+            self.usage.record(requests=1)
         for block in data["content"]:
             if (
                 isinstance(block, dict)
@@ -373,6 +449,7 @@ class SubprocessAgent:
         self.cwd = cwd
         self.env = dict(env) if env is not None else None
         self.timeout = timeout
+        self.usage = UsageTotals()
 
     def __repr__(self) -> str:
         return f"SubprocessAgent(command={self.command!r}, cwd={self.cwd!r})"
@@ -404,6 +481,24 @@ class SubprocessAgent:
             raise ProviderError("Agent command stdout did not contain valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ProviderError("Agent command stdout must be a JSON object")
+        usage = parsed.get("usage")
+        if isinstance(usage, Mapping):
+            in_tokens = usage.get("input_tokens")
+            if in_tokens is None:
+                in_tokens = usage.get("prompt_tokens")
+            out_tokens = usage.get("output_tokens")
+            if out_tokens is None:
+                out_tokens = usage.get("completion_tokens")
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(in_tokens),
+                output_tokens=_non_negative_int(out_tokens),
+            )
+            schema_props = schema.get("properties")
+            if not (isinstance(schema_props, Mapping) and "usage" in schema_props):
+                parsed = {k: v for k, v in parsed.items() if k != "usage"}
+        else:
+            self.usage.record(requests=1)
         return json.dumps(parsed)
 
 

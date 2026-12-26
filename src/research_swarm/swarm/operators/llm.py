@@ -48,12 +48,16 @@ from research_swarm.swarm.operators.providers import (
     SubprocessAgent as SubprocessAgent,
 )
 from research_swarm.swarm.operators.providers import (
+    UsageTotals as UsageTotals,
+)
+from research_swarm.swarm.operators.providers import (
     build_provider as build_provider,
 )
 
 __all__ = [
     "Anthropic",
     "ArtifactEdit",
+    "CodeCrossover",
     "CodeDiff",
     "FailureDiagnosis",
     "FileEdit",
@@ -66,6 +70,7 @@ __all__ = [
     "SourceEdit",
     "SubprocessAgent",
     "TextRewrite",
+    "UsageTotals",
     "build_provider",
 ]
 
@@ -381,6 +386,12 @@ class TextRewrite:
         self.errors = 0
         self.timeouts = 0
 
+    def usage(self) -> UsageTotals:
+        raw = getattr(self.generate, "usage", None)
+        if isinstance(raw, UsageTotals):
+            return raw.snapshot()
+        return UsageTotals()
+
     def _remember_rationale(self, candidate_id: str, rationale: str) -> None:
         with self._lock:
             self._rationales[candidate_id] = rationale[:512]
@@ -461,27 +472,29 @@ class TextRewrite:
                     seeds = fidelities.setdefault(trial.fidelity, {})
                     seeds.setdefault(trial.seed, finite_metrics)
 
+    def _recipe_score(
+        self, spec: CampaignSpec, rec: Mapping[str, Any]
+    ) -> tuple[float, float] | None:
+        fidelities: dict[float, dict[int, dict[str, float]]] = rec["fidelities"]
+        for fidelity in sorted(fidelities, reverse=True):
+            vals = [
+                metrics[spec.metric]
+                for metrics in fidelities[fidelity].values()
+                if spec.metric in metrics
+            ]
+            if vals:
+                return fidelity, fmean(vals)
+        return None
+
     def _best_so_far_locked(self, spec: CampaignSpec) -> list[dict[str, Any]]:
         recipes = self._scored.get(spec.campaign_id, {})
         ranked: list[tuple[float, float, str, dict[str, Any]]] = []
         minimize = spec.direction == "minimize"
         for rec in recipes.values():
-            fidelities: dict[float, dict[int, dict[str, float]]] = rec["fidelities"]
-            best_fidelity: float | None = None
-            best_vals: list[float] = []
-            for fidelity in sorted(fidelities, reverse=True):
-                vals = [
-                    metrics[spec.metric]
-                    for metrics in fidelities[fidelity].values()
-                    if spec.metric in metrics
-                ]
-                if vals:
-                    best_fidelity = fidelity
-                    best_vals = vals
-                    break
-            if best_fidelity is None:
+            measured = self._recipe_score(spec, rec)
+            if measured is None:
                 continue
-            score = fmean(best_vals)
+            best_fidelity, score = measured
             entry: dict[str, Any] = {
                 "candidate_id": rec["candidate_id"],
                 "score": score,
@@ -900,7 +913,7 @@ class CodeDiff(TextRewrite):
             "previous_diff": parent.diff,
         }
 
-    def _edit(self, parent: Candidate, raw: str) -> Candidate | None:
+    def _apply_edit(self, parent: Candidate, raw: str) -> tuple[str, str] | None:
         current = self._current_files(parent)
         edits: list[tuple[str, str, str]]
         rationale: str
@@ -957,8 +970,365 @@ class CodeDiff(TextRewrite):
                 )
             )
         diff = "".join(chunks)
-        if not diff or diff == parent.diff:
+        if not diff:
+            return None
+        return diff, rationale
+
+    def _edit(self, parent: Candidate, raw: str) -> Candidate | None:
+        applied = self._apply_edit(parent, raw)
+        if applied is None:
+            return None
+        diff, rationale = applied
+        if diff == parent.diff:
             return None
         proposed = child(parent, self.name, diff=diff, text=None, source_revision=self.revision)
         self._remember_rationale(proposed.candidate_id, rationale)
         return proposed
+
+
+class CodeCrossover(CodeDiff):
+    """Multi-parent LLM code synthesis combining complementary parent diffs."""
+
+    name = "llm-code-crossover"
+    instruction = (
+        "Synthesize the best complementary improvements from parent_a and parent_b cleanly "
+        "onto parent_a's current_file. Copy one exact, unique substring of parent_a's "
+        "current_file into before and put its combined replacement in after, preserving "
+        "indentation, plus a brief rationale."
+    )
+
+    def __init__(
+        self,
+        generate: Generate,
+        objective: str,
+        *,
+        path: str | None = None,
+        source: str | None = None,
+        revision: str | None = None,
+        repo_dir: Path | None = None,
+        paths: Sequence[str] | None = None,
+        concurrency: int = 4,
+        max_edit_retries: int = 1,
+        top_k_memory: int = 5,
+    ) -> None:
+        super().__init__(
+            generate,
+            objective,
+            path=path,
+            source=source,
+            revision=revision,
+            repo_dir=repo_dir,
+            paths=paths,
+            concurrency=concurrency,
+            max_edit_retries=max_edit_retries,
+            top_k_memory=top_k_memory,
+        )
+        if self._multi_file:
+            self.instruction = (
+                "Synthesize the best complementary improvements from parent_a and parent_b cleanly "
+                "onto parent_a's current_files. Return one or more edits in edits, each naming an "
+                "allowed path from paths, one exact, unique substring of parent_a's "
+                "current_files[path] in before, and its combined replacement preserving "
+                "indentation in after, plus a brief rationale. Edits are applied cumulatively "
+                "on top of parent_a's current_files."
+            )
+        else:
+            self.instruction = type(self).instruction
+
+    @staticmethod
+    def _select_pairs(parents: Sequence[Candidate]) -> list[tuple[Candidate, Candidate]]:
+        unique_parents: list[Candidate] = []
+        seen_keys: set[str] = set()
+        for parent in parents:
+            pkey = candidate_key(parent)
+            if pkey not in seen_keys:
+                seen_keys.add(pkey)
+                unique_parents.append(parent)
+        if len(unique_parents) < 2:
+            return []
+        ranked: list[tuple[int, int, int, tuple[Candidate, Candidate]]] = []
+        for i, parent_a in enumerate(unique_parents):
+            for j in range(i + 1, len(unique_parents)):
+                parent_b = unique_parents[j]
+                diff_family = parent_a.family != parent_b.family
+                diff_patch = parent_a.diff != parent_b.diff
+                if diff_family and diff_patch:
+                    tier = 0
+                elif diff_family:
+                    tier = 1
+                elif diff_patch:
+                    tier = 2
+                else:
+                    tier = 3
+                ranked.append((tier, i, j, (parent_a, parent_b)))
+        ranked.sort(key=lambda row: (row[0], row[1], row[2]))
+        return [row[3] for row in ranked]
+
+    def _parent_summary_locked(
+        self,
+        spec: CampaignSpec,
+        parent: Candidate,
+        current_files: Mapping[str, str],
+    ) -> dict[str, Any]:
+        rec = self._scored.get(spec.campaign_id, {}).get(candidate_key(parent))
+        score: float | None = None
+        rationale = self._rationales.get(parent.candidate_id)
+        if rec is not None:
+            measured = self._recipe_score(spec, rec)
+            if measured is not None:
+                score = measured[1]
+            if rationale is None:
+                rationale = rec.get("rationale")
+        summary: dict[str, Any] = {
+            "candidate_id": parent.candidate_id,
+            "family": parent.family,
+            "operator": parent.operator,
+            "params": dict(parent.params),
+            "score": score,
+            "rationale": rationale,
+            "diff": parent.diff,
+        }
+        if self._multi_file:
+            summary["paths"] = list(self.paths)
+            summary["current_files"] = dict(current_files)
+        else:
+            summary["path"] = self.path
+            summary["current_file"] = current_files[self.path]
+        return summary
+
+    def _edit_pair(self, parent_a: Candidate, parent_b: Candidate, raw: str) -> Candidate | None:
+        applied = self._apply_edit(parent_a, raw)
+        if applied is None:
+            return None
+        diff, rationale = applied
+        if diff == parent_a.diff or diff == parent_b.diff:
+            return None
+        proposed = child(
+            parent_a,
+            self.name,
+            parents=(parent_a.candidate_id, parent_b.candidate_id),
+            diff=diff,
+            text=None,
+            source_revision=self.revision,
+        )
+        self._remember_rationale(proposed.candidate_id, rationale)
+        return proposed
+
+    async def _one_pair(
+        self,
+        spec: CampaignSpec,
+        parent_a: Candidate,
+        parent_b: Candidate,
+        sequence: int,
+        *,
+        slot_index: int = 0,
+        batch_size: int = 1,
+        deadline: float | None = None,
+    ) -> Candidate | None:
+        files_a = self._current_files(parent_a)
+        files_b = self._current_files(parent_b)
+        with self._lock:
+            recent_rows = tuple(self._recent.get(spec.campaign_id, ()))
+            recent_failures = list(self._recent_failures.get(spec.campaign_id, ()))
+            rejected_edits = list(self._rejected_edits.get(spec.campaign_id, ()))
+            best_so_far = self._best_so_far_locked(spec)
+            summary_a = self._parent_summary_locked(spec, parent_a, files_a)
+            summary_b = self._parent_summary_locked(spec, parent_b, files_b)
+        recent: list[dict[str, Any]] = []
+        for row in recent_rows:
+            metrics = row["metrics"]
+            search_metrics = {spec.metric: metrics[spec.metric]} if spec.metric in metrics else {}
+            recent.append({**row, "metrics": search_metrics})
+        source = (
+            {
+                "paths": list(self.paths),
+                "base_revision": self.revision,
+                "current_files": files_a,
+                "previous_diff": parent_a.diff,
+            }
+            if self._multi_file
+            else {
+                "path": self.path,
+                "base_revision": self.revision,
+                "current_file": files_a[self.path],
+                "previous_diff": parent_a.diff,
+            }
+        )
+        context: dict[str, Any] = {
+            "objective": self.objective,
+            "metric": spec.metric,
+            "direction": spec.direction,
+            "operator": self.name,
+            "base_revision": self.revision,
+            "best_so_far": best_so_far,
+            "parent_a": summary_a,
+            "parent_b": summary_b,
+            "source": source,
+            "recent_results": recent,
+            "recent_failures": recent_failures,
+            "batch_slot": {
+                "index": slot_index,
+                "of": batch_size,
+                "angle": "combine_simplify",
+                "guidance": (
+                    "Synthesize complementary improvements from both parent_a and parent_b cleanly "
+                    "onto parent_a's current files."
+                ),
+            },
+            "instruction": self.instruction,
+        }
+        if rejected_edits:
+            context["recent_rejected_edits"] = rejected_edits
+        prompt_context = context
+        for attempt in range(self.max_edit_retries + 1):
+            raw = await self.generate(json.dumps(prompt_context), self.schema, spec.seed + sequence)
+            try:
+                return self._edit_pair(parent_a, parent_b, raw)
+            except (_RejectedEdit, ValidationError) as exc:
+                error_message = _format_edit_error(exc)
+                self._record_rejected_edit(spec.campaign_id, error_message)
+                can_retry = attempt < self.max_edit_retries and (
+                    deadline is None
+                    or (asyncio.get_running_loop().time() + _MIN_RETRY_BUDGET_SECONDS) < deadline
+                )
+                if not can_retry:
+                    raise
+                prompt_context = {
+                    **context,
+                    "previous_error": error_message,
+                    "retry_instruction": (
+                        "Your previous synthesis proposal was rejected with previous_error. "
+                        "Fix the JSON schema, exact substring match against parent_a's current "
+                        "file(s), allowed path, or Python syntax and return a valid proposal."
+                    ),
+                }
+        return None
+
+    def _start_pair(
+        self,
+        spec: CampaignSpec,
+        parent_a: Candidate,
+        parent_b: Candidate,
+        sequence: int,
+        timeout: float,
+        *,
+        slot_index: int = 0,
+        batch_size: int = 1,
+    ) -> asyncio.Future[Candidate | None]:
+        result: Future[Candidate | None] = Future()
+        result.set_running_or_notify_cancel()
+
+        async def request() -> Candidate | None:
+            deadline = asyncio.get_running_loop().time() + timeout
+            async with asyncio.timeout(timeout):
+                return await self._one_pair(
+                    spec,
+                    parent_a,
+                    parent_b,
+                    sequence,
+                    slot_index=slot_index,
+                    batch_size=batch_size,
+                    deadline=deadline,
+                )
+
+        def run() -> None:
+            try:
+                try:
+                    candidate = asyncio.run(request())
+                finally:
+                    self._slots.release()
+            except (Exception, asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
+                result.set_exception(exc)
+            except BaseException as exc:
+                result.set_exception(exc)
+                raise
+            else:
+                result.set_result(candidate)
+
+        try:
+            threading.Thread(target=run, name=self.name, daemon=True).start()
+        except RuntimeError:
+            self._slots.release()
+            raise
+        wrapped = asyncio.wrap_future(result)
+        wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        return wrapped
+
+    async def propose(
+        self,
+        spec: CampaignSpec,
+        parents: Sequence[Candidate],
+        k: int,
+        *,
+        failure: Result | None = None,
+    ) -> list[Candidate]:
+        del failure
+        timeout = spec.proposal_timeout_seconds
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("proposal timeout must be finite and positive")
+        if k <= 0 or len(parents) < 2:
+            return []
+        pairs = self._select_pairs(parents)
+        if not pairs:
+            return []
+        end = asyncio.get_running_loop().time() + timeout
+        reserved = 0
+        for _ in range(min(k, self.concurrency)):
+            if not self._slots.acquire(blocking=False):
+                break
+            reserved += 1
+        jobs = []
+        unstarted = reserved
+        try:
+            for i in range(reserved):
+                unstarted -= 1
+                self._sequence += 1
+                parent_a, parent_b = pairs[i % len(pairs)]
+                jobs.append(
+                    self._start_pair(
+                        spec,
+                        parent_a,
+                        parent_b,
+                        self._sequence,
+                        timeout,
+                        slot_index=i,
+                        batch_size=reserved,
+                    )
+                )
+        finally:
+            for _ in range(unstarted):
+                self._slots.release()
+        if not jobs:
+            return []
+        done, pending = await asyncio.wait(
+            jobs, timeout=max(0, end - asyncio.get_running_loop().time())
+        )
+        self.timeouts += len(pending)
+        batch: list[Candidate] = []
+        seen_keys: set[str] = set()
+        for job in jobs:
+            if job not in done:
+                continue
+            error = job.exception()
+            if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                self.timeouts += 1
+            elif isinstance(
+                error,
+                (
+                    httpx.HTTPError,
+                    ConnectionError,
+                    gaierror,
+                    ValidationError,
+                    _RejectedEdit,
+                    ProviderError,
+                ),
+            ):
+                self.errors += 1
+            elif error is not None:
+                raise error
+            elif (candidate := job.result()) is not None:
+                key = candidate_key(candidate)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    batch.append(candidate)
+        return batch
