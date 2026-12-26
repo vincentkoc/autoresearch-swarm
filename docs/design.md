@@ -180,6 +180,17 @@ The local backend removes its temporary trial envelope and output files
 after it reads the result. A workload that needs a persistent checkpoint
 writes it to a durable project path.
 
+### Warm worker protocol
+
+When `options.backend.warm: true` is set (or `research_swarm.swarm.backends.warm:from_spec`
+is configured), `WarmBackend` sets `SWARM_WARM_WORKER=1` and keeps up to `slots`
+persistent child processes alive across sequential trials over JSONL stdin/stdout.
+Each request line on stdin is `{"attempt_id": "...", "trial": {...}}`. The worker
+replies with one JSON line on stdout containing `attempt_id`, `status` (`ok` or `failed`),
+and either `metrics` (finite numbers including the objective metric) or `error` plus
+optional `logs` and usage counters. A timeout, crash or malformed protocol line
+terminates that worker's process group and spawns a fresh worker for the next trial.
+
 ## Worker resources
 
 A worker claims one trial, executes it with a backend and reports its
@@ -191,9 +202,6 @@ The guard ends the group when the command exits or its socket to the worker
 closes, including on timeout, cancellation or worker death. This also
 releases output pipes held by children in the group. The backend keeps a
 bounded tail of stdout and stderr.
-
-Local engine probes use a separate POSIX supervisor with a clock that
-includes time spent suspended. [Engine profiles](engines.md)
 
 The optional resource pool reserves CPU slots, LLM slots, token allowances
 and GPU memory before a queue claim. Each pool tracks its own allocations
@@ -253,6 +261,23 @@ Repeating the first observation cannot supply a second full-fidelity seed.
 Operators produce children by changing parameters, rewriting an artifact,
 editing code, combining parents or drawing a new seed. An operator name in
 the candidate record lets the campaign measure which changes paid off.
+
+Model-backed operators (`llm-text-rewrite`, `llm-code-diff`, `llm-choice-rewrite`)
+and `research swarm advise` share pluggable structured-output providers configured
+in `options.search` or via CLI flags:
+
+- `ollama` — local or remote Ollama (`host`, `port`, `base_url`, or `OLLAMA_HOST`).
+- `openai` — OpenAI or any OpenAI-compatible Chat Completions endpoint (`base_url`,
+  `api_key_env`, `json_mode`: `json_schema` | `json_object` | `none`).
+- `anthropic` — Anthropic Messages API (`api_key_env`, forced `emit_proposal` tool use).
+- `agent` — external CLI coding agents via `agent_command` (e.g. `claude`, `codex`)
+  receiving `{"prompt", "schema", "seed"}` on stdin and returning JSON on stdout.
+
+`CodeDiff` (`llm-code-diff`) reads one file (`path`) or multiple files (`paths`) directly
+from `repo_dir` (defaulting to `task_dir`) without inlining source in YAML. On multi-generation
+hill-climbing, it applies `parent.diff` onto the pinned base revision so the provider inspects
+the parent's current source (`current_file` or `current_files`) plus `previous_diff`, validates
+Python syntax, and emits a cumulative unified diff against the base revision.
 
 A multi-fidelity policy can run inexpensive trials first and promote a
 fraction to a higher rung. An island policy can choose parents from several
@@ -358,13 +383,17 @@ start a new campaign and study so calibration precedes the new comparison.
 
 ## Backends and data
 
-Local execution uses subprocess slots. A local command can train on CPU,
-MPS or CUDA when its environment supports the requested device.
-The command owns framework-specific device setup.
+Local execution uses either per-trial subprocess slots (`LocalBackend`) or
+persistent warm worker pools (`WarmBackend` via `options.backend.warm: true`).
+A local command can train on CPU, MPS or CUDA when its environment supports
+the requested device. The command owns framework-specific device setup.
 
-An SSH pool assigns work to configured hosts. Preparation and hydration
-allow several trials to reuse the same data on a host. An idle keeper can
-stop an unused host after its configured delay.
+An SSH pool (`SSHPoolBackend`) assigns work to configured hosts over OpenSSH.
+Plain SSH hosts require only `target`, `task_dir` and SSH access (`instance_id`,
+`region` and `require_keeper` are optional). When EC2 `instance_id` and `region`
+are configured, the controller manages start/stop protection and defaults
+`require_keeper=True` for the optional systemd idle keeper. Preparation and
+hydration allow several trials to reuse the same data on a host.
 
 A managed-job backend hands an attempt to a provider and observes its
 terminal state. A recoverable placement failure or preemption can yield a

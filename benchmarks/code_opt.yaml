@@ -1,0 +1,158 @@
+campaign_id: code-opt-log-query
+evaluation_mode: smoke
+metric: score
+direction: maximize
+task_dir: ..
+command: [python, -m, benchmarks.code_opt, --warm]
+max_trials: 3
+max_workers: 2
+max_attempts: 1
+seed: 11
+options:
+  backend:
+    warm: true
+# Seed candidates demonstrating real two-generation cumulative unified-diff
+# hill-climbing against benchmarks/code_opt_target.py:
+#   baseline       -> passes 4/8 unit tests, quadratic O(N^2 + Q*N)
+#   fix-edge-cases -> passes 8/8 unit tests, still quadratic
+#   indexed-query  -> passes 8/8 unit tests, indexed O(N log N + Q) (~15-20x faster)
+candidates:
+  - candidate_id: baseline
+    operator: seed
+  - candidate_id: fix-edge-cases
+    parents: [baseline]
+    operator: llm-code-diff
+    diff: |
+      --- a/benchmarks/code_opt_target.py
+      +++ b/benchmarks/code_opt_target.py
+      @@ -35,7 +35,7 @@
+                       break
+               if matched_index == -1:
+                   kept.append(event)
+      -        elif event["ts"] > kept[matched_index]["ts"]:
+      +        elif event["ts"] >= kept[matched_index]["ts"]:
+                   kept[matched_index] = event
+           kept.sort(key=lambda item: item["id"])
+           return kept
+      @@ -60,11 +60,12 @@
+               min_value = float(query["min_value"])
+               count = 0
+               total = 0.0
+      +        tag_filter = required_tag.strip().lower() if required_tag else ""
+               for event in unique_events:
+                   if event["group"] != group:
+                       continue
+      -            if float(event["value"]) > min_value:
+      -                if required_tag and required_tag not in event["tags"]:
+      +            if float(event["value"]) >= min_value:
+      +                if tag_filter and tag_filter not in {t.strip().lower() for t in event["tags"]}:
+                           continue
+                       count += 1
+                       total += float(event["value"])
+  - candidate_id: indexed-query
+    parents: [fix-edge-cases]
+    operator: llm-code-diff
+    diff: |
+      --- a/benchmarks/code_opt_target.py
+      +++ b/benchmarks/code_opt_target.py
+      @@ -26,16 +26,9 @@
+           Returns deduplicated events sorted ascending by id.
+           """
+      -    kept: list[dict[str, Any]] = []
+      +    latest: dict[str, dict[str, Any]] = {}
+           for event in events:
+               event_id = event["id"]
+      -        matched_index = -1
+      -        for idx, existing in enumerate(kept):
+      -            if existing["id"] == event_id:
+      -                matched_index = idx
+      -                break
+      -        if matched_index == -1:
+      -            kept.append(event)
+      -        elif event["ts"] > kept[matched_index]["ts"]:
+      -            kept[matched_index] = event
+      -    kept.sort(key=lambda item: item["id"])
+      -    return kept
+      +        existing = latest.get(event_id)
+      +        if existing is None or event["ts"] >= existing["ts"]:
+      +            latest[event_id] = event
+      +    return [latest[key] for key in sorted(latest)]
+      @@ -54,19 +47,27 @@
+           """
+           unique_events = deduplicate_events(events)
+      +    by_group: dict[str, list[float]] = {}
+      +    by_group_tag: dict[tuple[str, str], list[float]] = {}
+      +    for event in unique_events:
+      +        group = event["group"]
+      +        value = float(event["value"])
+      +        by_group.setdefault(group, []).append(value)
+      +        for tag in {t.strip().lower() for t in event["tags"]}:
+      +            if tag:
+      +                by_group_tag.setdefault((group, tag), []).append(value)
+           results: list[dict[str, Any]] = []
+           for query in queries:
+               group = query["group"]
+               required_tag = query.get("required_tag")
+               min_value = float(query["min_value"])
+      +        tag_filter = required_tag.strip().lower() if required_tag else ""
+      +        bucket = (
+      +            by_group_tag.get((group, tag_filter), ()) if tag_filter else by_group.get(group, ())
+      +        )
+               count = 0
+               total = 0.0
+      -        for event in unique_events:
+      -            if event["group"] != group:
+      -                continue
+      -            if float(event["value"]) > min_value:
+      -                if required_tag and required_tag not in event["tags"]:
+      -                    continue
+      +        for value in bucket:
+      +            if value >= min_value:
+                       count += 1
+      -                total += float(event["value"])
+      +                total += value
+               results.append({"group": group, "count": count, "total": round(total, 6)})
+           return results
+
+# ---------------------------------------------------------------------------
+# Autonomous LLM / coding-agent hill-climbing example:
+# To let an LLM or external agent iteratively patch benchmarks/code_opt_target.py
+# directly from task_dir (no inline source required), keep only the baseline seed
+# candidate above, increase max_trials (e.g. 12) and proposal_timeout_seconds
+# (e.g. 60), and enable proposer + options.search:
+#
+# proposer: research_swarm.swarm.operators.config:from_spec
+# proposal_timeout_seconds: 60
+# options:
+#   backend:
+#     warm: true
+#   search:
+#     operators: [llm-code-diff]
+#     replicate: false
+#     path: benchmarks/code_opt_target.py
+#     objective: >
+#       Fix all correctness edge cases in deduplicate_events and query_group_totals
+#       (equal-ts tie-breaking, inclusive min_value, case/whitespace tag matching),
+#       then eliminate the quadratic scans with dict/tag indexing to maximize score.
+#
+#     # Option A — OpenAI or any OpenAI-compatible server (vLLM, OpenRouter, LiteLLM):
+#     provider: openai
+#     model: gpt-5-mini
+#     # base_url: https://api.openai.com/v1
+#     # api_key_env: OPENAI_API_KEY
+#
+#     # Option B — Anthropic Messages API:
+#     # provider: anthropic
+#     # model: claude-sonnet-4-5
+#     # api_key_env: ANTHROPIC_API_KEY
+#
+#     # Option C — Local or remote Ollama (also respects OLLAMA_HOST):
+#     # provider: ollama
+#     # model: qwen2.5-coder:14b
+#     # host: 127.0.0.1
+#
+#     # Option D — External CLI coding agent (receives {prompt, schema, seed} on stdin,
+#     # emits JSON matching schema on stdout):
+#     # provider: agent
+#     # agent_command: [claude, -p, "--output-format", "json"]
+#     # # or: [codex, exec, "--json"]

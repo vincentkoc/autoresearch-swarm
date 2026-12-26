@@ -98,12 +98,38 @@ Specify `task_dir` relative to the YAML file. The worker runs the command
 there. Supply the command as arguments and make the interpreter and task
 dependencies available in the worker environment.
 
+### Persistent warm workers (`WarmBackend`)
+
+To avoid per-trial interpreter or model startup overhead, set
+`options.backend.warm: true` and implement the JSONL stdin/stdout loop
+(see `benchmarks/code_opt.py --warm` and `benchmarks/code_opt.yaml`).
+Run the patchable code-optimization example with:
+
+~~~sh
+research swarm run benchmarks/code_opt.yaml --db .research/code_opt.sqlite
+~~~
+
 ## Choose candidates and budgets
 
 Use `candidates` for a short list of named recipes. Use `search_space` for a
 finite grid. Set `proposer` to an importable `module:factory` for a search
 policy. A proposer returns up to the requested number of candidates. It can
 use previous search scores and failure diagnoses.
+
+To drive autonomous cumulative code edits with an LLM or external coding agent,
+set `proposer: research_swarm.swarm.operators.config:from_spec` and configure
+`options.search` with `operators: [llm-code-diff]`, `path` (or `paths` for
+multi-file edits, read directly from `repo_dir` or `task_dir`), `objective`,
+and `provider` (`ollama`, `openai`, `anthropic` or `agent` with `agent_command`).
+See the commented autonomous block in `benchmarks/code_opt.yaml` for all four
+provider templates. You can also submit external candidates into a running or
+resumable campaign via HTTP (`POST /v1/campaigns/{id}/candidates`) or MCP
+(`research_submit_candidate`); see the [HTTP API & MCP guide](api.md).
+
+For remote hosts, set `backend: research_swarm.swarm.backends.ssh_pool:from_spec`
+with `options.backend.hosts` listing plain SSH targets (`target` and `task_dir`,
+with no AWS EC2 or systemd requirement) or EC2-managed hosts, or serve a
+multi-worker HTTP pool with `research serve` and `research swarm worker`.
 
 Set `max_trials` for distinct candidate, seed and fidelity combinations.
 Set `max_workers` for concurrent work. Set `max_attempts` for the number of

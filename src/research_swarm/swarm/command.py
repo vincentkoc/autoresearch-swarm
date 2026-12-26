@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -76,7 +77,18 @@ def run_campaign(
         selection=_factory(spec.selection_policy)(spec) if spec.selection_policy else None,
         panels=_factory(spec.panel_policy)(spec) if spec.panel_policy else None,
     )
-    summary = asyncio.run(loop.run(retry_exhausted=retry_exhausted))
+
+    async def _run() -> Any:
+        try:
+            return await loop.run(retry_exhausted=retry_exhausted)
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close):
+                closed = close()
+                if inspect.isawaitable(closed):
+                    await closed
+
+    summary = asyncio.run(_run())
     report = asdict(summary)
     read_score = getattr(loop.panels, "confirmed_score", None)
     report["confirmed_score"] = (

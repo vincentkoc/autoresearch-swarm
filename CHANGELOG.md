@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+- **Real patchable code-optimization benchmark & docs refresh**: Added
+  `benchmarks/code_opt_target.py`, `benchmarks/code_opt.py` (supporting both
+  one-shot `LocalBackend` and persistent JSONL `WarmBackend --warm`), and
+  `benchmarks/code_opt.yaml` demonstrating two-generation cumulative unified-diff
+  hill-climbing with failure-as-data isolation, plus `tests/benchmarks/test_code_opt.py`.
+  Closed async-closeable backends (such as `WarmBackend`) cleanly before event-loop
+  shutdown in `run_campaign`, and refreshed `README.md`, `docs/design.md`,
+  `docs/run-a-campaign.md`, `docs/api.md`, and `benchmarks/README.md` with zero
+  broken documentation links.
+
+- **Persistent warm workers and plain SSH pools**: Added `WarmBackend`
+  (`options.backend.warm: true` or `research_swarm.swarm.backends.warm:from_spec`)
+  keeping persistent JSONL child worker processes alive across trials with
+  process-group timeout/cancel cleanup and respawn on crash or malformed output.
+  Decoupled `SSHPoolBackend` (`PoolHost`) from AWS EC2 and systemd keeper
+  requirements so plain SSH hosts run with only `target`, `task_dir` and SSH access.
+
+- **Write-capable HTTP API/MCP and multi-worker HTTP pools**: Added
+  `POST /v1/campaigns/{id}/candidates` (`CandidateSubmission`) and
+  `GET /v1/campaigns/{id}/trials` to `research serve`, matching `trials()` and
+  `submit_candidate()` methods on `ResearchClient` and `AsyncResearchClient`, and
+  `research_trials` / `research_submit_candidate` MCP tools. Made `--worker-id`
+  optional on `research serve` (wildcard pool grants) and added multi-grant support
+  with attempt tokens bound to campaign, worker and attempt identity.
+
+- **Pluggable LLM/agent providers and cumulative multi-file `CodeDiff`**: Added
+  `ollama` (supporting remote `host`/`base_url` and `OLLAMA_HOST`), `openai`
+  (OpenAI-compatible Chat Completions), `anthropic` (Messages tool-use), and
+  `agent` (external CLI subprocess) providers for search operators and
+  `research swarm advise`. Upgraded `CodeDiff` to read single (`path`) or multiple
+  (`paths`) files directly from `repo_dir`/`task_dir` without inline YAML source,
+  and to apply parent diffs cumulatively across generations.
+
+- **Breaking — Pruned dead stacks and focused CLI**: Removed the retired
+  `reactive`, `engines`, and `projects` stacks, legacy compatibility shim packages
+  (`control`, `domain`, `engines`, `projects`, `reactive`, `storage`, `workers`),
+  and retired docs/examples; focused `research` to 9 top-level commands / 14
+  executable paths; fixed CI triggers and CLI error reporting.
+
 - Keep each benchmark search score with its submitted recipe when a custom
   proposer edits a prior candidate or reuses a dictionary between trials.
 

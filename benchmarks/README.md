@@ -13,6 +13,7 @@ uv run --no-sync python -m benchmarks nanogpt --device mps --size small
 
 | Workload | Candidate | Search metric |
 | --- | --- | --- |
+| `code_opt` (`benchmarks/code_opt.yaml`) | Cumulative unified diff against `benchmarks/code_opt_target.py` | Correctness pass rate plus speed bonus (`score`), maximize |
 | `program` | Four instructions that normalize a label | Fixed unit-test pass rate, maximize |
 | `mlp` | Hidden width, activation and learning rate of a Torch MLP | Held-out quadrant classification accuracy, maximize |
 | `nanogpt` | Three edited lines of a causal transformer's training program | Held-out next-token cross entropy, minimize |
@@ -27,7 +28,38 @@ untried neighbors. Both start from the same candidate. Each proposal consumes
 one trial, including an invalid response or timeout. The JSON includes each
 candidate, raw score, running best, failure and elapsed seconds.
 
-For a local LLM run, start Ollama with an installed model and pass its name.
+## Patchable code optimization (`benchmarks/code_opt.yaml`)
+
+Unlike the fixed-vocabulary `program` table, `benchmarks/code_opt.yaml`
+exercises real cumulative unified-diff hill-climbing over a pure-Python target
+module (`benchmarks/code_opt_target.py`) that performs event-log deduplication
+and group/tag query aggregation. The baseline implementation intentionally
+contains three correctness edge-case bugs (equal-timestamp tie-breaking,
+exclusive `min_value`, raw tag matching) and quadratic O(N^2 + Q*N) scans.
+
+Run the included two-generation diff progression on persistent warm workers
+(`WarmBackend`) with zero external dependencies:
+
+~~~sh
+uv run --no-sync research swarm run benchmarks/code_opt.yaml --db .research/code_opt.sqlite
+~~~
+
+The worker (`python -m benchmarks.code_opt`) supports both one-shot
+`LocalBackend` (`SWARM_TRIAL` / `SWARM_METRICS`) and persistent JSONL
+`WarmBackend` (`--warm` or `SWARM_WARM_WORKER=1`). For each trial, it applies
+`candidate.diff` in an isolated temporary directory, runs 8 deterministic
+correctness unit tests plus a fidelity-scaled micro-benchmark, and reports
+`score`, `pass_rate`, and `elapsed_ms`. Unapplicable diffs, syntax errors, and
+runtime exceptions are recorded cleanly as failed attempts (failure-as-data).
+
+To let an LLM or external coding agent autonomously patch
+`benchmarks/code_opt_target.py`, uncomment the `proposer` and `options.search`
+block in `benchmarks/code_opt.yaml`. `llm-code-diff` reads the file directly
+from `task_dir`/`repo_dir` (no inline source required) and works with
+`openai` (OpenAI-compatible), `anthropic`, `ollama` (local or remote
+`OLLAMA_HOST`), and `agent` (`claude`, `codex`, or any JSON-emitting CLI).
+
+For a local LLM run on the equal-budget CLI suite, start Ollama with an installed model and pass its name.
 
 ~~~sh
 uv run --no-sync python -m benchmarks program --strategy llm --model LOCAL_MODEL

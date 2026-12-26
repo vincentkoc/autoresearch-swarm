@@ -1,6 +1,6 @@
 # Autoresearch Swarm
 
-Run a bounded search over prompts, programs or training recipes. A Python
+Run a bounded search over prompts, code patches or training recipes. A Python
 coordinator fills worker slots, records each attempt in SQLite and selects
 candidates using the campaign's metric. A panel policy measures whether a
 search improvement holds on independent examples.
@@ -24,20 +24,52 @@ Look under `selected.result.attempt.trial.candidate.candidate_id` for
 `normalized`, the program that passes every search case. Run the same command
 again to resume. The winner and attempt count stay the same.
 
-To see the scores and selection history, export the campaign to a new file
-and open `.research/program.html` in a browser.
+To run the real patchable code-optimization benchmark with persistent warm
+workers (`WarmBackend`), execute:
+
+~~~sh
+uv run --no-sync research swarm run benchmarks/code_opt.yaml --db .research/code_opt.sqlite
+~~~
+
+This applies cumulative unified diffs against `benchmarks/code_opt_target.py`
+(fixing correctness edge cases in generation 1 and eliminating quadratic loops
+in generation 2) and selects `indexed-query`.
+
+To inspect scores and selection history in a browser, export the campaign to a
+new HTML file:
 
 ~~~sh
 uv run --no-sync research report view --db .research/program.sqlite \
   --campaign program-normalization --output .research/program.html
 ~~~
 
-`uv run --no-sync research --help` lists 9 top-level commands. Including
-subcommands, there are 14 executable paths, including `swarm notify` and `swarm advise`.
-The campaign database has six tables for projects,
-campaigns, candidates, trials, attempts and events. A panel study keeps two
-tables in its own database. The optional watcher stores hourly digests and alerts in
-`<campaign-db>.notifications.sqlite` and records its progress through failed attempts there.
+## Capabilities
+
+- **Focused CLI and SQLite queue**: `uv run --no-sync research --help` exposes
+  9 top-level commands across 14 executable paths (`swarm {run,worker,notify,advise}`,
+  `init`, `serve`, `mcp`, `report {plot,view}`, `campaign gc`, `budget`,
+  `events`, `artifact {upload,download}`). Legacy `reactive`, `engine` and
+  `project` stacks and compatibility shims have been removed. The campaign
+  database keeps six tables (`projects`, `campaigns`, `candidates`, `trials`,
+  `attempts`, `events`); panel studies keep two tables in their sidecar
+  database; optional notifications live in `<campaign-db>.notifications.sqlite`.
+- **Pluggable LLM and coding-agent proposers**: `options.search` and
+  `research swarm advise` support `ollama` (local or remote `host`/`OLLAMA_HOST`),
+  `openai` (OpenAI or any OpenAI-compatible server), `anthropic`, and `agent`
+  (external CLI agents such as `claude` or `codex`).
+- **Cumulative multi-generation and multi-file code diffs**: `llm-code-diff`
+  reads target files directly from `repo_dir`/`task_dir` via `path` or `paths`
+  (no inline source in YAML), reconstructs each parent's patched state, and
+  emits cumulative unified diffs against the pinned base revision.
+- **Persistent warm workers and plain SSH pools**: Set `options.backend.warm: true`
+  to reuse persistent JSONL worker processes across trials with zero cold-start
+  overhead, or dispatch to plain SSH hosts via `SSHPoolBackend` without AWS EC2
+  or systemd keeper requirements.
+- **Write-capable HTTP API, MCP tools and worker pools**: `research serve`
+  serves campaign reads, trial listings (`GET /v1/campaigns/{id}/trials`),
+  candidate submission (`POST /v1/campaigns/{id}/candidates`), and multi-worker
+  HTTP pools (optional `--worker-id`). `research mcp` exposes the matching
+  stdio tools, including `research_trials` and `research_submit_candidate`.
 
 [Run a campaign](docs/run-a-campaign.md) · [Operator guide](docs/operator-guide.md) · [Campaign ops](docs/campaign-ops.md) · [Design](docs/design.md)
 
@@ -45,14 +77,16 @@ tables in its own database. The optional watcher stores hourly digests and alert
 
 | Workload | Measurement |
 | --- | --- |
-| Program optimization | Fraction of fixed unit tests passed |
+| Patchable code optimization (`benchmarks/code_opt.yaml`) | Correctness pass rate plus throughput bonus on patched Python code |
+| Program optimization (`benchmarks/program.yaml`) | Fraction of fixed unit tests passed |
 | MLP sweep | Classification accuracy on held-out synthetic points |
 | Causal language model | Next-token validation loss after a training-code edit |
 
-Each workload has random and greedy baselines at the same trial budget.
-Run the training tasks on CPU or MPS with the small profile. The full
-profile supports a configured CUDA device. Program and training-code
-proposers can call local Ollama.
+The `program`, `mlp` and `nanogpt` benchmarks include random and greedy
+baselines at the same trial budget. Run the training tasks on CPU or MPS with
+the small profile, or CUDA with the full profile. Autonomous code-diff runs can
+target `benchmarks/code_opt_target.py` with `ollama`, `openai`, `anthropic`
+or an external `agent` CLI.
 
 [Benchmark commands and comparison protocol](benchmarks/README.md)
 
@@ -64,7 +98,7 @@ proposers can call local Ollama.
 | Inspect attempts, budgets and panel exposures | [Operator guide](docs/operator-guide.md) |
 | Extend a proposer, backend or evaluator | [Swarm design](docs/design.md) |
 | Upload and retrieve local campaign artifacts | [Artifact storage](docs/r2.md) |
-| Read campaign snapshots, events and budgets | [HTTP API](docs/api.md) · [Qualification history](docs/implementation.md) |
+| Read/write HTTP API, MCP tools and worker pools | [HTTP API & MCP](docs/api.md) · [Qualification history](docs/implementation.md) |
 | Publish a release | [Release guide](docs/releasing.md) |
 
 ## Explore recorded experiments
