@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
-from research_swarm.swarm.operators.providers import ProviderName, build_provider
+from research_swarm.swarm.operators.providers import PROVIDER_NAMES, ProviderName, build_provider
 
 Role = Literal["proposer", "diagnoser", "reporter"]
 
@@ -136,7 +136,7 @@ async def ask_agent(
     del jobs
     if role not in SCHEMAS or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Choose an advisory role and a positive finite timeout")
-    if provider not in ("ollama", "openai", "anthropic", "agent"):
+    if provider not in PROVIDER_NAMES:
         raise ValueError(f"Unsupported provider: {provider!r}")
     if model is not None and not model.strip():
         raise ValueError("Model name must be nonempty")
@@ -186,7 +186,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--provider",
-        choices=("ollama", "openai", "anthropic", "agent"),
+        choices=PROVIDER_NAMES,
         default="ollama",
         help="Model or external agent provider",
     )

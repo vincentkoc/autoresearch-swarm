@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import shlex
 import subprocess
@@ -595,3 +596,375 @@ async def test_agents_supports_new_providers_and_reports_sanitized_errors(tmp_pa
     assert fail_reply["status"] == "failed"
     assert "Agent response failed: ProviderError:" in fail_reply["error"]
     assert "custom failure detail" in fail_reply["error"]
+
+
+async def test_openai_compatible_retries_429_with_retry_after_and_tracks_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if attempts == 1:
+                body = b'{"error": "rate limited"}'
+                self.send_response(429)
+                self.send_header("Retry-After", "2.5")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if attempts == 2:
+                body = b'{"error": "rate limited again"}'
+                self.send_response(429)
+                self.send_header("Retry-After", "120")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            payload = json.dumps(
+                {
+                    "choices": [
+                        {"message": {"content": '{"content": "ok", "rationale": "retry"}'}}
+                    ],
+                    "usage": {"prompt_tokens": 18, "completion_tokens": 6},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        provider = OpenAICompatible(
+            "gpt-4o-mini",
+            base_url=f"{base_url}/v1",
+            api_key="sk-test",
+            max_retries=3,
+            retry_base_delay=0.25,
+            timeout=5.0,
+        )
+        out = await provider("improve", {"type": "object"}, 1)
+        assert json.loads(out) == {"content": "ok", "rationale": "retry"}
+        assert attempts == 3
+        # First Retry-After respected verbatim; second capped cleanly at 30.0s.
+        assert sleeps == [pytest.approx(2.5), pytest.approx(30.0)]
+        assert provider.usage.to_dict() == {"requests": 1, "input_tokens": 18, "output_tokens": 6}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def test_providers_recover_from_503_and_transport_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    # 1. Anthropic recovers from 503 with exponential backoff + jitter.
+    anth_calls = 0
+
+    class AnthHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal anth_calls
+            anth_calls += 1
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if anth_calls == 1:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            payload = json.dumps(
+                {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "emit_proposal",
+                            "input": {"content": "recovered", "rationale": "503"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 40, "output_tokens": 10},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(AnthHandler)
+    try:
+        anth = Anthropic(
+            "claude-sonnet-4-20250514",
+            api_key="sk-ant",
+            base_url=base_url,
+            max_retries=2,
+            retry_base_delay=0.5,
+            timeout=5.0,
+        )
+        out = await anth("improve", {"type": "object"}, 1)
+        assert json.loads(out) == {"content": "recovered", "rationale": "503"}
+        assert anth_calls == 2
+        assert len(sleeps) == 1 and 0.5 <= sleeps[0] <= 0.625
+        assert anth.usage.to_dict() == {"requests": 1, "input_tokens": 40, "output_tokens": 10}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    # 2. Ollama recovers from transient 503 + TransportError.
+    ollama_calls = 0
+
+    class OllamaHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal ollama_calls
+            ollama_calls += 1
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if ollama_calls == 1:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            payload = json.dumps(
+                {"response": '{"ok": true}', "prompt_eval_count": 15, "eval_count": 5}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server2, thread2, base_url2 = _start_server(OllamaHandler)
+    try:
+        sleeps.clear()
+        orig_post = httpx.AsyncClient.post
+        injected_transport_err = False
+
+        async def flaky_post(self: httpx.AsyncClient, *args: Any, **kwargs: Any) -> httpx.Response:
+            nonlocal injected_transport_err
+            if not injected_transport_err:
+                injected_transport_err = True
+                raise httpx.ConnectError("transient connection reset")
+            return await orig_post(self, *args, **kwargs)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", flaky_post)
+        ollama = Ollama(
+            "qwen2.5",
+            base_url=base_url2,
+            max_retries=3,
+            retry_base_delay=0.2,
+            timeout=5.0,
+        )
+        assert await ollama("hello", {"type": "object"}, 1) == '{"ok": true}'
+        assert ollama_calls == 2
+        assert len(sleeps) == 2
+        assert 0.2 <= sleeps[0] <= 0.25
+        assert 0.4 <= sleeps[1] <= 0.5
+        assert ollama.usage.to_dict() == {"requests": 1, "input_tokens": 15, "output_tokens": 5}
+    finally:
+        server2.shutdown()
+        server2.server_close()
+        thread2.join()
+
+
+async def test_provider_max_retries_exhaustion_and_no_retry_on_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    status_to_return = 429
+    calls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal calls
+            calls += 1
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"error": "fail"}'
+            self.send_response(status_to_return)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        provider = OpenAICompatible(
+            "gpt-4o-mini",
+            base_url=f"{base_url}/v1",
+            api_key="sk-test",
+            max_retries=2,
+            retry_base_delay=0.1,
+            timeout=5.0,
+        )
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await provider("hi", {"type": "object"}, 1)
+        assert exc_info.value.response.status_code == 429
+        assert calls == 3
+        assert len(sleeps) == 2
+        assert provider.usage.requests == 0
+
+        # Non-retryable 400 fails immediately without sleeping or retrying.
+        status_to_return = 400
+        calls = 0
+        sleeps.clear()
+        with pytest.raises(httpx.HTTPStatusError) as bad_req:
+            await provider("hi", {"type": "object"}, 2)
+        assert bad_req.value.response.status_code == 400
+        assert calls == 1
+        assert sleeps == []
+
+        # Validation rejects negative max_retries / retry_base_delay.
+        with pytest.raises(ValueError, match="max_retries"):
+            OpenAICompatible("gpt-4o", max_retries=-1)
+        with pytest.raises(ValueError, match="retry_base_delay"):
+            Anthropic("claude", retry_base_delay=-0.5)
+        with pytest.raises(ValueError, match="retry_base_delay"):
+            Ollama("qwen2.5", retry_base_delay=float("nan"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def test_gemini_and_openrouter_presets_in_factory_config_and_agents() -> None:
+    gemini = build_provider("gemini", model="gemini-2.5-flash")
+    assert isinstance(gemini, OpenAICompatible)
+    assert gemini.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert gemini.url == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert gemini.api_key_env == "GEMINI_API_KEY"
+    assert gemini.max_retries == 3
+    assert gemini.retry_base_delay == pytest.approx(0.5)
+
+    openrouter = build_provider(
+        "openrouter",
+        model="anthropic/claude-sonnet-4",
+        max_retries=5,
+        retry_base_delay=0.25,
+    )
+    assert isinstance(openrouter, OpenAICompatible)
+    assert openrouter.base_url == "https://openrouter.ai/api/v1"
+    assert openrouter.url == "https://openrouter.ai/api/v1/chat/completions"
+    assert openrouter.api_key_env == "OPENROUTER_API_KEY"
+    assert openrouter.max_retries == 5
+    assert openrouter.retry_base_delay == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match="gemini provider requires a model"):
+        build_provider("gemini", model=None)
+    with pytest.raises(ValueError, match="openrouter provider requires a model"):
+        build_provider("openrouter", model=None)
+
+    # SearchOptions wires both presets cleanly.
+    gem_op = (
+        SearchOptions.model_validate(
+            {
+                "operators": ["llm-text-rewrite"],
+                "provider": "gemini",
+                "model": "gemini-2.5-pro",
+                "objective": "reduce loss",
+                "max_retries": 4,
+                "retry_base_delay": 0.2,
+            }
+        )
+        .build(SPEC)
+        .operators["llm-text-rewrite"]
+    )
+    assert isinstance(gem_op, TextRewrite)
+    assert isinstance(gem_op.generate, OpenAICompatible)
+    assert gem_op.generate.api_key_env == "GEMINI_API_KEY"
+    assert gem_op.generate.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert gem_op.generate.max_retries == 4
+    assert gem_op.generate.retry_base_delay == pytest.approx(0.2)
+
+    or_op = (
+        SearchOptions.model_validate(
+            {
+                "operators": ["llm-text-rewrite"],
+                "provider": "openrouter",
+                "model": "openai/gpt-4o",
+                "objective": "reduce loss",
+            }
+        )
+        .build(SPEC)
+        .operators["llm-text-rewrite"]
+    )
+    assert isinstance(or_op, TextRewrite)
+    assert isinstance(or_op.generate, OpenAICompatible)
+    assert or_op.generate.api_key_env == "OPENROUTER_API_KEY"
+    assert or_op.generate.base_url == "https://openrouter.ai/api/v1"
+
+    # agents CLI parser and ask_agent accept gemini and openrouter.
+    parser = argparse.ArgumentParser()
+    agents.add_arguments(parser)
+    for preset in ("gemini", "openrouter"):
+        parsed = parser.parse_args(
+            ["reporter", "camp", "--provider", preset, "--model", "demo-model"]
+        )
+        assert parsed.provider == preset
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            payload = json.dumps(
+                {"choices": [{"message": {"content": json.dumps({"summary": "preset-ok"})}}]}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        for preset in ("gemini", "openrouter"):
+            reply = await agents.ask_agent(
+                "reporter",
+                {"campaign": "c1", "purpose": "test"},
+                model="demo-model",
+                provider=preset,
+                base_url=f"{base_url}/v1",
+                timeout=5,
+            )
+            assert reply == {"role": "reporter", "status": "ok", "advice": {"summary": "preset-ok"}}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

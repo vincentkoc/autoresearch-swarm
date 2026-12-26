@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -21,10 +25,20 @@ from pydantic import BaseModel
 from research_swarm.swarm.process import run_async
 
 Generate = Callable[[str, dict[str, Any], int], Awaitable[str]]
-ProviderName = Literal["ollama", "openai", "anthropic", "agent"]
+ProviderName = Literal["ollama", "openai", "anthropic", "gemini", "openrouter", "agent"]
+PROVIDER_NAMES: tuple[ProviderName, ...] = (
+    "ollama",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "agent",
+)
 JsonMode = Literal["json_schema", "json_object", "none"]
 
 _FENCE_BLOCK = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_MAX_RETRY_DELAY = 30.0
 
 
 class ProviderError(RuntimeError):
@@ -142,6 +156,92 @@ def _resolve_api_key(api_key: str | None, api_key_env: str, base_url: str) -> st
     raise ValueError(f"API key required: set {api_key_env} or pass api_key")
 
 
+def _validate_retry_config(max_retries: int, retry_base_delay: float) -> None:
+    if isinstance(max_retries, bool) or max_retries < 0:
+        raise ValueError("max_retries must be a non-negative integer")
+    if (
+        isinstance(retry_base_delay, bool)
+        or not math.isfinite(retry_base_delay)
+        or retry_base_delay < 0
+    ):
+        raise ValueError("retry_base_delay must be finite and non-negative")
+
+
+def _parse_retry_after(header: str | None, *, max_delay: float = _MAX_RETRY_DELAY) -> float | None:
+    if header is None:
+        return None
+    cleaned = header.strip()
+    if not cleaned:
+        return None
+    try:
+        seconds = float(cleaned)
+    except ValueError:
+        try:
+            retry_dt = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError):
+            return None
+        delta = retry_dt.timestamp() - time.time()
+        return max(0.0, min(max_delay, delta))
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(max_delay, seconds)
+
+
+def _retry_delay(
+    attempt: int,
+    base_delay: float,
+    retry_after: str | None = None,
+    *,
+    max_delay: float = _MAX_RETRY_DELAY,
+) -> float:
+    parsed = _parse_retry_after(retry_after, max_delay=max_delay)
+    if parsed is not None:
+        return parsed
+    backoff = min(max_delay, base_delay * (2**attempt))
+    if backoff <= 0:
+        return 0.0
+    jitter = random.uniform(0.0, backoff * 0.25)
+    return min(max_delay, backoff + jitter)
+
+
+async def _post_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    json_body: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    max_retries: int,
+    retry_base_delay: float,
+) -> httpx.Response:
+    kwargs: dict[str, Any] = {"json": json_body}
+    if headers is not None:
+        kwargs["headers"] = headers
+    for attempt in range(max_retries + 1):
+        try:
+            response = await client.post(url, **kwargs)
+        except httpx.TransportError:
+            if attempt >= max_retries:
+                raise
+            delay = _retry_delay(attempt, retry_base_delay)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+
+        if response.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+            delay = _retry_delay(
+                attempt,
+                retry_base_delay,
+                response.headers.get("retry-after"),
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
+
+        response.raise_for_status()
+        return response
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 class Ollama:
     def __init__(
         self,
@@ -152,6 +252,8 @@ class Ollama:
         base_url: str | None = None,
         num_predict: int = 4096,
         timeout: float | None = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.5,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("Ollama model must be non-empty")
@@ -159,9 +261,12 @@ class Ollama:
             raise ValueError("num_predict must be positive")
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be finite and positive")
+        _validate_retry_config(max_retries, retry_base_delay)
         self.model = model
         self.num_predict = num_predict
         self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
         if base_url is not None and base_url.strip():
             resolved = _normalize_base_url(base_url)
         elif host is not None and host.strip():
@@ -184,17 +289,19 @@ class Ollama:
 
     async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
         async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
-            response = await client.post(
+            response = await _post_with_retry(
+                client,
                 self.url,
-                json={
+                json_body={
                     "model": self.model,
                     "prompt": prompt,
                     "format": schema,
                     "stream": False,
                     "options": {"seed": seed, "num_predict": self.num_predict},
                 },
+                max_retries=self.max_retries,
+                retry_base_delay=self.retry_base_delay,
             )
-            response.raise_for_status()
             parsed = _OllamaResponse.model_validate_json(response.content)
             self.usage.record(
                 requests=1,
@@ -217,6 +324,8 @@ class OpenAICompatible:
         json_mode: JsonMode = "json_schema",
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.5,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("OpenAICompatible model must be non-empty")
@@ -228,6 +337,7 @@ class OpenAICompatible:
             raise ValueError("temperature must be finite")
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be finite and positive")
+        _validate_retry_config(max_retries, retry_base_delay)
         self.model = model
         self.base_url = _normalize_base_url(base_url)
         self.url = f"{self.base_url}/chat/completions"
@@ -238,6 +348,8 @@ class OpenAICompatible:
         self.json_mode = json_mode
         self.extra_headers = dict(extra_headers) if extra_headers is not None else {}
         self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
         self.usage = UsageTotals()
 
     def __repr__(self) -> str:
@@ -297,8 +409,14 @@ class OpenAICompatible:
             async with httpx.AsyncClient(
                 trust_env=not _is_loopback(self.base_url), timeout=self.timeout
             ) as client:
-                response = await client.post(self.url, headers=headers, json=body)
-                response.raise_for_status()
+                response = await _post_with_retry(
+                    client,
+                    self.url,
+                    json_body=body,
+                    headers=headers,
+                    max_retries=self.max_retries,
+                    retry_base_delay=self.retry_base_delay,
+                )
                 data = response.json()
         except httpx.HTTPError as exc:
             sanitized = _sanitize_httpx_error(exc, key)
@@ -352,6 +470,8 @@ class Anthropic:
         base_url: str = "https://api.anthropic.com",
         max_tokens: int = 4096,
         timeout: float | None = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.5,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("Anthropic model must be non-empty")
@@ -359,6 +479,7 @@ class Anthropic:
             raise ValueError("max_tokens must be positive")
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be finite and positive")
+        _validate_retry_config(max_retries, retry_base_delay)
         self.model = model
         self._api_key = api_key
         self.api_key_env = api_key_env
@@ -366,6 +487,8 @@ class Anthropic:
         self.url = f"{self.base_url}/v1/messages"
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
         self.usage = UsageTotals()
 
     def __repr__(self) -> str:
@@ -399,8 +522,14 @@ class Anthropic:
             async with httpx.AsyncClient(
                 trust_env=not _is_loopback(self.base_url), timeout=self.timeout
             ) as client:
-                response = await client.post(self.url, headers=headers, json=body)
-                response.raise_for_status()
+                response = await _post_with_retry(
+                    client,
+                    self.url,
+                    json_body=body,
+                    headers=headers,
+                    max_retries=self.max_retries,
+                    retry_base_delay=self.retry_base_delay,
+                )
                 data = response.json()
         except httpx.HTTPError as exc:
             sanitized = _sanitize_httpx_error(exc, key)
@@ -519,6 +648,8 @@ def build_provider(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
+    max_retries: int = 3,
+    retry_base_delay: float = 0.5,
 ) -> Generate:
     """Build a structured-output Generate provider from configuration fields."""
     if provider == "ollama":
@@ -531,6 +662,8 @@ def build_provider(
             base_url=base_url,
             num_predict=max_tokens,
             timeout=timeout,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
         )
     if provider == "openai":
         if not model:
@@ -545,6 +678,40 @@ def build_provider(
             json_mode=json_mode,
             extra_headers=extra_headers,
             timeout=timeout,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
+        )
+    if provider == "gemini":
+        if not model:
+            raise ValueError("gemini provider requires a model")
+        return OpenAICompatible(
+            model,
+            base_url=base_url or "https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key=api_key,
+            api_key_env=api_key_env or "GEMINI_API_KEY",
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=json_mode,
+            extra_headers=extra_headers,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
+        )
+    if provider == "openrouter":
+        if not model:
+            raise ValueError("openrouter provider requires a model")
+        return OpenAICompatible(
+            model,
+            base_url=base_url or "https://openrouter.ai/api/v1",
+            api_key=api_key,
+            api_key_env=api_key_env or "OPENROUTER_API_KEY",
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=json_mode,
+            extra_headers=extra_headers,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
         )
     if provider == "anthropic":
         if not model:
@@ -556,6 +723,8 @@ def build_provider(
             base_url=base_url or "https://api.anthropic.com",
             max_tokens=max_tokens,
             timeout=timeout,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
         )
     if provider == "agent":
         if not agent_command:

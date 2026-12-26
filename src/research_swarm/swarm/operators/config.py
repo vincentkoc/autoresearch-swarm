@@ -68,6 +68,8 @@ class SearchOptions(BaseModel):
     api_key_env: str | None = None
     max_tokens: int = Field(default=4096, ge=1)
     json_mode: JsonMode = "json_schema"
+    max_retries: int = Field(default=3, ge=0)
+    retry_base_delay: float = Field(default=0.5, ge=0.0, allow_inf_nan=False)
     agent_command: list[str] | None = None
     objective: str = ""
     path: str | None = None
@@ -161,6 +163,8 @@ class SearchOptions(BaseModel):
                     json_mode=self.json_mode,
                     agent_command=self.agent_command,
                     cwd=agent_cwd,
+                    max_retries=self.max_retries,
+                    retry_base_delay=self.retry_base_delay,
                 )
                 if name in ("llm-code-diff", "llm-code-crossover"):
                     code_op_cls: type[CodeDiff] = (
