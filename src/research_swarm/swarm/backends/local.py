@@ -103,7 +103,6 @@ def _numbers(path: Path) -> dict[str, float]:
 _WORKSPACE_IGNORED_NAMES = frozenset(
     {".git", ".venv", "node_modules", ".research", "__pycache__", ".openclaw"}
 )
-_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _parse_metric_regex(pattern: str, metric_name: str, logs: Sequence[str]) -> dict[str, float]:
@@ -132,55 +131,6 @@ def _parse_metric_regex(pattern: str, metric_name: str, logs: Sequence[str]) -> 
             f"metric_regex matched non-finite value {raw!r} for metric {metric_name!r}"
         )
     return {metric_name: value}
-
-
-def _extract_diff_paths(diff_text: str) -> list[str]:
-    """Collect relative file paths referenced by unified diff headers outside hunks."""
-    from research_swarm.swarm.operators.llm import _parse_diff_header_path
-
-    lines = diff_text.splitlines(keepends=True)
-    idx = 0
-    paths: list[str] = []
-    seen: set[str] = set()
-    while idx < len(lines):
-        if lines[idx].startswith(("diff --git ", "index ", "old mode ", "new mode ")):
-            idx += 1
-            continue
-        if not lines[idx].startswith("--- ") or idx + 1 >= len(lines):
-            break
-        if not lines[idx + 1].startswith("+++ "):
-            break
-        from_path = _parse_diff_header_path(lines[idx], "--- ", "a/")
-        to_path = _parse_diff_header_path(lines[idx + 1], "+++ ", "b/")
-        idx += 2
-        if from_path == to_path and from_path not in seen:
-            seen.add(from_path)
-            paths.append(from_path)
-        while idx < len(lines) and lines[idx].startswith("@@ "):
-            match = _HUNK_HEADER.match(lines[idx])
-            if match is None:
-                return paths
-            old_count = int(match.group(2)) if match.group(2) is not None else 1
-            new_count = int(match.group(4)) if match.group(4) is not None else 1
-            idx += 1
-            seen_old = 0
-            seen_new = 0
-            while seen_old < old_count or seen_new < new_count:
-                if idx >= len(lines):
-                    return paths
-                raw_line = lines[idx]
-                idx += 1
-                if raw_line.startswith("\\ No newline at end of file"):
-                    continue
-                if not raw_line or raw_line[0] not in (" ", "-", "+"):
-                    return paths
-                if raw_line[0] in (" ", "-"):
-                    seen_old += 1
-                if raw_line[0] in (" ", "+"):
-                    seen_new += 1
-            if idx < len(lines) and lines[idx].startswith("\\ No newline at end of file"):
-                idx += 1
-    return paths
 
 
 def _build_symlink_overlay(
@@ -239,10 +189,9 @@ def _prepare_workspace(
     ancestor_dirs: set[tuple[str, ...]] = set()
 
     if diff_text:
-        from research_swarm.swarm.operators.llm import (
-            _apply_unified_diff,
-            _validate_relative_path,
-        )
+        from research_swarm.swarm.diff import apply_unified_diff as _apply_unified_diff
+        from research_swarm.swarm.diff import extract_diff_paths as _extract_diff_paths
+        from research_swarm.swarm.diff import validate_relative_path as _validate_relative_path
 
         for raw_path in _extract_diff_paths(diff_text):
             rel_path = _validate_relative_path(raw_path)

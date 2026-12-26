@@ -25,7 +25,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from research_swarm.swarm.operators.llm import _apply_unified_diff
+from research_swarm.swarm.diff import apply_unified_diff as _apply_unified_diff
 
 TARGET_REL_PATH = "benchmarks/code_opt_target.py"
 TARGET_SHORT_PATH = "code_opt_target.py"

@@ -27,10 +27,7 @@ from research_swarm.swarm.canonical import strict_json_loads
 from research_swarm.swarm.db import read_proposer_usage
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators.llm import (
-    _HUNK_HEADER,
     _apply_unified_diff,
-    _parse_diff_header_path,
-    _validate_relative_path,
 )
 from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.report import _read
@@ -520,62 +517,7 @@ def candidate_diff(
 
 
 def _extract_diff_paths(diff_text: str) -> list[str]:
-    """Parse and validate every target file path referenced by a unified diff."""
-    lines = diff_text.splitlines(keepends=True)
-    idx = 0
-    paths: list[str] = []
-    seen: set[str] = set()
-    while idx < len(lines):
-        if lines[idx].startswith(("diff --git ", "index ", "old mode ", "new mode ")):
-            idx += 1
-            continue
-        from_path = _parse_diff_header_path(lines[idx], "--- ", "a/")
-        idx += 1
-        if idx >= len(lines):
-            raise ValueError("truncated unified diff header")
-        to_path = _parse_diff_header_path(lines[idx], "+++ ", "b/")
-        idx += 1
-        if from_path != to_path:
-            raise ValueError("unified diff file rename is not supported")
-        normalized = _validate_relative_path(from_path)
-        if normalized != from_path:
-            raise ValueError(f"expected a canonical relative source path, got {from_path!r}")
-        if from_path not in seen:
-            seen.add(from_path)
-            paths.append(from_path)
-
-        saw_hunk = False
-        while idx < len(lines) and lines[idx].startswith("@@ "):
-            match = _HUNK_HEADER.match(lines[idx])
-            if match is None:
-                raise ValueError("malformed unified diff hunk header")
-            old_count = int(match.group(2)) if match.group(2) is not None else 1
-            new_count = int(match.group(4)) if match.group(4) is not None else 1
-            idx += 1
-            saw_hunk = True
-            seen_old = 0
-            seen_new = 0
-            while seen_old < old_count or seen_new < new_count:
-                if idx >= len(lines):
-                    raise ValueError("truncated unified diff hunk")
-                raw_line = lines[idx]
-                idx += 1
-                if raw_line.startswith("\\ No newline at end of file"):
-                    continue
-                if not raw_line or raw_line[0] not in (" ", "-", "+"):
-                    raise ValueError("invalid line prefix in unified diff hunk")
-                tag = raw_line[0]
-                if tag in (" ", "-"):
-                    seen_old += 1
-                if tag in (" ", "+"):
-                    seen_new += 1
-            if idx < len(lines) and lines[idx].startswith("\\ No newline at end of file"):
-                idx += 1
-        if not saw_hunk:
-            raise ValueError("unified diff file section contained no hunks")
-    if not paths:
-        raise ValueError("unified diff contained no file patches")
-    return paths
+    return extract_diff_paths(diff_text, strict=True)
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
