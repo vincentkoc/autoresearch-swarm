@@ -1,10 +1,11 @@
-"""Attempt-scoped HTTP writes for one configured campaign worker."""
+"""Attempt-scoped HTTP writes for configured campaign workers."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -23,8 +24,8 @@ MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 @dataclass(frozen=True)
 class WorkerGrant:
     campaign_id: str
-    worker_id: str
-    token: str
+    worker_id: str | None = None
+    token: str = ""
 
 
 class Observation(BaseModel):
@@ -40,91 +41,161 @@ class Observation(BaseModel):
     failure_class: FailureClass | None = None
 
 
-def worker_router(database: Path, grant: WorkerGrant) -> APIRouter:
-    if (
-        not grant.worker_id
-        or not grant.token
-        or not grant.token.isascii()
-        or any(c.isspace() for c in grant.token)
-    ):
-        raise ValueError("Configure a worker identity and an ASCII bearer without whitespace")
+def _grant_allows(grant: WorkerGrant, campaign_id: str, worker_id: str) -> bool:
+    if campaign_id != grant.campaign_id or not worker_id or not worker_id.strip():
+        return False
+    return grant.worker_id in (None, "*") or worker_id == grant.worker_id
+
+
+def _attempt_token(grant: WorkerGrant, worker_id: str, attempt_id: str) -> str:
+    message = f"{grant.campaign_id}\0{worker_id}\0{attempt_id}".encode()
+    return hmac.digest(grant.token.encode(), message, "sha256").hex()
+
+
+def worker_router(database: Path, grant: WorkerGrant | Sequence[WorkerGrant]) -> APIRouter:
+    grants = (grant,) if isinstance(grant, WorkerGrant) else tuple(grant)
+    if not grants:
+        raise ValueError("Configure at least one worker grant")
+    seen_tokens: set[str] = set()
+    for item in grants:
+        if (
+            not item.campaign_id
+            or (item.worker_id is not None and not item.worker_id.strip())
+            or not item.token
+            or not item.token.isascii()
+            or any(c.isspace() for c in item.token)
+        ):
+            raise ValueError("Configure a worker identity and an ASCII bearer without whitespace")
+        if item.token in seen_tokens:
+            raise ValueError("Worker bearer tokens must be distinct")
+        seen_tokens.add(item.token)
     files = CampaignFiles(database)
     store = files.store
-    spec = store.campaign_spec(grant.campaign_id)
+    specs = {item.campaign_id: store.campaign_spec(item.campaign_id) for item in grants}
     meter = CostMeter()
     router = APIRouter(prefix="/v1/worker")
 
-    def attempt_token(attempt_id: str) -> str:
-        return hmac.digest(grant.token.encode(), attempt_id.encode(), "sha256").hex()
-
-    def authorize(request: Request, response: Response) -> None:
-        attempt_id = request.path_params.get("attempt_id")
-        expected = attempt_token(attempt_id) if attempt_id is not None else grant.token
+    def bearer(request: Request) -> str:
         scheme, _, presented = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(
-            presented.encode(), expected.encode()
-        ):
+        if scheme.lower() != "bearer" or not presented:
             raise HTTPException(
                 401, "Worker bearer required", headers={"WWW-Authenticate": "Bearer"}
             )
+        return presented
+
+    def authorize_grant(request: Request, response: Response) -> None:
+        presented = bearer(request).encode()
+        matched: WorkerGrant | None = None
+        for item in grants:
+            if hmac.compare_digest(presented, item.token.encode()):
+                matched = item
+        if matched is None:
+            raise HTTPException(
+                401, "Worker bearer required", headers={"WWW-Authenticate": "Bearer"}
+            )
+        request.state.worker_grant = matched
         response.headers["Cache-Control"] = "no-store"
 
-    secured = [Depends(authorize)]
+    def authorize_attempt(request: Request, response: Response) -> None:
+        attempt_id = request.path_params.get("attempt_id")
+        presented = bearer(request).encode()
+        owner = store.attempt_owner(attempt_id) if isinstance(attempt_id, str) else None
+        if owner is None or not isinstance(attempt_id, str):
+            raise HTTPException(
+                401, "Worker bearer required", headers={"WWW-Authenticate": "Bearer"}
+            )
+        campaign_id, worker_id = owner
+        matched: WorkerGrant | None = None
+        for item in grants:
+            if _grant_allows(item, campaign_id, worker_id):
+                expected = _attempt_token(item, worker_id, attempt_id).encode()
+                if hmac.compare_digest(presented, expected):
+                    matched = item
+        if matched is None:
+            raise HTTPException(
+                401, "Worker bearer required", headers={"WWW-Authenticate": "Bearer"}
+            )
+        request.state.worker_auth = (matched, worker_id)
+        response.headers["Cache-Control"] = "no-store"
 
-    def current(attempt_id: str) -> tuple[Attempt, Result | None]:
-        with store.worker_attempt(grant.campaign_id, grant.worker_id, attempt_id) as state:
+    grant_secured = [Depends(authorize_grant)]
+    attempt_secured = [Depends(authorize_attempt)]
+
+    def grant_for(request: Request) -> WorkerGrant:
+        grant_item: WorkerGrant = request.state.worker_grant
+        return grant_item
+
+    def attempt_auth_for(request: Request) -> tuple[WorkerGrant, str]:
+        grant_item, worker_id = request.state.worker_auth
+        return grant_item, worker_id
+
+    def current(
+        grant_item: WorkerGrant, worker_id: str, attempt_id: str
+    ) -> tuple[Attempt, Result | None]:
+        with store.worker_attempt(grant_item.campaign_id, worker_id, attempt_id) as state:
             if state is None:
                 raise HTTPException(410, "Attempt is no longer assigned to this worker")
             return state
 
-    def charge(attempt: Attempt, input_tokens: int = 0, output_tokens: int = 0) -> float:
+    def charge(
+        grant_item: WorkerGrant, attempt: Attempt, input_tokens: int = 0, output_tokens: int = 0
+    ) -> float:
         elapsed = max(0.0, time.time() - attempt.started_at)
-        return meter.charge(spec, attempt, elapsed, input_tokens, output_tokens)
+        return meter.charge(
+            specs[grant_item.campaign_id], attempt, elapsed, input_tokens, output_tokens
+        )
 
-    @router.post("/requeue", dependencies=secured)
-    def requeue() -> int:
-        return store.requeue_expired(grant.campaign_id, time.time() - 30)
+    @router.post("/requeue", dependencies=grant_secured)
+    def requeue(request: Request) -> int:
+        grant_item = grant_for(request)
+        return store.requeue_expired(grant_item.campaign_id, time.time() - 30)
 
-    @router.post("/claim", dependencies=secured)
-    def claim(campaign_id: str, worker_id: str) -> dict[str, Any] | None:
-        if (campaign_id, worker_id) != (grant.campaign_id, grant.worker_id):
+    @router.post("/claim", dependencies=grant_secured)
+    def claim(campaign_id: str, worker_id: str, request: Request) -> dict[str, Any] | None:
+        grant_item = grant_for(request)
+        if not _grant_allows(grant_item, campaign_id, worker_id):
             raise HTTPException(403, "Worker grant does not cover this campaign and identity")
+        spec = specs[grant_item.campaign_id]
         attempt = store.claim(
-            grant.campaign_id,
-            grant.worker_id,
+            grant_item.campaign_id,
+            worker_id,
             reserve_cost=lambda trial: meter.estimate(spec, trial),
         )
         if attempt is None:
             return None
         return {
             "attempt": asdict(attempt),
-            "token": attempt_token(attempt.attempt_id),
+            "token": _attempt_token(grant_item, worker_id, attempt.attempt_id),
             "attempt_telemetry": True,
         }
 
-    @router.post("/{attempt_id}/started", dependencies=secured)
-    def started(attempt_id: str) -> None:
-        current(attempt_id)
+    @router.post("/{attempt_id}/started", dependencies=attempt_secured)
+    def started(attempt_id: str, request: Request) -> None:
+        grant_item, worker_id = attempt_auth_for(request)
+        current(grant_item, worker_id, attempt_id)
         store.workload_started(attempt_id)
 
-    @router.post("/{attempt_id}/heartbeat", dependencies=secured)
-    def heartbeat(attempt_id: str) -> bool:
-        attempt, _ = current(attempt_id)
-        return store.heartbeat(attempt_id, cost=charge(attempt))
+    @router.post("/{attempt_id}/heartbeat", dependencies=attempt_secured)
+    def heartbeat(attempt_id: str, request: Request) -> bool:
+        grant_item, worker_id = attempt_auth_for(request)
+        attempt, _ = current(grant_item, worker_id, attempt_id)
+        return store.heartbeat(attempt_id, cost=charge(grant_item, attempt))
 
-    @router.post("/{attempt_id}/report", dependencies=secured)
-    def report(attempt_id: str, body: Observation) -> bool:
-        attempt, previous = current(attempt_id)
+    @router.post("/{attempt_id}/report", dependencies=attempt_secured)
+    def report(attempt_id: str, body: Observation, request: Request) -> bool:
+        grant_item, worker_id = attempt_auth_for(request)
+        spec = specs[grant_item.campaign_id]
+        attempt, previous = current(grant_item, worker_id, attempt_id)
         if body.status == "ok" and spec.metric not in body.metrics:
             raise HTTPException(422, "Successful result requires the campaign metric")
         if body.status == "ok" and body.failure_class is not None:
             raise HTTPException(422, "Successful result cannot have a failure class")
         result = Result(attempt=attempt, **body.model_dump())
         if previous is None:
-            cost = charge(attempt, body.input_tokens, body.output_tokens)
+            cost = charge(grant_item, attempt, body.input_tokens, body.output_tokens)
             if store.report(replace(result, cost=cost)):
                 return True
-            _, previous = current(attempt_id)
+            _, previous = current(grant_item, worker_id, attempt_id)
         if previous is not None and replace(previous, cost=0.0) == result:
             return False
         if (
@@ -135,13 +206,14 @@ def worker_router(database: Path, grant: WorkerGrant) -> APIRouter:
             raise HTTPException(410, "Attempt expired")
         raise HTTPException(409, "Terminal observation differs")
 
-    @router.put("/{attempt_id}/artifact", dependencies=secured)
+    @router.put("/{attempt_id}/artifact", dependencies=attempt_secured)
     async def artifact(
         attempt_id: str,
         request: Request,
         content_sha256: Annotated[str, Header(pattern="^[0-9a-f]{64}$")],
     ) -> dict[str, Any]:
-        if current(attempt_id)[1] is not None:
+        grant_item, worker_id = attempt_auth_for(request)
+        if current(grant_item, worker_id, attempt_id)[1] is not None:
             raise HTTPException(409, "Attempt is no longer running")
         with NamedTemporaryFile() as staged:
             digest = hashlib.sha256()
@@ -157,7 +229,7 @@ def worker_router(database: Path, grant: WorkerGrant) -> APIRouter:
             staged.flush()
             # A claim can expire while the client is streaming. Fence the final publication.
             with store.worker_attempt(
-                grant.campaign_id, grant.worker_id, attempt_id, write=True
+                grant_item.campaign_id, worker_id, attempt_id, write=True
             ) as state:
                 if state is None or state[1] is not None:
                     raise HTTPException(409, "Attempt is no longer running")

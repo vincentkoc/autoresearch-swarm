@@ -281,6 +281,49 @@ class CampaignReader:
     def budget(self, campaign_id: str) -> dict[str, Any]:
         return read_meter(self.database, campaign_id)
 
+    def trials(self, campaign_id: str) -> dict[str, Any]:
+        with _read(self.database) as db:
+            row = _campaign_row(db, campaign_id)
+            spec = json.loads(row["spec"])
+            metric = spec["metric"]
+            rows = db.execute(
+                "SELECT t.trial_id, t.candidate_id, t.seed, t.fidelity, t.status, "
+                "t.attempt_count, c.payload, ("
+                "SELECT a.observation FROM swarm_attempts a "
+                "WHERE a.trial_id = t.trial_id AND a.observation IS NOT NULL "
+                "ORDER BY a.number DESC LIMIT 1"
+                ") AS observation "
+                "FROM swarm_trials t "
+                "JOIN swarm_candidates c USING (campaign_id, candidate_id) "
+                "WHERE t.campaign_id=? ORDER BY t.rowid",
+                (campaign_id,),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for item in rows:
+            candidate = json.loads(item["payload"])
+            observed_status: str | None = None
+            score: float | None = None
+            if item["observation"] is not None:
+                observation = json.loads(item["observation"])
+                observed_status = observation.get("status")
+                raw_score = observation.get("metrics", {}).get(metric)
+                if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                    score = float(raw_score)
+            items.append(
+                {
+                    "trial_id": item["trial_id"],
+                    "candidate_id": item["candidate_id"],
+                    "candidate": candidate,
+                    "seed": item["seed"],
+                    "fidelity": item["fidelity"],
+                    "status": item["status"],
+                    "attempt_count": item["attempt_count"],
+                    "observed_status": observed_status,
+                    "score": score,
+                }
+            )
+        return {"campaign_id": campaign_id, "trials": items}
+
     def events(
         self, after: int = 0, limit: int = 100, campaign_id: str | None = None
     ) -> dict[str, Any]:

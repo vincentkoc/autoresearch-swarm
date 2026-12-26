@@ -236,11 +236,10 @@ def main(argv: list[str] | None = None) -> int:
                 from research_swarm.api.worker import WorkerGrant
 
                 worker = None
-                options = (args.worker_campaign, args.worker_id, args.worker_token_file)
-                if any(options):
-                    if not all(options):
+                if any((args.worker_campaign, args.worker_id, args.worker_token_file)):
+                    if not (args.worker_campaign and args.worker_token_file):
                         raise ValueError(
-                            "Supply --worker-campaign, --worker-id and --worker-token-file together"
+                            "Supply --worker-campaign and --worker-token-file together"
                         )
                     worker = WorkerGrant(
                         args.worker_campaign, args.worker_id, _token(args.worker_token_file)

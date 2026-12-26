@@ -54,14 +54,20 @@ class HTTPWorkerQueue:
         return attempt
 
     def workload_started(self, attempt_id: str) -> None:
-        token, supported = self.claims[attempt_id]
+        entry = self.claims.get(attempt_id)
+        if entry is None:
+            return
+        token, supported = entry
         if supported:
             response = self._post(attempt_id + "/started", token)
             if response.status_code != 410:
                 response.raise_for_status()
 
     def heartbeat(self, attempt_id: str, *, cost: float = 0.0) -> bool:
-        token, _ = self.claims[attempt_id]
+        entry = self.claims.get(attempt_id)
+        if entry is None:
+            return False
+        token, _ = entry
         response = self._post(attempt_id + "/heartbeat", token)
         if response.status_code == 410 or response.raise_for_status().json() is False:
             self.claims.pop(attempt_id, None)

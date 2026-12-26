@@ -328,6 +328,19 @@ class SQLiteStore:
             saved.pop("price_schema", None)
         return TypeAdapter(CampaignSpec).validate_json(_json(saved), strict=True)
 
+    def attempt_owner(self, attempt_id: str) -> tuple[str, str] | None:
+        """Return the (campaign_id, worker_id) that claimed this attempt."""
+        with connection(self.path) as db:
+            row = db.execute(
+                "SELECT t.campaign_id, a.worker_id "
+                "FROM swarm_attempts a JOIN swarm_trials t USING (trial_id) "
+                "WHERE a.attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["campaign_id"]), str(row["worker_id"])
+
     @contextmanager
     def worker_attempt(
         self, campaign_id: str, worker_id: str, attempt_id: str, *, write: bool = False

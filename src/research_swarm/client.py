@@ -1,9 +1,10 @@
-"""Authenticated HTTP and local read clients for campaign state."""
+"""Authenticated HTTP and local clients for campaign state."""
 
 from __future__ import annotations
 
 import asyncio
 import ssl
+from collections.abc import Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -11,6 +12,7 @@ from urllib.parse import quote
 
 import httpx
 
+from research_swarm.api.campaign import submit_candidate as submit_local_candidate
 from research_swarm.swarm.canonical import strict_json_loads
 from research_swarm.swarm.endpoints import controller_url
 from research_swarm.swarm.private_files import campaign_database, default_state_directory
@@ -47,9 +49,20 @@ class ResearchClient:
         )
 
     @staticmethod
-    def _get(http: httpx.Client, path: str, **params: str | int | None) -> dict[str, Any]:
-        query = {key: value for key, value in params.items() if value is not None}
-        with http.stream("GET", path, params=query) as response:
+    def _request(
+        http: httpx.Client,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, str | int] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if params is not None:
+            kwargs["params"] = params
+        if json_body is not None:
+            kwargs["json"] = dict(json_body)
+        with http.stream(method, path, **kwargs) as response:
             response.raise_for_status()
             content = bytearray()
             for chunk in response.iter_bytes(64 * 1024):
@@ -60,6 +73,17 @@ class ResearchClient:
         if not isinstance(payload, dict):
             raise ValueError("Expected a campaign response object")
         return payload
+
+    @classmethod
+    def _get(cls, http: httpx.Client, path: str, **params: str | int | None) -> dict[str, Any]:
+        query = {key: value for key, value in params.items() if value is not None}
+        return cls._request(http, "GET", path, params=query)
+
+    @classmethod
+    def _post(
+        cls, http: httpx.Client, path: str, *, json_body: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return cls._request(http, "POST", path, json_body=json_body)
 
     def campaigns(self, cursor: str | None = None, limit: int = 100) -> dict[str, Any]:
         if isinstance(self.reader, CampaignReader):
@@ -75,6 +99,20 @@ class ResearchClient:
         if isinstance(self.reader, CampaignReader):
             return self.reader.budget(campaign_id)
         return self._get(self.reader, f"v1/campaigns/{quote(campaign_id, safe='')}/budget")
+
+    def trials(self, campaign_id: str) -> dict[str, Any]:
+        if isinstance(self.reader, CampaignReader):
+            return self.reader.trials(campaign_id)
+        return self._get(self.reader, f"v1/campaigns/{quote(campaign_id, safe='')}/trials")
+
+    def submit_candidate(self, campaign_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
+        if isinstance(self.reader, CampaignReader):
+            return submit_local_candidate(self.reader.database, campaign_id, candidate)
+        return self._post(
+            self.reader,
+            f"v1/campaigns/{quote(campaign_id, safe='')}/candidates",
+            json_body=candidate,
+        )
 
     def events(
         self, *, after: int = 0, limit: int = 100, campaign_id: str | None = None
@@ -123,6 +161,14 @@ class AsyncResearchClient:
 
     async def budget(self, campaign_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.client.budget, campaign_id)
+
+    async def trials(self, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.trials, campaign_id)
+
+    async def submit_candidate(
+        self, campaign_id: str, candidate: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.submit_candidate, campaign_id, candidate)
 
     async def events(
         self, *, after: int = 0, limit: int = 100, campaign_id: str | None = None
