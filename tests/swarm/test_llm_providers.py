@@ -416,8 +416,10 @@ async def test_code_diff_multifile_from_repo_dir_and_path_validation(tmp_path: P
                     "rationale": "widen hidden layer",
                 }
             )
-        if call_count == 2:
-            # Unauthorized path must be rejected.
+        if call_count in (2, 3):
+            # Unauthorized path must be rejected on both initial attempt and retry.
+            if call_count == 3:
+                assert "secret.py" in ctx["previous_error"]
             return json.dumps(
                 {
                     "edits": [{"path": "secret.py", "before": "SECRET = 1", "after": "SECRET = 2"}],

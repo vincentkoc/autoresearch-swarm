@@ -17,12 +17,14 @@ from concurrent.futures import Future
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 from socket import gaierror
+from statistics import fmean
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result
+from research_swarm.swarm.loop import candidate_key
 from research_swarm.swarm.operators.params import child
 from research_swarm.swarm.operators.providers import (
     Anthropic as Anthropic,
@@ -68,6 +70,80 @@ __all__ = [
 ]
 
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_MIN_RETRY_BUDGET_SECONDS = 2.0
+_MAX_RATIONALES = 256
+_SEARCH_ANGLES: dict[str, str] = {
+    "refine": (
+        "Make a targeted, disciplined refinement of the current parent/incumbent to improve the "
+        "metric."
+    ),
+    "explore": (
+        "Propose a bold algorithmic, architectural, or structural alternative distinct from "
+        "recent trials."
+    ),
+    "combine_simplify": (
+        "Combine winning ideas from best_so_far or simplify bottlenecks cleanly for a stronger "
+        "result."
+    ),
+    "repair": (
+        "Address patterns from recent_failures or the observed failure so the candidate avoids "
+        "prior failure modes while improving the metric."
+    ),
+    "edge_cases": (
+        "Focus on robustness, boundary conditions, and edge cases that may be limiting performance."
+    ),
+    "ablate": (
+        "Isolate or ablate key components of the incumbent to find simpler or higher-leverage "
+        "improvements."
+    ),
+}
+_BASE_BATCH_ANGLES: tuple[str, ...] = ("refine", "explore", "combine_simplify")
+_FAILURE_DIAGNOSIS_EXTRA_ANGLES: tuple[str, ...] = (
+    "explore",
+    "edge_cases",
+    "ablate",
+    "refine",
+    "combine_simplify",
+)
+
+
+def _excerpt(text: str | None, limit: int) -> str | None:
+    if not text:
+        return None
+    if len(text) <= limit:
+        return text
+    marker = "\n...[truncated]"
+    return text[: max(0, limit - len(marker))] + marker
+
+
+def _format_edit_error(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        parts = [
+            f"{'.'.join(str(part) for part in err['loc']) or 'root'}: {err['msg']}"
+            for err in exc.errors()[:3]
+        ]
+        summary = "; ".join(parts)
+        return _excerpt(summary, 512) or "validation error"
+    return _excerpt(str(exc), 512) or exc.__class__.__name__
+
+
+def _angle_for_slot(
+    slot_index: int, *, has_recent_failures: bool, is_diagnosis: bool
+) -> tuple[str, str]:
+    if is_diagnosis:
+        if slot_index == 0:
+            angle = "repair"
+        else:
+            angle = _FAILURE_DIAGNOSIS_EXTRA_ANGLES[
+                (slot_index - 1) % len(_FAILURE_DIAGNOSIS_EXTRA_ANGLES)
+            ]
+    else:
+        extra = (
+            ("repair", "edge_cases", "ablate") if has_recent_failures else ("edge_cases", "ablate")
+        )
+        rotation = _BASE_BATCH_ANGLES + extra
+        angle = rotation[slot_index % len(rotation)]
+    return angle, _SEARCH_ANGLES[angle]
 
 
 class ArtifactEdit(BaseModel):
@@ -272,64 +348,217 @@ class TextRewrite:
     schema = ArtifactEdit.model_json_schema()
     instruction = "Put the complete rewritten text in content and a brief explanation in rationale."
 
-    def __init__(self, generate: Generate, objective: str, *, concurrency: int = 4) -> None:
+    def __init__(
+        self,
+        generate: Generate,
+        objective: str,
+        *,
+        concurrency: int = 4,
+        max_edit_retries: int = 1,
+        top_k_memory: int = 5,
+    ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be positive")
+        if max_edit_retries < 0:
+            raise ValueError("max_edit_retries must be non-negative")
+        if top_k_memory < 1:
+            raise ValueError("top_k_memory must be positive")
         self.generate = generate
         self.objective = objective
         self.concurrency = concurrency
+        self.max_edit_retries = max_edit_retries
+        self.top_k_memory = top_k_memory
         self._slots = threading.BoundedSemaphore(concurrency)
+        self._lock = threading.Lock()
         self._sequence = 0
+        self._seen_attempts: dict[str, set[str]] = {}
         self._recent: dict[str, deque[dict[str, Any]]] = {}
+        self._scored: dict[str, dict[str, dict[str, Any]]] = {}
+        self._recent_failures: dict[str, deque[dict[str, Any]]] = {}
+        self._rejected_edits: dict[str, deque[dict[str, str]]] = {}
         self._diagnoses: dict[str, deque[tuple[str, dict[str, str]]]] = {}
+        self._rationales: dict[str, str] = {}
         self.errors = 0
         self.timeouts = 0
 
+    def _remember_rationale(self, candidate_id: str, rationale: str) -> None:
+        with self._lock:
+            self._rationales[candidate_id] = rationale[:512]
+            if len(self._rationales) > _MAX_RATIONALES:
+                oldest = next(iter(self._rationales))
+                self._rationales.pop(oldest, None)
+
+    def _record_rejected_edit(self, campaign_id: str, error_message: str) -> None:
+        with self._lock:
+            history = self._rejected_edits.setdefault(campaign_id, deque(maxlen=6))
+            history.append({"operator": self.name, "error": error_message})
+
     def tell(self, result: Result) -> None:
         trial = result.attempt.trial
-        recent = self._recent.setdefault(trial.campaign_id, deque(maxlen=8))
-        recent.append(
-            {
-                "candidate": trial.candidate.candidate_id,
-                "params": trial.candidate.params,
-                "parents": trial.candidate.parents,
-                "operator": trial.candidate.operator,
-                "metrics": result.metrics,
+        campaign_id = trial.campaign_id
+        candidate = trial.candidate
+        with self._lock:
+            seen = self._seen_attempts.setdefault(campaign_id, set())
+            if result.attempt.attempt_id in seen:
+                return
+            seen.add(result.attempt.attempt_id)
+            rationale = self._rationales.get(candidate.candidate_id)
+            recent = self._recent.setdefault(campaign_id, deque(maxlen=8))
+            recent_entry: dict[str, Any] = {
+                "candidate": candidate.candidate_id,
+                "params": candidate.params,
+                "parents": candidate.parents,
+                "operator": candidate.operator,
+                "metrics": dict(result.metrics),
                 "cost": result.cost,
                 "status": result.status,
                 "error": result.error,
             }
-        )
+            if rationale is not None:
+                recent_entry["rationale"] = rationale
+            recent.append(recent_entry)
+
+            if result.status == "failed":
+                failures = self._recent_failures.setdefault(campaign_id, deque(maxlen=6))
+                failure_entry: dict[str, Any] = {
+                    "candidate_id": candidate.candidate_id,
+                    "operator": candidate.operator,
+                    "params": dict(candidate.params),
+                    "error": result.error,
+                    "output_tail": [entry[-512:] for entry in result.logs[-2:]],
+                }
+                if candidate.diff:
+                    failure_entry["diff"] = _excerpt(candidate.diff, 1000)
+                if candidate.text:
+                    failure_entry["text"] = _excerpt(candidate.text, 500)
+                if rationale is not None:
+                    failure_entry["rationale"] = rationale
+                failures.append(failure_entry)
+            elif result.status == "ok" and result.metrics:
+                finite_metrics = {
+                    k: float(v)
+                    for k, v in result.metrics.items()
+                    if isinstance(v, (int, float)) and math.isfinite(v)
+                }
+                if finite_metrics:
+                    key = candidate_key(candidate)
+                    recipes = self._scored.setdefault(campaign_id, {})
+                    rec = recipes.get(key)
+                    if rec is None:
+                        rec = {
+                            "candidate_id": candidate.candidate_id,
+                            "operator": candidate.operator,
+                            "params": dict(candidate.params),
+                            "diff_excerpt": _excerpt(candidate.diff, 1500),
+                            "text_excerpt": _excerpt(candidate.text, 800),
+                            "rationale": rationale,
+                            "fidelities": {},
+                        }
+                        recipes[key] = rec
+                    elif rationale is not None and rec["rationale"] is None:
+                        rec["rationale"] = rationale
+                    fidelities: dict[float, dict[int, dict[str, float]]] = rec["fidelities"]
+                    seeds = fidelities.setdefault(trial.fidelity, {})
+                    seeds.setdefault(trial.seed, finite_metrics)
+
+    def _best_so_far_locked(self, spec: CampaignSpec) -> list[dict[str, Any]]:
+        recipes = self._scored.get(spec.campaign_id, {})
+        ranked: list[tuple[float, float, str, dict[str, Any]]] = []
+        minimize = spec.direction == "minimize"
+        for rec in recipes.values():
+            fidelities: dict[float, dict[int, dict[str, float]]] = rec["fidelities"]
+            best_fidelity: float | None = None
+            best_vals: list[float] = []
+            for fidelity in sorted(fidelities, reverse=True):
+                vals = [
+                    metrics[spec.metric]
+                    for metrics in fidelities[fidelity].values()
+                    if spec.metric in metrics
+                ]
+                if vals:
+                    best_fidelity = fidelity
+                    best_vals = vals
+                    break
+            if best_fidelity is None:
+                continue
+            score = fmean(best_vals)
+            entry: dict[str, Any] = {
+                "candidate_id": rec["candidate_id"],
+                "score": score,
+                "operator": rec["operator"],
+                "params": rec["params"],
+            }
+            if rec["diff_excerpt"]:
+                entry["diff"] = rec["diff_excerpt"]
+            if rec["text_excerpt"]:
+                entry["text"] = rec["text_excerpt"]
+            if rec["rationale"]:
+                entry["rationale"] = rec["rationale"]
+            sort_score = score if minimize else -score
+            ranked.append((-best_fidelity, sort_score, str(rec["candidate_id"]), entry))
+        ranked.sort(key=lambda row: (row[0], row[1], row[2]))
+        return [row[3] for row in ranked[: self.top_k_memory]]
 
     def _source(self, parent: Candidate) -> dict[str, Any]:
         return {"original_text": parent.text}
 
     def _edit(self, parent: Candidate, raw: str) -> Candidate | None:
-        content = ArtifactEdit.model_validate_json(raw).content
-        if content == parent.text:
+        parsed = ArtifactEdit.model_validate_json(raw)
+        if parsed.content == parent.text:
             return None
-        return child(parent, self.name, text=content, diff=None)
+        proposed = child(parent, self.name, text=parsed.content, diff=None)
+        self._remember_rationale(proposed.candidate_id, parsed.rationale)
+        return proposed
 
     async def _one(
-        self, spec: CampaignSpec, parent: Candidate, sequence: int, failure: Result | None
+        self,
+        spec: CampaignSpec,
+        parent: Candidate,
+        sequence: int,
+        failure: Result | None,
+        *,
+        slot_index: int = 0,
+        batch_size: int = 1,
+        deadline: float | None = None,
     ) -> Candidate | None:
         # Worker results can include held-out measurements alongside the search metric.
-        recent = []
-        for row in tuple(self._recent.get(spec.campaign_id, ())):
+        with self._lock:
+            recent_rows = tuple(self._recent.get(spec.campaign_id, ()))
+            recent_failures = list(self._recent_failures.get(spec.campaign_id, ()))
+            rejected_edits = list(self._rejected_edits.get(spec.campaign_id, ()))
+            diagnoses = tuple(self._diagnoses.get(spec.campaign_id, ()))
+            best_so_far = self._best_so_far_locked(spec)
+        recent: list[dict[str, Any]] = []
+        for row in recent_rows:
             metrics = row["metrics"]
             search_metrics = {spec.metric: metrics[spec.metric]} if spec.metric in metrics else {}
             recent.append({**row, "metrics": search_metrics})
+        angle, guidance = _angle_for_slot(
+            slot_index,
+            has_recent_failures=bool(recent_failures),
+            is_diagnosis=failure is not None,
+        )
         context: dict[str, Any] = {
             "objective": self.objective,
             "metric": spec.metric,
             "direction": spec.direction,
             "operator": self.name,
-            "recipe": asdict(parent),
+            "best_so_far": best_so_far,
+            "parent_recipe": asdict(parent),
             "source": self._source(parent),
             "recent_results": recent,
+            "recent_failures": recent_failures,
+            "search_angle": angle,
+            "batch_slot": {
+                "index": slot_index,
+                "of": batch_size,
+                "angle": angle,
+                "guidance": guidance,
+            },
             "instruction": self.instruction,
         }
-        diagnoses = tuple(self._diagnoses.get(spec.campaign_id, ()))
+        if rejected_edits:
+            context["recent_rejected_edits"] = rejected_edits
         if diagnoses:
             context["recent_diagnoses"] = [record for _, record in diagnoses]
         if failure is not None:
@@ -346,7 +575,7 @@ class TextRewrite:
                     "candidate source, artifact or parameters is workload. An unavailable "
                     "worker or runtime is environment. Use unknown if the evidence is inconclusive."
                 ),
-                "recipe": context["recipe"],
+                "parent_recipe": context["parent_recipe"],
                 "source": context["source"],
                 "failure": context["failure"],
             }
@@ -365,13 +594,36 @@ class TextRewrite:
                     "cause": diagnosis.cause,
                     "reason": diagnosis.reason,
                 }
-                history = self._diagnoses.setdefault(spec.campaign_id, deque(maxlen=8))
-                history.append((attempt_id, record))
+                with self._lock:
+                    history = self._diagnoses.setdefault(spec.campaign_id, deque(maxlen=8))
+                    history.append((attempt_id, record))
             context["diagnosis"] = record
             if record["cause"] != "workload":
                 return None
-        raw = await self.generate(json.dumps(context), self.schema, spec.seed + sequence)
-        return self._edit(parent, raw)
+        prompt_context = context
+        for attempt in range(self.max_edit_retries + 1):
+            raw = await self.generate(json.dumps(prompt_context), self.schema, spec.seed + sequence)
+            try:
+                return self._edit(parent, raw)
+            except (_RejectedEdit, ValidationError) as exc:
+                error_message = _format_edit_error(exc)
+                self._record_rejected_edit(spec.campaign_id, error_message)
+                can_retry = attempt < self.max_edit_retries and (
+                    deadline is None
+                    or (asyncio.get_running_loop().time() + _MIN_RETRY_BUDGET_SECONDS) < deadline
+                )
+                if not can_retry:
+                    raise
+                prompt_context = {
+                    **context,
+                    "previous_error": error_message,
+                    "retry_instruction": (
+                        "Your previous proposal was rejected with previous_error. "
+                        "Fix the JSON schema, exact substring match, allowed path, or Python "
+                        "syntax and return a valid proposal."
+                    ),
+                }
+        return None
 
     def _start(
         self,
@@ -380,13 +632,25 @@ class TextRewrite:
         sequence: int,
         timeout: float,
         failure: Result | None,
+        *,
+        slot_index: int = 0,
+        batch_size: int = 1,
     ) -> asyncio.Future[Candidate | None]:
         result: Future[Candidate | None] = Future()
         result.set_running_or_notify_cancel()
 
         async def request() -> Candidate | None:
+            deadline = asyncio.get_running_loop().time() + timeout
             async with asyncio.timeout(timeout):
-                return await self._one(spec, parent, sequence, failure)
+                return await self._one(
+                    spec,
+                    parent,
+                    sequence,
+                    failure,
+                    slot_index=slot_index,
+                    batch_size=batch_size,
+                    deadline=deadline,
+                )
 
         def run() -> None:
             try:
@@ -426,12 +690,23 @@ class TextRewrite:
         if failure is not None:
             clock = asyncio.get_running_loop()
             end = clock.time() + spec.proposal_timeout_seconds
-            repairs = await self.diagnose(spec, failure, k)
+            repair_k = 1 if (k > 1 and parents) else k
+            repairs = await self.diagnose(spec, failure, repair_k)
             remaining = end - clock.time()
-            if repairs or not parents or remaining <= 0:
+            needed = k - len(repairs)
+            if needed <= 0 or not parents or remaining <= 0:
                 return repairs
-            # Abstaining from a diagnosis leaves ordinary recipe exploration available.
-            spec = replace(spec, proposal_timeout_seconds=remaining)
+            # Fill remaining slots (or all slots on abstention) with ordinary exploration.
+            explore_spec = replace(spec, proposal_timeout_seconds=remaining)
+            explored = await self._batch(explore_spec, parents, needed, None)
+            combined: list[Candidate] = []
+            seen_keys: set[str] = set()
+            for candidate in (*repairs, *explored):
+                key = candidate_key(candidate)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    combined.append(candidate)
+            return combined
         return await self._batch(spec, parents, k, None)
 
     async def diagnose(self, spec: CampaignSpec, failure: Result, k: int) -> list[Candidate]:
@@ -453,6 +728,13 @@ class TextRewrite:
         if k <= 0 or not parents:
             return []
         end = asyncio.get_running_loop().time() + timeout
+        unique_parents: list[Candidate] = []
+        seen_parent_keys: set[str] = set()
+        for parent in parents:
+            pkey = candidate_key(parent)
+            if pkey not in seen_parent_keys:
+                seen_parent_keys.add(pkey)
+                unique_parents.append(parent)
         # Reserve this batch before starting providers. Otherwise a fast
         # sibling can free its slot while the same batch is still being built.
         reserved = 0
@@ -467,7 +749,15 @@ class TextRewrite:
                 unstarted -= 1  # _start owns this slot, including thread-start failure
                 self._sequence += 1
                 jobs.append(
-                    self._start(spec, parents[i % len(parents)], self._sequence, timeout, failure)
+                    self._start(
+                        spec,
+                        unique_parents[i % len(unique_parents)],
+                        self._sequence,
+                        timeout,
+                        failure,
+                        slot_index=i,
+                        batch_size=reserved,
+                    )
                 )
         finally:
             for _ in range(unstarted):
@@ -478,7 +768,8 @@ class TextRewrite:
             jobs, timeout=max(0, end - asyncio.get_running_loop().time())
         )
         self.timeouts += len(pending)
-        batch = []
+        batch: list[Candidate] = []
+        seen_keys: set[str] = set()
         for job in jobs:
             if job not in done:
                 continue
@@ -500,7 +791,10 @@ class TextRewrite:
             elif error is not None:
                 raise error
             elif (candidate := job.result()) is not None:
-                batch.append(candidate)
+                key = candidate_key(candidate)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    batch.append(candidate)
         return batch
 
 
@@ -524,8 +818,16 @@ class CodeDiff(TextRewrite):
         repo_dir: Path | None = None,
         paths: Sequence[str] | None = None,
         concurrency: int = 4,
+        max_edit_retries: int = 1,
+        top_k_memory: int = 5,
     ) -> None:
-        super().__init__(generate, objective, concurrency=concurrency)
+        super().__init__(
+            generate,
+            objective,
+            concurrency=concurrency,
+            max_edit_retries=max_edit_retries,
+            top_k_memory=top_k_memory,
+        )
         if path is not None and paths is not None:
             raise ValueError("specify either path or paths, not both")
         if path is None and paths is None:
@@ -601,20 +903,28 @@ class CodeDiff(TextRewrite):
     def _edit(self, parent: Candidate, raw: str) -> Candidate | None:
         current = self._current_files(parent)
         edits: list[tuple[str, str, str]]
+        rationale: str
         if self._multi_file:
             parsed = MultiFileEdit.model_validate_json(raw)
             edits = [(item.path, item.before, item.after) for item in parsed.edits]
+            rationale = parsed.rationale
         else:
             single = SourceEdit.model_validate_json(raw)
             edits = [(self.path, single.before, single.after)]
+            rationale = single.rationale
 
         updated = dict(current)
         for target_path, before, after in edits:
             if target_path not in updated:
-                raise _RejectedEdit(f"edit path {target_path!r} is not in allowed paths")
-            if updated[target_path].count(before) != 1:
+                allowed = ", ".join(self.paths)
                 raise _RejectedEdit(
-                    "source edit must match exactly one location in the current file"
+                    f"edit path {target_path!r} is not in allowed paths ({allowed})"
+                )
+            matches = updated[target_path].count(before)
+            if matches != 1:
+                raise _RejectedEdit(
+                    f"before substring in {target_path!r} matched {matches} times "
+                    "(must match exactly 1 time)"
                 )
             updated[target_path] = updated[target_path].replace(before, after, 1)
 
@@ -623,7 +933,10 @@ class CodeDiff(TextRewrite):
                 try:
                     compile(updated[target_path], target_path, "exec", dont_inherit=True)
                 except SyntaxError as exc:
-                    raise _RejectedEdit("source edit must produce valid Python") from exc
+                    line_info = f" at line {exc.lineno}" if exc.lineno is not None else ""
+                    raise _RejectedEdit(
+                        f"SyntaxError in {target_path!r}{line_info}: {exc.msg}"
+                    ) from exc
 
         chunks: list[str] = []
         for target_path in self.paths:
@@ -646,4 +959,6 @@ class CodeDiff(TextRewrite):
         diff = "".join(chunks)
         if not diff or diff == parent.diff:
             return None
-        return child(parent, self.name, diff=diff, text=None, source_revision=self.revision)
+        proposed = child(parent, self.name, diff=diff, text=None, source_revision=self.revision)
+        self._remember_rationale(proposed.candidate_id, rationale)
+        return proposed
