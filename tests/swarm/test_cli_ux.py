@@ -5,16 +5,24 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import socket
 import subprocess
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import pytest
+import uvicorn
 import yaml
+from fastapi.testclient import TestClient
 
+from research_swarm.api.campaign import campaign_app
 from research_swarm.cli import main
+from research_swarm.client import ResearchClient
 from research_swarm.swarm.canonical import strict_json_loads
 from research_swarm.swarm.cli_ux import (
     apply_candidate_diff,
@@ -24,10 +32,14 @@ from research_swarm.swarm.cli_ux import (
     format_trial_progress,
     make_progress_printer,
     render_status,
+    scaffold_campaign_yaml,
     submit_cli_candidate,
+    watch_campaign,
 )
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.population import Ranked
+from research_swarm.swarm.report import CampaignReader
+from research_swarm.swarm.spec import load_spec
 from research_swarm.swarm.store import SQLiteStore
 from tests.paths import REPO_ROOT
 
@@ -692,3 +704,279 @@ def test_end_to_end_code_opt_run_status_diff_apply(tmp_path: Path) -> None:
         "applied": True,
     }
     assert "by_group_tag" in target_copy.read_text(encoding="utf-8")
+
+
+@contextmanager
+def _controller_server(db_path: Path, token: str) -> Iterator[str]:
+    app = campaign_app(CampaignReader(db_path), token)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", ws="none"))
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]})
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started:
+                assert thread.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            assert not thread.is_alive()
+
+
+def test_scaffold_campaign_yaml_all_templates_load_cleanly(tmp_path: Path) -> None:
+    # 1. code template (default): apply_diff, metric_regex, search shorthand, zero dotted strings.
+    code_yaml = scaffold_campaign_yaml(
+        template="code",
+        campaign_id="opt-kernel",
+        target="kernel.py",
+        command="python bench.py --fast",
+        metric="throughput",
+        direction="maximize",
+        provider="openai",
+        model="gpt-5-mini",
+    )
+    assert "research_swarm." not in code_yaml
+    assert len(code_yaml.splitlines()) <= 18
+    code_path = tmp_path / "code.yaml"
+    code_path.write_text(code_yaml, encoding="utf-8")
+    code_spec = load_spec(code_path)
+    assert code_spec.campaign_id == "opt-kernel"
+    assert code_spec.metric == "throughput"
+    assert code_spec.direction == "maximize"
+    assert code_spec.command == ("python", "bench.py", "--fast")
+    assert code_spec.apply_diff is True
+    assert code_spec.metric_regex == r"throughput:\s*([0-9eE.+-]+)"
+    assert code_spec.proposer == "research_swarm.swarm.operators.config:from_spec"
+    assert code_spec.options["search"]["provider"] == "openai"
+    assert code_spec.options["search"]["model"] == "gpt-5-mini"
+    assert code_spec.options["search"]["paths"] == ["kernel.py"]
+    assert "Maximize throughput" in code_spec.options["search"]["objective"]
+
+    # Also validate alternate providers (ollama, anthropic, agent) and minimize direction.
+    for provider_name in ("ollama", "anthropic", "agent"):
+        alt_yaml = scaffold_campaign_yaml(
+            template="code",
+            campaign_id=f"opt-{provider_name}",
+            target="solver.py",
+            metric="val_loss",
+            direction="minimize",
+            provider=provider_name,
+        )
+        alt_path = tmp_path / f"{provider_name}.yaml"
+        alt_path.write_text(alt_yaml, encoding="utf-8")
+        alt_spec = load_spec(alt_path)
+        assert alt_spec.options["search"]["provider"] == provider_name
+        assert alt_spec.direction == "minimize"
+
+    # 2. script template: unmodified script with metric_regex and proposer: queue.
+    script_yaml = scaffold_campaign_yaml(
+        template="script",
+        campaign_id="train-queue",
+        target="train.py",
+        metric="val_bpb",
+        direction="minimize",
+        metric_regex=r"val_bpb=([0-9.]+)",
+    )
+    assert "research_swarm." not in script_yaml
+    script_path = tmp_path / "script.yaml"
+    script_path.write_text(script_yaml, encoding="utf-8")
+    script_spec = load_spec(script_path)
+    assert script_spec.campaign_id == "train-queue"
+    assert script_spec.proposer == "queue"
+    assert script_spec.wait_for_candidates is True
+    assert script_spec.metric_regex == r"val_bpb=([0-9.]+)"
+    assert script_spec.command == ("python", "train.py")
+
+    # 3. params template: search_space + search.operators=[param-mutate, crossover].
+    params_yaml = scaffold_campaign_yaml(
+        template="params",
+        campaign_id="hp-sweep",
+        command="python train_mlp.py",
+        metric="accuracy",
+    )
+    assert "research_swarm." not in params_yaml
+    params_path = tmp_path / "params.yaml"
+    params_path.write_text(params_yaml, encoding="utf-8")
+    params_spec = load_spec(params_path)
+    assert params_spec.campaign_id == "hp-sweep"
+    assert params_spec.search_space
+    assert params_spec.options["search"]["operators"] == ["param-mutate", "crossover"]
+    assert params_spec.proposer == "research_swarm.swarm.operators.config:from_spec"
+
+    # Invalid inputs raise clear errors.
+    with pytest.raises(ValueError, match="metric_regex"):
+        scaffold_campaign_yaml(metric_regex="[unclosed")
+    with pytest.raises(ValueError, match="provider"):
+        scaffold_campaign_yaml(provider="unknown-llm")
+    with pytest.raises(ValueError, match="command"):
+        scaffold_campaign_yaml(command="   ")
+
+
+def test_cli_new_templates_overwrite_refusal_and_force(tmp_path: Path) -> None:
+    for tmpl in ("code", "script", "params"):
+        out_path = tmp_path / f"my-{tmpl}.yaml"
+        code, out, err = _cli(["new", str(out_path), "--template", tmpl])
+        assert code == 0, err
+        receipt = strict_json_loads(out)
+        assert receipt == {
+            "path": str(out_path),
+            "template": tmpl,
+            "campaign_id": f"my-{tmpl}",
+        }
+        loaded = load_spec(out_path)
+        assert loaded.campaign_id == f"my-{tmpl}"
+
+    # Refuses to overwrite existing file without --force.
+    target_path = tmp_path / "my-code.yaml"
+    original_bytes = target_path.read_bytes()
+    code_refuse, out_refuse, err_refuse = _cli(
+        ["new", str(target_path), "--template", "params", "--id", "replacement"]
+    )
+    assert code_refuse == 2
+    assert out_refuse == ""
+    assert "--force" in strict_json_loads(err_refuse)["error"]["message"]
+    assert target_path.read_bytes() == original_bytes
+
+    # Overwrites cleanly when --force is passed.
+    code_force, out_force, err_force = _cli(
+        [
+            "new",
+            str(target_path),
+            "--template",
+            "params",
+            "--id",
+            "replacement",
+            "--metric",
+            "f1",
+            "--direction",
+            "maximize",
+            "--force",
+        ]
+    )
+    assert code_force == 0, err_force
+    assert strict_json_loads(out_force) == {
+        "path": str(target_path),
+        "template": "params",
+        "campaign_id": "replacement",
+    }
+    replaced_spec = load_spec(target_path)
+    assert replaced_spec.campaign_id == "replacement"
+    assert replaced_spec.metric == "f1"
+    assert replaced_spec.options["search"]["operators"] == ["param-mutate", "crossover"]
+
+
+def test_watch_local_sqlite_once_and_live_rerender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "watch.sqlite"
+    store = _populate_diff_store(db_path, campaign_id="watch-camp", select_winner=True)
+
+    # CLI --once against local SQLite auto-selects the single campaign.
+    code, out, err = _cli(["watch", "--db", str(db_path), "--once"])
+    assert code == 0, err
+    assert "Campaign: watch-camp" in out
+    assert "Selected: best-patch" in out
+    assert "Top candidates:" in out
+    assert "★" in out
+
+    # Strict ASCII terminal encoding still emits UTF-8 cleanly.
+    ascii_res = subprocess.run(
+        [sys.executable, "-m", "research_swarm.cli", "watch", "--db", str(db_path), "--once"],
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+        timeout=30,
+    )
+    assert ascii_res.returncode == 0, ascii_res.stderr.decode("utf-8", errors="replace")
+    assert "★" in ascii_res.stdout.decode("utf-8")
+
+    # Live loop: tick 1 no change (skip render), tick 2 new trial reported (re-render),
+    # tick 3 KeyboardInterrupt (stop cleanly and return latest status).
+    tick = {"count": 0}
+
+    def fake_sleep(seconds: float) -> None:
+        assert seconds == 0.25
+        tick["count"] += 1
+        if tick["count"] == 1:
+            return  # No DB mutation -> should not re-render.
+        if tick["count"] == 2:
+            new_trial = Trial(
+                trial_id="watch-camp-t5",
+                campaign_id="watch-camp",
+                candidate=Candidate(candidate_id="super-patch", operator="llm-code-diff"),
+                seed=0,
+                fidelity=1.0,
+            )
+            store.submit(new_trial)
+            attempt = store.claim("watch-camp", "worker-1")
+            assert attempt is not None
+            store.report(Result(attempt=attempt, status="ok", metrics={"score": 9.5}))
+            store.select("watch-camp", "watch-camp-t5", score=9.5, replicates=1)
+            return
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("research_swarm.swarm.cli_ux.time.sleep", fake_sleep)
+    stream = io.StringIO()
+    final_state = watch_campaign(db_path, None, interval=0.25, once=False, stream=stream)
+    rendered = stream.getvalue()
+    assert rendered.count("Campaign: watch-camp") == 2
+    assert "Selected: best-patch" in rendered
+    assert "Selected: super-patch" in rendered
+    assert final_state["counts"]["ok"] == 4
+    assert final_state["selected"]["candidate_id"] == "super-patch"
+
+    # Invalid interval fails fast.
+    with pytest.raises(ValueError, match="--interval"):
+        watch_campaign(db_path, None, interval=0, once=True)
+
+
+def test_watch_http_controller_client_and_cli(tmp_path: Path) -> None:
+    db_path = tmp_path / "remote.sqlite"
+    _populate_diff_store(db_path, campaign_id="remote-camp", select_winner=True)
+    token = "watch-reader-secret"
+
+    # Direct watch_campaign with ResearchClient over FastAPI TestClient.
+    app = campaign_app(CampaignReader(db_path), token)
+    with TestClient(
+        app,
+        base_url="https://controller.example.test",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as http:
+        client = ResearchClient(http)
+        buf = io.StringIO()
+        state = watch_campaign(None, None, client=client, once=True, stream=buf)
+        assert state["campaign_id"] == "remote-camp"
+        assert state["counts"]["ok"] == 3
+        assert state["counts"]["failed"] == 1
+        assert state["selected"]["candidate_id"] == "best-patch"
+        assert [row["candidate_id"] for row in state["leaderboard"]] == [
+            "best-patch",
+            "alt-patch",
+            "baseline",
+        ]
+        output = buf.getvalue()
+        assert "Campaign: remote-camp" in output
+        assert "Selected: best-patch" in output
+        assert "llm-code-diff" in output
+
+    # End-to-end CLI research --controller ... --token-file ... watch --once.
+    token_file = tmp_path / "reader.token"
+    token_file.write_text(token + "\n", encoding="utf-8")
+    token_file.chmod(0o600)
+    with _controller_server(db_path, token) as base_url:
+        code, out, err = _cli(
+            [
+                "--controller",
+                base_url,
+                "--token-file",
+                str(token_file),
+                "watch",
+                "--once",
+            ]
+        )
+        assert code == 0, err
+        assert "Campaign: remote-camp" in out
+        assert "Selected: best-patch" in out
+        assert "4.8249" in out

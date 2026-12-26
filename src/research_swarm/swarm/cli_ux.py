@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
+import shlex
 import sqlite3
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, Literal, TextIO
 
+import yaml
 from pydantic import TypeAdapter
 
 from research_swarm.api.campaign import CandidateSubmission, submit_candidate
@@ -30,8 +35,21 @@ from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.report import _read
 from research_swarm.swarm.spec import load_spec
 
+if TYPE_CHECKING:
+    from research_swarm.client import ResearchClient
+
+TemplateName = Literal["code", "script", "params"]
+
 _MAX_ERROR_CHARS = 80
 _LEADERBOARD_LIMIT = 5
+_VALID_TEMPLATES: tuple[TemplateName, ...] = ("code", "script", "params")
+_VALID_DIRECTIONS: tuple[Literal["maximize", "minimize"], ...] = ("maximize", "minimize")
+_VALID_PROVIDERS: tuple[str, ...] = ("ollama", "openai", "anthropic", "agent")
+_DEFAULT_MODELS: dict[str, str] = {
+    "openai": "gpt-5-mini",
+    "anthropic": "claude-sonnet-4-5",
+    "ollama": "qwen2.5-coder:14b",
+}
 
 
 def _format_score(score: float) -> str:
@@ -721,3 +739,415 @@ def run_spec_overrides(
     return swarm_command.run_spec(
         spec, database, retry_exhausted=retry_exhausted, on_result=on_result
     )
+
+
+def scaffold_campaign_yaml(
+    *,
+    template: Literal["code", "script", "params"] = "code",
+    campaign_id: str | None = None,
+    target: str | None = None,
+    command: str | None = None,
+    metric: str | None = None,
+    direction: Literal["maximize", "minimize"] = "maximize",
+    provider: str = "openai",
+    model: str | None = None,
+    metric_regex: str | None = None,
+) -> str:
+    """Generate a clean, runnable campaign YAML for code, script, or params templates."""
+    if template not in _VALID_TEMPLATES:
+        raise ValueError(
+            f"Unknown template {template!r}; choose from: {', '.join(_VALID_TEMPLATES)}"
+        )
+    if direction not in _VALID_DIRECTIONS:
+        raise ValueError(
+            f"Unknown direction {direction!r}; choose from: {', '.join(_VALID_DIRECTIONS)}"
+        )
+
+    resolved_id = (campaign_id if campaign_id is not None else f"{template}-opt").strip()
+    if not resolved_id:
+        raise ValueError("campaign_id must not be blank")
+
+    resolved_metric = (metric if metric is not None else "score").strip()
+    if not resolved_metric:
+        raise ValueError("metric must not be blank")
+
+    resolved_regex: str | None
+    if metric_regex is not None:
+        if not metric_regex:
+            raise ValueError("metric_regex must be a non-empty regular expression")
+        try:
+            re.compile(metric_regex, re.MULTILINE)
+        except re.error as exc:
+            raise ValueError(f"Invalid metric_regex {metric_regex!r}: {exc}") from exc
+        resolved_regex = metric_regex
+    elif template in ("code", "script"):
+        resolved_regex = rf"{re.escape(resolved_metric)}:\s*([0-9eE.+-]+)"
+    else:
+        resolved_regex = None
+
+    default_target = {"code": "app.py", "script": "train.py", "params": "eval.py"}[template]
+    resolved_target = (target if target is not None else default_target).strip()
+    if not resolved_target:
+        raise ValueError("target must not be blank")
+
+    if command is not None:
+        resolved_command = shlex.split(command)
+        if not resolved_command:
+            raise ValueError("command must not be empty")
+    elif template == "code":
+        resolved_command = ["python", "eval.py"]
+    else:
+        resolved_command = ["python", resolved_target]
+
+    data: dict[str, Any] = {
+        "campaign_id": resolved_id,
+        "metric": resolved_metric,
+        "direction": direction,
+        "command": resolved_command,
+    }
+
+    if template == "code":
+        if provider not in _VALID_PROVIDERS:
+            raise ValueError(
+                f"Unknown provider {provider!r}; choose from: {', '.join(_VALID_PROVIDERS)}"
+            )
+        data["apply_diff"] = True
+        data["metric_regex"] = resolved_regex
+        data["max_trials"] = 20
+        data["max_workers"] = 2
+        search_cfg: dict[str, Any] = {"provider": provider}
+        if provider == "agent":
+            if model is not None:
+                cleaned_model = model.strip()
+                if not cleaned_model:
+                    raise ValueError("model must not be blank")
+                search_cfg["model"] = cleaned_model
+            search_cfg["agent_command"] = ["claude", "-p", "--output-format", "text"]
+        else:
+            resolved_model = model.strip() if model is not None else _DEFAULT_MODELS[provider]
+            if not resolved_model:
+                raise ValueError("model must not be blank")
+            search_cfg["model"] = resolved_model
+        search_cfg["paths"] = [resolved_target]
+        verb = "Maximize" if direction == "maximize" else "Minimize"
+        search_cfg["objective"] = f"{verb} {resolved_metric} by improving {resolved_target}."
+        data["search"] = search_cfg
+    elif template == "script":
+        data["metric_regex"] = resolved_regex
+        data["proposer"] = "queue"
+        data["max_trials"] = 20
+        data["max_workers"] = 1
+    else:
+        if resolved_regex is not None:
+            data["metric_regex"] = resolved_regex
+        data["max_trials"] = 20
+        data["max_workers"] = 2
+        data["search_space"] = {
+            "lr": [0.001, 0.003, 0.01, 0.03],
+            "batch_size": [16, 32, 64],
+            "dropout": [0.0, 0.1, 0.2],
+        }
+        data["search"] = {"operators": ["param-mutate", "crossover"]}
+
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def write_scaffold_campaign(
+    output: Path,
+    *,
+    template: Literal["code", "script", "params"] = "code",
+    campaign_id: str | None = None,
+    target: str | None = None,
+    command: str | None = None,
+    metric: str | None = None,
+    direction: Literal["maximize", "minimize"] = "maximize",
+    provider: str = "openai",
+    model: str | None = None,
+    metric_regex: str | None = None,
+    force: bool = False,
+) -> dict[str, str]:
+    """Scaffold and write a campaign YAML file, refusing to overwrite without force."""
+    default_id = output.stem.strip()
+    resolved_id = campaign_id if campaign_id is not None else (default_id or f"{template}-opt")
+    content = scaffold_campaign_yaml(
+        template=template,
+        campaign_id=resolved_id,
+        target=target,
+        command=command,
+        metric=metric,
+        direction=direction,
+        provider=provider,
+        model=model,
+        metric_regex=metric_regex,
+    )
+    if output.exists() and not force:
+        raise ValueError(
+            f"Refusing to overwrite existing file: {output} (pass --force to overwrite)"
+        )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if force:
+        output.write_text(content, encoding="utf-8", newline="\n")
+    else:
+        try:
+            with output.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+        except FileExistsError as exc:
+            raise ValueError(
+                f"Refusing to overwrite existing file: {output} (pass --force to overwrite)"
+            ) from exc
+    return {
+        "path": str(output),
+        "template": template,
+        "campaign_id": resolved_id.strip(),
+    }
+
+
+def _write_utf8(target: TextIO, text: str) -> None:
+    buffer = getattr(target, "buffer", None)
+    if buffer is None:
+        target.write(text)
+    else:
+        target.flush()
+        buffer.write(text.encode("utf-8"))
+        buffer.flush()
+    target.flush()
+
+
+def _watch_signature(data: dict[str, Any], revision: int) -> tuple[Any, ...]:
+    counts = data["counts"]
+    selected = data.get("selected")
+    leaderboard = data.get("leaderboard", [])
+    return (
+        revision,
+        tuple((key, counts[key]) for key in sorted(counts)),
+        (selected["candidate_id"], selected.get("score")) if selected is not None else None,
+        tuple((row["candidate_id"], row["score"], row["replicates"]) for row in leaderboard),
+    )
+
+
+def _local_watch_state(
+    database: Path, campaign_id: str | None
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    data = campaign_status(database, campaign_id)
+    with _read(database) as db:
+        row = db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM swarm_events WHERE campaign_id=?",
+            (data["campaign_id"],),
+        ).fetchone()
+        revision = int(row[0]) if row is not None else 0
+    return data, _watch_signature(data, revision)
+
+
+def _resolve_client_campaign_id(client: ResearchClient, campaign_id: str | None) -> str:
+    if campaign_id is not None:
+        return campaign_id
+    ids: list[str] = []
+    cursor: str | None = None
+    while True:
+        page = client.campaigns(cursor=cursor, limit=100)
+        for item in page.get("items", []):
+            ids.append(str(item["id"]))
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+    if not ids:
+        raise ValueError("No campaigns found")
+    if len(ids) == 1:
+        return ids[0]
+    available = ", ".join(ids)
+    raise ValueError(f"Multiple campaigns found; specify one of: {available}")
+
+
+def _client_watch_state(
+    client: ResearchClient, campaign_id: str | None
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    resolved_id = _resolve_client_campaign_id(client, campaign_id)
+    snapshot = client.snapshot(resolved_id)
+    trials_payload = client.trials(resolved_id)
+    trials_list: list[dict[str, Any]] = list(trials_payload.get("trials", []))
+
+    objective = snapshot["research"]["objective"]["primary_metric"]
+    metric_name = str(objective["name"])
+    direction = str(objective["direction"])
+    meter = snapshot["meter"]
+
+    status_counts: dict[str, int] = {
+        "ok": 0,
+        "failed": 0,
+        "lost": 0,
+        "queued": 0,
+        "running": 0,
+    }
+    op_counts: dict[str, dict[str, int]] = {}
+    scored_by_candidate: dict[str, list[dict[str, Any]]] = {}
+    trial_by_id: dict[str, dict[str, Any]] = {}
+
+    for item in trials_list:
+        trial_by_id[str(item["trial_id"])] = item
+        status_name = str(item.get("status", ""))
+        if status_name in status_counts:
+            status_counts[status_name] += 1
+        candidate_info = item.get("candidate") or {}
+        op_name = str(candidate_info.get("operator") or "unknown")
+        obs_status = item.get("observed_status") or (
+            status_name if status_name in ("ok", "failed", "lost") else None
+        )
+        if obs_status in ("ok", "failed", "lost"):
+            bucket = op_counts.setdefault(op_name, {"ok": 0, "failed": 0, "lost": 0, "total": 0})
+            bucket[obs_status] += 1
+            bucket["total"] += 1
+        raw_score = item.get("score")
+        if (
+            obs_status == "ok"
+            and isinstance(raw_score, (int, float))
+            and not isinstance(raw_score, bool)
+            and math.isfinite(raw_score)
+        ):
+            scored_by_candidate.setdefault(str(item["candidate_id"]), []).append(item)
+
+    ordered_operators = dict(
+        sorted(op_counts.items(), key=lambda item: (-item[1]["ok"], -item[1]["total"], item[0]))
+    )
+
+    selected_entry: dict[str, Any] | None = None
+    rec_sel = snapshot.get("recorded_selection")
+    if isinstance(rec_sel, dict):
+        sel_tid = str(rec_sel["trial_id"])
+        sel_cid = str(rec_sel["candidate_id"])
+        trial_info = trial_by_id.get(sel_tid)
+        cand_info = (trial_info.get("candidate") or {}) if trial_info else {}
+        raw_diff = cand_info.get("diff")
+        selected_entry = {
+            "candidate_id": sel_cid,
+            "trial_id": sel_tid,
+            "score": rec_sel.get("score"),
+            "replicates": int(rec_sel.get("replicates") or 1),
+            "operator": str(cand_info.get("operator") or "unknown"),
+            "fidelity": (
+                float(trial_info["fidelity"])
+                if trial_info and trial_info.get("fidelity") is not None
+                else 1.0
+            ),
+            "has_diff": bool(isinstance(raw_diff, str) and raw_diff.strip()),
+        }
+
+    ranked_rows: list[dict[str, Any]] = []
+    for cid, items in scored_by_candidate.items():
+        scores = [float(entry["score"]) for entry in items]
+        mean_score = sum(scores) / len(scores)
+        latest = items[-1]
+        cand_info = latest.get("candidate") or {}
+        raw_diff = cand_info.get("diff")
+        ranked_rows.append(
+            {
+                "candidate_id": cid,
+                "trial_id": str(latest["trial_id"]),
+                "score": mean_score,
+                "replicates": len(items),
+                "operator": str(cand_info.get("operator") or "unknown"),
+                "fidelity": (
+                    float(latest["fidelity"]) if latest.get("fidelity") is not None else 1.0
+                ),
+                "has_diff": bool(isinstance(raw_diff, str) and raw_diff.strip()),
+            }
+        )
+
+    if direction == "minimize":
+        ranked_rows.sort(key=lambda row: (row["score"], row["candidate_id"]))
+    else:
+        ranked_rows.sort(key=lambda row: (-row["score"], row["candidate_id"]))
+
+    selected_candidate_id = selected_entry["candidate_id"] if selected_entry is not None else None
+    leaderboard: list[dict[str, Any]] = []
+    for index, row in enumerate(ranked_rows[:_LEADERBOARD_LIMIT], start=1):
+        leaderboard.append(
+            {
+                "rank": index,
+                **row,
+                "selected": row["candidate_id"] == selected_candidate_id,
+            }
+        )
+
+    best_entry = selected_entry
+    if best_entry is None and leaderboard:
+        top = leaderboard[0]
+        best_entry = {
+            "candidate_id": top["candidate_id"],
+            "trial_id": top["trial_id"],
+            "score": top["score"],
+            "replicates": top["replicates"],
+            "operator": top["operator"],
+            "fidelity": top["fidelity"],
+            "has_diff": top["has_diff"],
+        }
+
+    data: dict[str, Any] = {
+        "campaign_id": resolved_id,
+        "metric": metric_name,
+        "direction": direction,
+        "max_trials": int(meter["max_trials"]),
+        "counts": {
+            "trials": len(trials_list),
+            "ok": status_counts["ok"],
+            "failed": status_counts["failed"],
+            "lost": status_counts["lost"],
+            "queued": status_counts["queued"],
+            "running": status_counts["running"],
+            "attempts": int(meter["attempts"]),
+        },
+        "selected": selected_entry,
+        "best": best_entry,
+        "operators": ordered_operators,
+        "leaderboard": leaderboard,
+    }
+    raw_rev = snapshot.get("campaign_revision")
+    revision = int(raw_rev) if isinstance(raw_rev, int) else 0
+    return data, _watch_signature(data, revision)
+
+
+def watch_campaign(
+    database: Path | None,
+    campaign_id: str | None,
+    *,
+    client: ResearchClient | None = None,
+    interval: float = 1.0,
+    once: bool = False,
+    stream: TextIO | None = None,
+) -> dict[str, Any]:
+    """Poll and render compact campaign status snapshots until interrupted or once=True."""
+    if isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
+        raise ValueError("--interval must be a positive finite number")
+    if client is None and database is None:
+        raise ValueError("Provide either a local database or a ResearchClient")
+
+    target = stream if stream is not None else sys.stdout
+    is_tty = bool(getattr(target, "isatty", lambda: False)())
+
+    def _fetch(target_campaign: str | None) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        if client is not None:
+            return _client_watch_state(client, target_campaign)
+        assert database is not None
+        return _local_watch_state(database, target_campaign)
+
+    def _render_frame(snapshot_data: dict[str, Any], *, first: bool) -> str:
+        body = render_status(snapshot_data) + "\n"
+        if is_tty:
+            return ("" if first else "\x1b[2J\x1b[H") + body
+        return ("" if first else "\n") + body
+
+    data, last_sig = _fetch(campaign_id)
+    resolved_id = str(data["campaign_id"])
+    _write_utf8(target, _render_frame(data, first=True))
+    if once:
+        return data
+
+    try:
+        while True:
+            time.sleep(interval)
+            next_data, next_sig = _fetch(resolved_id)
+            if next_sig != last_sig:
+                data = next_data
+                last_sig = next_sig
+                _write_utf8(target, _render_frame(data, first=False))
+    except KeyboardInterrupt:
+        return data

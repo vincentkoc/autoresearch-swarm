@@ -52,6 +52,30 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--controller", help="Use an HTTP research controller")
     root.add_argument("--token-file", type=Path, help="Private credential file, never a raw token")
     commands = root.add_subparsers(dest="action", required=True)
+    new_cmd = commands.add_parser("new", help="Scaffold a runnable campaign YAML file")
+    new_cmd.add_argument("path", type=Path, help="Output YAML path")
+    new_cmd.add_argument(
+        "--template",
+        choices=("code", "script", "params"),
+        default="code",
+        help="Campaign template (default: code)",
+    )
+    new_cmd.add_argument("--id", dest="campaign_id", help="Campaign ID (defaults to filename stem)")
+    new_cmd.add_argument("--target", help="Target source file or script path")
+    new_cmd.add_argument("--command", help="Evaluation command string")
+    new_cmd.add_argument("--metric", help="Primary metric name (default: score)")
+    new_cmd.add_argument(
+        "--direction",
+        choices=("maximize", "minimize"),
+        default="maximize",
+        help="Optimization direction (default: maximize)",
+    )
+    new_cmd.add_argument("--provider", default="openai", help="Search provider (default: openai)")
+    new_cmd.add_argument("--model", help="Search model name")
+    new_cmd.add_argument(
+        "--metric-regex", dest="metric_regex", help="Regex capturing the primary metric"
+    )
+    new_cmd.add_argument("--force", action="store_true", help="Overwrite an existing output file")
     run_cmd = commands.add_parser("run", help="Run or resume a YAML campaign")
     run_cmd.add_argument("spec", type=Path, help="Campaign YAML file")
     run_cmd.add_argument(
@@ -76,6 +100,18 @@ def parser() -> argparse.ArgumentParser:
     status_cmd.add_argument(
         "--json", action="store_true", dest="as_json", help="Emit canonical JSON"
     )
+    watch_cmd = commands.add_parser("watch", help="Watch campaign progress and leaderboard live")
+    watch_cmd.add_argument(
+        "campaign", nargs="?", help="Campaign ID (auto-selected if only one exists)"
+    )
+    watch_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
+    watch_cmd.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Polling interval in seconds (default: 1.0)",
+    )
+    watch_cmd.add_argument("--once", action="store_true", help="Render one snapshot and exit")
     diff_cmd = commands.add_parser("diff", help="Print a candidate's raw unified diff")
     diff_cmd.add_argument(
         "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
@@ -347,6 +383,26 @@ def main(argv: list[str] | None = None) -> int:
                 ) from error
             _emit_json({"worker_id": args.worker_id, "ran": ran})
             return 0
+        if args.action == "new":
+            from research_swarm.swarm.cli_ux import write_scaffold_campaign
+
+            if args.controller or args.token_file or args.state_dir:
+                raise ValueError("Scaffolding a campaign writes a local YAML file")
+            result = write_scaffold_campaign(
+                args.path,
+                template=args.template,
+                campaign_id=args.campaign_id,
+                target=args.target,
+                command=args.command,
+                metric=args.metric,
+                direction=args.direction,
+                provider=args.provider,
+                model=args.model,
+                metric_regex=args.metric_regex,
+                force=args.force,
+            )
+            _emit_json(result)
+            return 0
         if args.action == "run":
             from research_swarm.swarm.cli_ux import run_spec_overrides
             from research_swarm.swarm.private_files import campaign_database
@@ -382,6 +438,28 @@ def main(argv: list[str] | None = None) -> int:
                 _emit_json(data)
             else:
                 _emit_text(render_status(data) + "\n")
+            return 0
+        if args.action == "watch":
+            from research_swarm.swarm.cli_ux import watch_campaign
+
+            if args.controller:
+                with _read_client(args) as reader_client:
+                    watch_campaign(
+                        None,
+                        args.campaign,
+                        client=reader_client,
+                        interval=args.interval,
+                        once=args.once,
+                    )
+            else:
+                if args.token_file:
+                    raise ValueError("Local campaign watch uses filesystem access")
+                watch_campaign(
+                    _database(args),
+                    args.campaign,
+                    interval=args.interval,
+                    once=args.once,
+                )
             return 0
         if args.action == "diff":
             from research_swarm.swarm.cli_ux import candidate_diff
