@@ -132,6 +132,7 @@ class SearchPortfolio:
         self._chosen: set[str] = set()
         self._arm_jobs: dict[ProposalJob, str] = {}
         self._failed: set[tuple[str, int, float]] = set()
+        self._handled_failures: set[str] = set()
 
     def _family_room(self, family: str) -> bool:
         return (
@@ -333,15 +334,14 @@ class SearchPortfolio:
         if len(parents) < 2:
             eligible = [name for name in eligible if name not in {"crossover", "ensemble-add"}]
         failure = None
-        if not self._by_recipe and any(
-            isinstance(self.operators[name], TextRewrite) for name in eligible
-        ):
+        if any(isinstance(self.operators[name], TextRewrite) for name in eligible):
             failure = next(
                 (
                     result
                     for result in reversed(self._archive)
                     if result.status == "failed"
                     and result.attempt.number >= spec.max_attempts
+                    and result.attempt.attempt_id not in self._handled_failures
                     and self._family_room(result.attempt.trial.candidate.family)
                 ),
                 None,
@@ -362,14 +362,23 @@ class SearchPortfolio:
         while eligible and len(batch) < k and loop.time() < end:
             counts = Counter(self.bandit.choose(eligible) for _ in range(k - len(batch)))
             jobs: dict[ProposalJob, str] = {}
+            failure_jobs: dict[ProposalJob, str] = {}
+            failure_assigned = False
             for name, count in counts.items():
                 operator = self.operators[name]
-                request = (
-                    partial(operator.propose, inner, parents, count, failure=failure)
-                    if failure is not None and isinstance(operator, TextRewrite)
-                    else partial(operator.propose, inner, parents, count)
-                )
-                jobs[start_proposal(request)] = name
+                if (
+                    failure is not None
+                    and not failure_assigned
+                    and isinstance(operator, TextRewrite)
+                ):
+                    job = start_proposal(
+                        partial(operator.propose, inner, parents, count, failure=failure)
+                    )
+                    jobs[job] = name
+                    failure_jobs[job] = failure.attempt.attempt_id
+                    failure_assigned = True
+                else:
+                    jobs[start_proposal(partial(operator.propose, inner, parents, count))] = name
             self._arm_jobs.update(jobs)
             for job in jobs:
                 job.add_done_callback(self._finished)
@@ -378,7 +387,11 @@ class SearchPortfolio:
                 done, _ = await asyncio.wait(jobs, timeout=max(0, end - loop.time()))
                 for job, name in jobs.items():
                     if job in done:
-                        for candidate in proposal_result(job)[: counts[name]]:
+                        proposals = proposal_result(job)[: counts[name]]
+                        if job in failure_jobs:
+                            self._handled_failures.add(failure_jobs[job])
+                            failure = None
+                        for candidate in proposals:
                             attributed = (
                                 candidate
                                 if candidate.operator == name
