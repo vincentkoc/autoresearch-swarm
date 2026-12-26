@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Remote parity, symlink-overlay workspaces, provider backoff, and persisted LLM cost**:
+  Forwarded `apply_diff` and `metric_regex` through `remote.py` for SSH/SkyPilot workers,
+  replaced full `copytree` with a fast symlink-overlay workspace (with `PYTHONSAFEPATH=1`
+  import isolation) in `LocalBackend`, added 429/5xx exponential backoff with `Retry-After`
+  plus `gemini` and `openrouter` presets in `providers.py`, and persisted LLM proposer token
+  usage and cost in SQLite (`swarm_events.proposer_usage`) enforced against `max_cost` and
+  surfaced in `budget`, reports, `research status`, and `research watch`.
+
 - **Multi-parent code crossover and LLM token accounting**: Added `CodeCrossover`
   (`llm-code-crossover`) to synthesize complementary unified diffs from two top
   parents into one patch (auto-enabled alongside `llm-code-diff`), added thread-safe
