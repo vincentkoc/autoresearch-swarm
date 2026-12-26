@@ -56,14 +56,13 @@ def _check_archived_seeds(database: Path, campaign_id: str) -> None:
                 validate_seed(row[0])
 
 
-def run_campaign(
-    path: Path,
+def run_spec(
+    spec: CampaignSpec,
     database: Path,
     *,
     retry_exhausted: bool = False,
     on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    spec = load_spec(path)
     if spec.proposer == "queue" and not spec.wait_for_candidates:
         spec = replace(spec, wait_for_candidates=True)
     _check_archived_seeds(database, spec.campaign_id)
@@ -112,3 +111,18 @@ def run_campaign(
         else None
     )
     return report, 0 if summary.selected and summary.reason != "dispatch_unavailable" else 3
+
+
+def run_campaign(
+    path: Path,
+    database: Path,
+    *,
+    retry_exhausted: bool = False,
+    on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+) -> tuple[dict[str, Any], int]:
+    return run_spec(
+        load_spec(path),
+        database,
+        retry_exhausted=retry_exhausted,
+        on_result=on_result,
+    )

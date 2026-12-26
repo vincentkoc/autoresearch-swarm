@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
-import inspect
 import json
 import os
 import sqlite3
@@ -12,7 +10,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
@@ -21,13 +19,7 @@ from pydantic import TypeAdapter
 from research_swarm.api.campaign import CandidateSubmission, submit_candidate
 from research_swarm.swarm import command as swarm_command
 from research_swarm.swarm.canonical import strict_json_loads
-from research_swarm.swarm.command import (
-    _check_archived_seeds,
-    _factory,
-    campaign_backend,
-)
-from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial, Worker
-from research_swarm.swarm.loop import SwarmLoop, candidate_key
+from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators.llm import (
     _HUNK_HEADER,
     _apply_unified_diff,
@@ -37,8 +29,6 @@ from research_swarm.swarm.operators.llm import (
 from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.report import _read
 from research_swarm.swarm.spec import load_spec
-from research_swarm.swarm.store import SQLiteStore
-from research_swarm.swarm.worker import from_spec as worker_from_spec
 
 _MAX_ERROR_CHARS = 80
 _LEADERBOARD_LIMIT = 5
@@ -715,9 +705,11 @@ def run_spec_overrides(
             warm,
         )
     )
+    on_result = None if quiet else make_progress_printer()
     if not has_overrides:
-        return swarm_command.run_campaign(path, database, retry_exhausted=retry_exhausted)
-
+        return swarm_command.run_campaign(
+            path, database, retry_exhausted=retry_exhausted, on_result=on_result
+        )
     spec = apply_spec_overrides(
         load_spec(path),
         workers=workers,
@@ -726,42 +718,6 @@ def run_spec_overrides(
         model=model,
         warm=warm,
     )
-    _check_archived_seeds(database, spec.campaign_id)
-    backend = campaign_backend(spec)
-    database.parent.mkdir(parents=True, exist_ok=True)
-    store = SQLiteStore(database)
-    worker: Worker
-    if spec.worker:
-        worker = _factory(spec.worker)(spec, store, backend)
-    else:
-        worker = worker_from_spec(spec, store, backend)
-    loop = SwarmLoop(
-        spec,
-        store,
-        backend,
-        worker,
-        proposer=_factory(spec.proposer)(spec) if spec.proposer else None,
-        selection=_factory(spec.selection_policy)(spec) if spec.selection_policy else None,
-        panels=_factory(spec.panel_policy)(spec) if spec.panel_policy else None,
+    return swarm_command.run_spec(
+        spec, database, retry_exhausted=retry_exhausted, on_result=on_result
     )
-
-    async def _run() -> Any:
-        try:
-            return await loop.run(retry_exhausted=retry_exhausted)
-        finally:
-            close = getattr(backend, "close", None)
-            if callable(close):
-                closed = close()
-                if inspect.isawaitable(closed):
-                    await closed
-
-    summary = asyncio.run(_run())
-    report = asdict(summary)
-    read_score = getattr(loop.panels, "confirmed_score", None)
-    report["confirmed_score"] = (
-        read_score(candidate_key(summary.selected.result.attempt.trial.candidate))
-        if summary.selected and read_score is not None
-        else None
-    )
-    _ = quiet  # Reserved for live progress callback once SwarmLoop emits on_result.
-    return report, 0 if summary.selected and summary.reason != "dispatch_unavailable" else 3
