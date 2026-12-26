@@ -80,15 +80,30 @@ uv run --no-sync research report view --db .research/program.sqlite \
   `budget`, `events`, and `artifact {upload,download}`. Every campaign lives in
   a portable six-table SQLite database (`projects`, `campaigns`, `candidates`,
   `trials`, `attempts`, `events`).
-- **Pluggable LLM and coding-agent proposers**: `options.search` and
-  `research swarm advise` work with `ollama` (local or remote `host` /
-  `OLLAMA_HOST`), `openai` (OpenAI or any OpenAI-compatible endpoint such as
-  vLLM, OpenRouter, or LiteLLM), `anthropic`, and `agent` (external CLI coding
-  agents such as `claude` or `codex`).
-- **Cumulative multi-generation and multi-file code diffs**: `llm-code-diff`
-  reads target files directly from `repo_dir`/`task_dir` via `path` or `paths`
-  (no inline source in YAML), reconstructs each parent's patched state, and emits
-  cumulative unified diffs against the pinned base revision.
+- **Pluggable LLM, native CLI, and multi-model ensemble proposers**:
+  `search` / `options.search` and `research swarm advise` work with `ollama`
+  (local or remote `host` / `OLLAMA_HOST`), `openai` (and OpenAI-compatible
+  endpoints such as vLLM or LiteLLM), `anthropic`, `gemini`, `openrouter`,
+  native `claude-cli` and `codex-cli` providers, and custom `agent` CLIs.
+  Configure `search.models` to run a heterogeneous multi-model ensemble bandit
+  across provider/model arms, or use the bundled coding-agent skills in
+  `skills/` (`swarm-setup`, `swarm-run`, `swarm-inspect`).
+- **Cumulative code diffs, rich feedback, and evolutionary archives**:
+  `llm-code-diff` and `llm-code-crossover` read target files directly from
+  `repo_dir`/`task_dir` via `path` or `paths`, reconstruct each parent's
+  patched state, and emit cumulative unified diffs against the pinned base
+  revision. Workloads can write structured diagnostics, per-case scores, and
+  behavioral descriptors to `SWARM_FEEDBACK` to drive Pareto frontier selection,
+  Clade-Metaproductivity (CMP) lineage scoring, adaptive MAP-Elites archives
+  with island ring migration, pre-evaluation structural novelty rejection,
+  periodic meta-scratchpad distillation, and co-evolving `program.md` strategy
+  prompts.
+- **Anti-reward-hacking verifier gate**: Add a `verify:` block to campaign YAML
+  to enforce deterministic pre-submission static diff guards (`protected_paths`,
+  `max_diff_lines`, default `SWARM_METRICS`/`SWARM_FEEDBACK`/`SWARM_USAGE`
+  spoofing patterns, optional `forbid_dynamic_exec`) before workers execute, and
+  an optional fail-closed independent LLM auditor (`audit_provider` /
+  `audit_model`) before promoting a challenger to incumbent.
 - **Persistent warm workers and plain SSH pools**: Enable `options.backend.warm: true`
   (or pass `--warm`) to reuse persistent JSONL worker processes across trials
   with zero cold-start overhead, or fan out across dedicated hosts over plain
@@ -116,8 +131,8 @@ uv run --no-sync research report view --db .research/program.sqlite \
 The `program`, `mlp` and `nanogpt` benchmarks include random and greedy
 baselines at the same trial budget. Run the training tasks on CPU or MPS with
 the small profile, or CUDA with the full profile. Autonomous code-diff runs can
-target `benchmarks/code_opt_target.py` with `ollama`, `openai`, `anthropic`
-or an external `agent` CLI.
+target `benchmarks/code_opt_target.py` with `ollama`, `openai`, `anthropic`,
+`gemini`, `openrouter`, `claude-cli`, `codex-cli`, or an external `agent` CLI.
 
 [Benchmark commands and comparison protocol](benchmarks/README.md)
 

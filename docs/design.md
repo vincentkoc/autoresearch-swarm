@@ -28,9 +28,10 @@ The path to the YAML file provides the base for its task directory.
 | --- | --- |
 | `campaign_id` | Durable identity of this search |
 | `metric`, `direction` | Numeric output and whether to maximize or minimize it |
-| `evaluation_mode` | Calibrated research by default, or explicit smoke testing |
+| `evaluation_mode` | `auto` (resolving to `direct` or `calibrated`), or explicit `direct`/`smoke`/`calibrated` |
 | `task_dir`, `command` | Working directory and argument vector for a trial |
-| `candidates`, `search_space` | Named starting recipes or dimensions of a finite grid |
+| `candidates`, `search_space`, `search` | Named starting recipes, finite grid dimensions, or adaptive search/ensemble configuration |
+| `verify` | Optional anti-reward-hacking static diff guards and LLM promotion auditor |
 | `seed`, `fidelity` | Default random seed and amount of work for a trial |
 | `max_trials`, `max_workers` | Total distinct trials and concurrent work |
 | `max_hours` | Wall-clock limit for new work, measured from campaign creation |
@@ -91,9 +92,10 @@ calibrate the panel policy
 restore observations and the incumbent
 while work remains:
     read completed attempts in event order
-    tell the proposer and update selection
+    tell the proposer and update selection (running promotion audit and panels when configured)
     ask for candidates up to available capacity
-    submit new trials and start workers for queued trials
+    filter proposals through static diff guards before submission
+    submit approved trials and start workers for queued trials
     wait for a worker result or observe work owned elsewhere
 report the archive and selected trial
 ~~~
@@ -157,6 +159,7 @@ The swarm package does not need to import that project's model.
 | --- | --- |
 | `SWARM_TRIAL` | Path to the JSON trial envelope |
 | `SWARM_METRICS` | Destination for the numeric metrics object |
+| `SWARM_FEEDBACK` | Optional destination for structured diagnostics, per-case scores, and behavioral descriptors |
 | `SWARM_USAGE` | Optional destination for measured resource counters |
 | `SWARM_DATA` | Path to staged inputs when the backend provides one |
 
@@ -262,27 +265,75 @@ Operators produce children by changing parameters, rewriting an artifact,
 editing code, combining parents or drawing a new seed. An operator name in
 the candidate record lets the campaign measure which changes paid off.
 
-Model-backed operators (`llm-text-rewrite`, `llm-code-diff`, `llm-choice-rewrite`)
-and `research swarm advise` share pluggable structured-output providers configured
-in `options.search` or via CLI flags:
+Model-backed operators (`llm-text-rewrite`, `llm-code-diff`, `llm-code-crossover`,
+`llm-choice-rewrite`) and `research swarm advise` share pluggable structured-output
+providers configured in `search` / `options.search` or via CLI flags:
 
 - `ollama` — local or remote Ollama (`host`, `port`, `base_url`, or `OLLAMA_HOST`).
-- `openai` — OpenAI or any OpenAI-compatible Chat Completions endpoint (`base_url`,
-  `api_key_env`, `json_mode`: `json_schema` | `json_object` | `none`).
+- `openai`, `gemini`, `openrouter` — OpenAI and OpenAI-compatible Chat Completions
+  endpoints (`base_url`, `api_key_env`, `json_mode`: `json_schema` | `json_object` | `none`).
 - `anthropic` — Anthropic Messages API (`api_key_env`, forced `emit_proposal` tool use).
-- `agent` — external CLI coding agents via `agent_command` (e.g. `claude`, `codex`)
-  receiving `{"prompt", "schema", "seed"}` on stdin and returning JSON on stdout.
+- `claude-cli`, `codex-cli` — native Claude Code and Codex CLI structured-output providers.
+- `agent` — external CLI coding agents via `agent_command` receiving
+  `{"prompt", "schema", "seed"}` on stdin and returning JSON on stdout.
 
-`CodeDiff` (`llm-code-diff`) reads one file (`path`) or multiple files (`paths`) directly
-from `repo_dir` (defaulting to `task_dir`) without inlining source in YAML. On multi-generation
-hill-climbing, it applies `parent.diff` onto the pinned base revision so the provider inspects
-the parent's current source (`current_file` or `current_files`) plus `previous_diff`, validates
-Python syntax, and emits a cumulative unified diff against the base revision.
+Configure `search.models` to run a heterogeneous multi-model ensemble: each model entry
+registers its own bandit arms so `OperatorBandit` shifts proposal budget toward the
+highest-yielding provider/operator combinations. Bundled skills under `skills/`
+(`swarm-setup`, `swarm-run`, `swarm-inspect`) guide external coding agents through
+campaign setup, execution, and result inspection.
+
+`CodeDiff` (`llm-code-diff`) and `CodeCrossover` (`llm-code-crossover`) read one file
+(`path`) or multiple files (`paths`) directly from `repo_dir` (defaulting to `task_dir`)
+without inlining source in YAML. On multi-generation hill-climbing, they apply parent diffs
+onto the pinned base revision so the provider inspects the current source plus
+`previous_diff`, validates Python syntax, and emits cumulative unified diffs against the
+base revision.
 
 A multi-fidelity policy can run inexpensive trials first and promote a
 fraction to a higher rung. An island policy can choose parents from several
 families. A paired-seed comparison can request another replicate before a
 gain becomes eligible for promotion.
+
+### Evolutionary archives, novelty, and meta-learning
+
+Workloads can emit structured JSON diagnostics (such as per-case scores, error traces,
+and numeric behavioral descriptors) to `SWARM_FEEDBACK`, persisted on `Result.feedback`.
+Search modules build on this feedback and lineage graph:
+
+- **Pareto frontier & complementary crossover** (`pareto_parents`, `complementary_pair`):
+  Retain non-dominated candidates across metrics or per-case scores and pair parents
+  with complementary strengths.
+- **Clade-Metaproductivity (CMP)** (`clade_metaproductivity`, `island_parents`):
+  Score lineages by descendant improvement rate as well as own score so productive
+  branches keep receiving search budget.
+- **MAP-Elites behavioral archive** (`MapElitesGrid`): Maintain an adaptive 1D/2D
+  quality-diversity archive partitioned by behavioral descriptors with optional
+  synchronous island ring migration.
+- **Novelty filtering & meta-learning**: Reject structurally duplicate proposals
+  before spending evaluation budget, periodically distill search history into a
+  compact meta-scratchpad, and co-evolve `program.md` strategy prompts across
+  generations.
+
+### Anti-reward-hacking verifier gate
+
+Campaigns can declare a `verify:` block (`VerifierConfig`) to defend against
+evaluator tampering and reward hacking in two stages:
+
+1. **Pre-submission static gate (`StaticVerifier`)**: Runs in `SwarmLoop.run()`
+   before a proposed candidate is admitted to SQLite or dispatched to workers.
+   Inspects touched diff paths and newly added `+` lines (ignoring context and
+   removed `-` lines) to reject edits to `protected_paths` (glob/prefix patterns),
+   diffs exceeding `max_diff_lines` (added + removed), added lines matching
+   `forbid_patterns` (defaulting to `SWARM_METRICS`, `SWARM_FEEDBACK`, and
+   `SWARM_USAGE`), and optional `forbid_dynamic_exec` (`eval`/`exec`/`__import__`
+   in Python diffs).
+2. **Pre-promotion audit gate (`AuditVerifier`)**: When `audit_provider` (and
+   `audit_model` where required) is configured, runs an independent LLM auditor
+   in `SwarmLoop._select()` before promoting a new challenger to incumbent.
+   Returns strict JSON `{"approved", "reason", "flags"}` and fails closed on
+   timeout, provider error, or malformed output. Rejected candidates are added
+   to `_rejected` so selection falls through cleanly to the next eligible candidate.
 
 ## Evaluation panels
 
@@ -432,6 +483,7 @@ independent measurements for the question being asked.
 | `Operator` | Derive children from parent candidates |
 | `Backend` | Advertise capacity and execute one claimed attempt |
 | `Worker` | Claim, heartbeat, execute and report |
+| `CandidateVerifier` | Reject tampered diffs pre-submission and audit promotions pre-incumbent |
 | `Evaluator` | Read the stage's numeric metrics |
 | `Meter` | Estimate dispatch cost and price measured usage |
 | `Store` | Persist trials, claims, observations, selection and events |

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Anti-reward-hacking verifier gate (`verify:`)**: Added `VerifierConfig`,
+  `VerificationResult`, `StaticVerifier`, `AuditVerifier`, and `VerifierGate` in
+  `research_swarm.swarm.verifier`, wired into `CampaignSpec.verify`, eager YAML
+  validation in `load_spec`, automatic construction in `run_spec`, and `SwarmLoop`.
+  Static diff checks reject edits to `protected_paths`, `max_diff_lines` overflow,
+  added lines matching `forbid_patterns` (blocking `SWARM_METRICS`,
+  `SWARM_FEEDBACK`, and `SWARM_USAGE` spoofing by default), and optional
+  `forbid_dynamic_exec` (`eval`/`exec`/`__import__`) before worker submission.
+  When configured with `audit_provider`/`audit_model`, `AuditVerifier` runs an
+  independent fail-closed LLM promotion audit before incumbent replacement and
+  falls through to the next eligible candidate on rejection.
+
+- **Evolutionary archives, `SWARM_FEEDBACK`, novelty filtering, and meta-learning**:
+  Added the `SWARM_FEEDBACK` JSON side-channel across backends and workers
+  (`Result.feedback`), Pareto frontier parent selection (`pareto_parents`),
+  Clade-Metaproductivity (`clade_metaproductivity`), adaptive 1D/2D MAP-Elites
+  behavioral archive (`MapElitesGrid`) with island ring migration, pre-evaluation
+  structural novelty rejection, periodic meta-scratchpad distillation, and
+  co-evolving `program.md` strategy prompts.
+
+- **Native CLI providers, heterogeneous multi-model ensemble bandit, and agent skills**:
+  Added native `claude-cli` and `codex-cli` structured-output providers,
+  `search.models` heterogeneous multi-model ensemble bandit arms scheduled by
+  `OperatorBandit`, and bundled coding-agent skills in `skills/`
+  (`swarm-setup`, `swarm-run`, `swarm-inspect`).
+
 - **Remote parity, symlink-overlay workspaces, provider backoff, and persisted LLM cost**:
   Forwarded `apply_diff` and `metric_regex` through `remote.py` for SSH/SkyPilot workers,
   replaced full `copytree` with a fast symlink-overlay workspace (with `PYTHONSAFEPATH=1`
