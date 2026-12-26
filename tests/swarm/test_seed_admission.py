@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from research_swarm.cli import main
-from research_swarm.domain.canonical import MAX_SAFE_INTEGER
+from research_swarm.swarm.canonical import MAX_SAFE_INTEGER
 from research_swarm.swarm.interfaces import Candidate, Result, Trial
 from research_swarm.swarm.spec import load_spec
 from research_swarm.swarm.store import SQLiteStore

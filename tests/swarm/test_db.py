@@ -92,7 +92,7 @@ def test_kill_mid_report_restores_the_claim_and_accepts_one_result(tmp_path: Pat
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
-@pytest.mark.parametrize("schema", ["queue", "panels", "notifications", "reactive"])
+@pytest.mark.parametrize("schema", ["queue", "panels", "notifications"])
 def test_connection_policy_and_schema_version(tmp_path: Path, schema: str) -> None:
     path = tmp_path / "database"
     with connection(path, schema=schema) as db:

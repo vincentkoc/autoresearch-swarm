@@ -11,13 +11,13 @@ from fastapi.testclient import TestClient
 
 from research_swarm.api.campaign import campaign_app
 from research_swarm.cli import main
-from research_swarm.control.report_plot import project_hill_climb
-from research_swarm.control.report_view import render_report_html
-from research_swarm.domain.experiments import MetricDefinition
 from research_swarm.swarm.interfaces import Result
 from research_swarm.swarm.meter import CostMeter
 from research_swarm.swarm.reader import CampaignReader
+from research_swarm.swarm.records import MetricDefinition
 from research_swarm.swarm.report import capture
+from research_swarm.swarm.report.plot import project_hill_climb
+from research_swarm.swarm.report.view import render_report_html
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec, trial
 

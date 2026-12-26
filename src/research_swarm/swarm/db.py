@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 
-Schema = Literal["queue", "panels", "notifications", "reactive"]
+Schema = Literal["queue", "panels", "notifications"]
 BUSY_TIMEOUT_MS = 15_000
 SCHEMA_VERSION = 1
 
@@ -66,20 +66,6 @@ CREATE INDEX IF NOT EXISTS swarm_event_order ON swarm_events(campaign_id, kind, 
 CREATE UNIQUE INDEX IF NOT EXISTS swarm_workload_start ON swarm_events(attempt_id)
     WHERE kind='workload_started';
 """
-_APPLICATION_ID = 0x52585331
-_REACTIVE_SCHEMA = """
-CREATE TABLE session (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
-CREATE TABLE events (
-    sequence INTEGER PRIMARY KEY, request_id TEXT, payload TEXT NOT NULL
-);
-CREATE INDEX events_request ON events(request_id,sequence);
-CREATE TRIGGER events_no_update BEFORE UPDATE ON events
-BEGIN SELECT RAISE(ABORT, 'Reactive events are append-only'); END;
-CREATE TRIGGER events_no_delete BEFORE DELETE ON events
-BEGIN SELECT RAISE(ABORT, 'Reactive events are append-only'); END;
-"""
-
-
 _PANEL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS panel_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS panel_looks (
@@ -100,7 +86,6 @@ _SCHEMAS = {
     "queue": QUEUE_SCHEMA,
     "panels": _PANEL_SCHEMA,
     "notifications": _NOTIFICATION_SCHEMA,
-    "reactive": _REACTIVE_SCHEMA,
 }
 
 
@@ -108,21 +93,8 @@ class LegacyDatabaseError(ValueError):
     """The selected file belongs to the retired controller."""
 
 
-class JournalConflict(ValueError):
-    """The submitted identity or transition does not match persisted evidence."""
-
-
-def _validate(db: sqlite3.Connection, schema: Schema | None, existing: bool) -> int:
+def _validate(db: sqlite3.Connection, schema: Schema | None) -> int:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if (
-        schema == "reactive"
-        and existing
-        and (
-            db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID
-            or version != SCHEMA_VERSION
-        )
-    ):
-        raise JournalConflict("Unsupported reactive journal")
     if (
         schema == "queue"
         and db.execute(
@@ -180,8 +152,6 @@ def _migrate_v1(db: sqlite3.Connection, schema: Schema) -> None:
             "(campaign_id,kind,json_extract(panel_evidence,'$.key')) "
             "WHERE panel_evidence IS NOT NULL"
         )
-    elif schema == "reactive":
-        db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
 
 
 def _enable_wal(db: sqlite3.Connection) -> None:
@@ -225,27 +195,26 @@ def connection(
         db.execute("PRAGMA foreign_keys=ON")
         if not read_only:
             # Refuse incompatible files before changing journal mode.
-            _validate(db, schema, existing)
+            _validate(db, schema)
             _enable_wal(db)
         db.execute("PRAGMA synchronous=NORMAL")
-        migrate = schema is not None and not read_only and not (schema == "reactive" and existing)
+        migrate = schema is not None and not read_only
         db.execute("BEGIN IMMEDIATE" if write or migrate else "BEGIN")
         if schema is not None and migrate:
-            version = _validate(db, schema, existing)
+            version = _validate(db, schema)
             # Version zero covers fresh files and the original unversioned layouts.
             # Existing component tables may share a database with the requested layout.
             roots: dict[Schema, str] = {
                 "queue": "swarm_campaigns",
                 "panels": "panel_state",
                 "notifications": "notifications",
-                "reactive": "session",
             }
             tables = {
                 row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
             }
             if version == 0:
                 for layout, root in roots.items():
-                    if layout == schema or (layout != "reactive" and root in tables):
+                    if layout == schema or root in tables:
                         _migrate_v1(db, layout)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif roots[schema] not in tables:

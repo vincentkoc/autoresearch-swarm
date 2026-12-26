@@ -71,21 +71,6 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--worker-token-file", type=Path, help="Private worker bearer file")
     mcp = commands.add_parser("mcp", help="Expose typed agent tools over stdio")
     mcp.add_argument("--db", type=Path, help="Local swarm campaign database")
-    reactive = commands.add_parser(
-        "reactive", help="Operate one explicitly granted local decision session"
-    )
-    reactive.add_argument("--session", type=Path, required=True)
-    reactive_actions = reactive.add_subparsers(dest="reactive_action", required=True)
-    for operation in ("inspect", "pending", "mcp"):
-        reactive_actions.add_parser(operation)
-    reactive_respond = reactive_actions.add_parser("respond")
-    reactive_respond.add_argument(
-        "--file", type=Path, required=True, help="Bounded decision proposal JSON"
-    )
-    reactive_export = reactive_actions.add_parser("export")
-    reactive_export.add_argument("--after", type=int, default=-1)
-    reactive_export.add_argument("--limit", type=int, default=20)
-    reactive_export.add_argument("--max-bytes", type=int, default=65536)
     reports = commands.add_parser("report", help="Render immutable research reports")
     report_actions = reports.add_subparsers(dest="report_action", required=True)
     for operation in ("plot", "view"):
@@ -113,46 +98,6 @@ def parser() -> argparse.ArgumentParser:
     from research_swarm.swarm.campaign_gc import register as register_campaign_gc
 
     register_campaign_gc(commands)
-    engine = commands.add_parser("engine", help="Inspect and register local execution environments")
-    engines = engine.add_subparsers(dest="engine_action", required=True)
-    engines.add_parser("list")
-    for operation in ("probe", "register"):
-        entry = engines.add_parser(operation)
-        entry.add_argument("profile")
-        entry.add_argument("--python", type=Path)
-        entry.add_argument("--device-index", type=int, default=0)
-        entry.add_argument("--probe-dir", type=Path)
-    probe = engines.choices["probe"]
-    probe.add_argument("--timeout-ms", type=int, default=15000)
-    registration = engines.choices["register"]
-    registration.add_argument("--file", type=Path, required=True)
-    registration.add_argument("--environment-contract", action="append", required=True)
-    registration.add_argument("--cpu-slots", type=int, default=1)
-    registration.add_argument("--memory-bytes", type=int, default=0)
-    registration.add_argument("--scratch-bytes", type=int, default=0)
-    registration.add_argument(
-        "--precision",
-        choices=("project_declared", "fp32", "fp16", "bf16"),
-        default="project_declared",
-    )
-    registration.add_argument(
-        "--compilation",
-        choices=("project_declared", "eager", "cold", "warm"),
-        default="project_declared",
-    )
-    verification = engines.add_parser("verify")
-    verification.add_argument("--file", type=Path, required=True)
-    project = commands.add_parser("project")
-    project_actions = project.add_subparsers(dest="project_action", required=True)
-    for action in ("capture", "register"):
-        item = project_actions.add_parser(action)
-        item.add_argument("path", type=Path)
-        item.add_argument("--manifest", default="research.toml")
-        item.add_argument("--source-revision")
-        item.add_argument(
-            "--capture-timeout-seconds", type=float, default=30, help="Time limit for Git reads"
-        )
-        item.add_argument("--db", type=Path, help="Local swarm campaign database")
     budget = commands.add_parser("budget")
     budget.add_argument("campaign_id")
     budget.add_argument("--db", type=Path, help="Read measured campaign cost from SQLite")
@@ -254,29 +199,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     result: Any
     try:
-        if args.action in {"project", "artifact"}:
+        if args.action == "artifact":
             from research_swarm.swarm.files import CampaignFiles
 
             if args.controller or args.token_file:
-                raise ValueError(
-                    "Project and artifact operations require a local campaign database"
-                )
+                raise ValueError("Artifact operations require a local campaign database")
             database = _database(args)
-            if args.action == "artifact" and args.artifact_action == "download":
+            if args.artifact_action == "download":
                 if not database.is_file():
                     raise FileNotFoundError(database)
             else:
                 database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             files = CampaignFiles(database)
-            if args.action == "project":
-                result = files.project(
-                    args.path,
-                    register=args.project_action == "register",
-                    manifest_path=args.manifest,
-                    revision=args.source_revision,
-                    timeout=args.capture_timeout_seconds,
-                )
-            elif args.artifact_action == "upload":
+            if args.artifact_action == "upload":
                 result = files.put(args.path).model_dump(mode="json")
             else:
                 result = files.download(args.identifier, args.destination).model_dump(mode="json")
@@ -426,73 +361,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
-        if args.action == "reactive":
-            if args.state_dir is not None or args.controller or args.token_file is not None:
-                raise ValueError(
-                    "Reactive tools grant one local session, not controller credentials"
-                )
-            from research_swarm.swarm.reactive.client import DecisionClient
-
-            decisions = DecisionClient(args.session)
-            if args.reactive_action == "mcp":
-                from research_swarm.swarm.reactive.mcp import make_reactive_mcp
-
-                make_reactive_mcp(decisions).run(transport="stdio")
-                return 0
-            arguments = {}
-            if args.reactive_action == "respond":
-                arguments = {"proposal": _read_json_object(args.file, limit=17408)}
-            elif args.reactive_action == "export":
-                arguments = {"after": args.after, "limit": args.limit, "max_bytes": args.max_bytes}
-            _emit_json(decisions.dispatch(args.reactive_action, arguments))
-            return 0
-        if args.action == "engine":
-            if args.controller or args.token_file or args.state_dir:
-                raise ValueError(
-                    "Engine registration is a local operation without controller state"
-                )
-            from research_swarm.swarm.engines import ENGINE_DEFINITIONS, probe_engine
-            from research_swarm.swarm.engines.registration import (
-                ExecutionPolicy,
-                read_registration,
-                register_environment,
-                verify_registration,
-            )
-
-            if args.engine_action == "list":
-                result = {"profiles": [item.model_dump(mode="json") for item in ENGINE_DEFINITIONS]}
-            elif args.engine_action == "probe":
-                observation = probe_engine(
-                    args.profile,
-                    executable=args.python,
-                    device_index=args.device_index,
-                    timeout_ms=args.timeout_ms,
-                    probe_directory=args.probe_dir,
-                )
-                _emit_json(observation.model_dump(mode="json"))
-                return 0 if observation.status == "available" else 3
-            else:
-                if args.engine_action == "register":
-                    registered = register_environment(
-                        args.file,
-                        profile=args.profile,
-                        executable=args.python,
-                        device_index=args.device_index,
-                        probe_directory=args.probe_dir,
-                        cpu_slots=args.cpu_slots,
-                        memory_bytes=args.memory_bytes,
-                        scratch_bytes=args.scratch_bytes,
-                        environment_contracts=tuple(args.environment_contract),
-                        policy=ExecutionPolicy(
-                            precision=args.precision, compilation=args.compilation
-                        ),
-                    )
-                else:
-                    registered = read_registration(args.file)
-                    verify_registration(registered)
-                result = registered.public_description()
-            _emit_json(result)
-            return 0
         if args.action == "init":
             from research_swarm.swarm.private_files import (
                 campaign_database,
@@ -518,9 +386,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     except (ValueError, OSError, sqlite3.Error, httpx.HTTPError) as error:
-        failure = ResearchError(
-            ErrorCode.PROJECT_CONTRACT_INVALID, "Operation failed: " + type(error).__name__
-        )
+        detail = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        failure = ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, detail)
         _emit_json(failure.as_dict(), stream=sys.stderr)
         return 2
     except KeyboardInterrupt:

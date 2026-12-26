@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from research_swarm.control.experiment_graph import ExperimentGraph, render_experiment_graph_html
+from research_swarm.swarm.graph import ExperimentGraph, render_experiment_graph_html
 
 CATEGORIES = (
     "Architecture",

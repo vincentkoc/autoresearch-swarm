@@ -8,9 +8,9 @@ from xml.etree import ElementTree as ET
 import pytest
 
 from research_swarm.cli import main
-from research_swarm.control.report_plot import project_hill_climb, render_hill_climb_svg
-from research_swarm.domain.canonical import canonical_bytes
-from research_swarm.domain.experiments import MetricDefinition
+from research_swarm.swarm.canonical import canonical_bytes
+from research_swarm.swarm.records import MetricDefinition
+from research_swarm.swarm.report.plot import project_hill_climb, render_hill_climb_svg
 
 METRIC = MetricDefinition(name="loss", unit="ratio", direction="minimize")
 
@@ -285,7 +285,7 @@ def test_capture_horizon_idle_tail_event_ties_and_optional_labels() -> None:
 
 
 def test_cli_verifies_supplied_digest_before_writing(tmp_path: Path) -> None:
-    from research_swarm.domain.canonical import record_digest
+    from research_swarm.swarm.canonical import record_digest
 
     content = {"snapshot": snapshot(), "markdown": "Synthetic evidence only"}
     content["report_digest"] = record_digest("research.report", content)

@@ -11,7 +11,7 @@ from typing import Any
 import yaml
 from pydantic import TypeAdapter
 
-from research_swarm.domain.canonical import MAX_SAFE_INTEGER
+from research_swarm.swarm.canonical import MAX_SAFE_INTEGER
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate
 from research_swarm.swarm.resources import price_rates
 

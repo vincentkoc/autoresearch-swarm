@@ -12,8 +12,8 @@ from typing import Any
 import httpx
 from pydantic import TypeAdapter
 
-from research_swarm.domain.endpoints import controller_url
 from research_swarm.swarm.command import campaign_backend
+from research_swarm.swarm.endpoints import controller_url
 from research_swarm.swarm.interfaces import Attempt, Result, Trial
 from research_swarm.swarm.spec import load_spec
 from research_swarm.swarm.worker import from_spec

@@ -5,8 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from research_swarm.api.campaign_ui import campaign_shell
-from research_swarm.domain.experiments import MetricDefinition
-from research_swarm.domain.types import JsonObject
+from research_swarm.swarm.records import JsonObject, MetricDefinition
 from research_swarm.swarm.report.plot import render_hill_climb_svg
 from research_swarm.swarm.report.view import render_report_html
 

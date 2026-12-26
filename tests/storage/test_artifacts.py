@@ -9,11 +9,10 @@ from typing import Any
 
 import pytest
 
-from research_swarm.domain.artifacts import UploadSpec
-from research_swarm.domain.errors import ErrorCode, ResearchError
-from research_swarm.domain.types import new_id
-from research_swarm.storage.filesystem import FilesystemBlobStore
-from research_swarm.swarm.storage.filesystem import _check
+from research_swarm.swarm.errors import ErrorCode, ResearchError
+from research_swarm.swarm.records import new_id
+from research_swarm.swarm.storage.contracts import UploadSpec
+from research_swarm.swarm.storage.filesystem import FilesystemBlobStore, _check
 
 
 @pytest.fixture

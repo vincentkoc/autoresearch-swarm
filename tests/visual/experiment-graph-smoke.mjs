@@ -47,7 +47,7 @@ try {
   await mkdir(output,{recursive:true});
   // The existing synthetic test fixture exercises 5,000 independently captured nodes.
   const fixture=spawn('.venv/bin/python',['-c',
-    'import runpy; from pathlib import Path; from research_swarm.control.experiment_graph import render_experiment_graph_html; '+
+    'import runpy; from pathlib import Path; from research_swarm.swarm.graph import render_experiment_graph_html; '+
     'fixture=runpy.run_path("tests/control/test_experiment_graph.py")["dataset"]; '+
     'out=Path('+JSON.stringify(output)+'); '+
     '[(out/f"synthetic-{n}.html").write_text(render_experiment_graph_html(fixture(n)), encoding="utf-8") for n in (0,240,5000)]; isolated=fixture(12); isolated["edges"]=isolated["edges"][:1]; (out/"synthetic-separated.html").write_text(render_experiment_graph_html(isolated))'

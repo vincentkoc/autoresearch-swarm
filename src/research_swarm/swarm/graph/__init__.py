@@ -13,8 +13,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from research_swarm.control.panel_layout import csp_hash
 from research_swarm.swarm.graph.assets import SCRIPT, STYLE
+from research_swarm.swarm.report.panel_layout import csp_hash
 
 MAX_GRAPH_NODES = 5000
 MAX_GRAPH_EDGES = 25000

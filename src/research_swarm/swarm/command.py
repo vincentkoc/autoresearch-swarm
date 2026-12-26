@@ -9,8 +9,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from research_swarm.domain.canonical import MAX_SAFE_INTEGER
 from research_swarm.swarm.backends.local import from_spec as local_backend
+from research_swarm.swarm.canonical import MAX_SAFE_INTEGER
 from research_swarm.swarm.interfaces import Backend, CampaignSpec, Worker
 from research_swarm.swarm.loop import SwarmLoop, candidate_key
 from research_swarm.swarm.report import _read

@@ -7,12 +7,11 @@ from threading import Barrier, Lock
 
 import pytest
 
-from research_swarm.domain.artifacts import StoredBlob
-from research_swarm.domain.errors import ErrorCode, ResearchError
-from research_swarm.domain.types import new_id
-from research_swarm.storage.r2 import R2BlobStore, R2StagingBinding
-from research_swarm.storage.r2_config import R2Config
-from research_swarm.storage.r2_transport import ObjectAbsent, RemoteObject, unavailable
+from research_swarm.swarm.errors import ErrorCode, ResearchError
+from research_swarm.swarm.records import new_id
+from research_swarm.swarm.storage.contracts import R2Config, StoredBlob
+from research_swarm.swarm.storage.r2 import R2BlobStore, R2StagingBinding
+from research_swarm.swarm.storage.r2_transport import ObjectAbsent, RemoteObject, unavailable
 from tests.storage.test_artifacts import upload_spec
 from tests.storage.test_artifacts import workspace_id as workspace_id
 

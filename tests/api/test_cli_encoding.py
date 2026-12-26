@@ -7,8 +7,7 @@ import sys
 from contextlib import redirect_stdout
 
 from research_swarm.cli import main
-from research_swarm.domain.canonical import canonical_bytes, strict_json_loads
-from tests.projects.test_manifest import project as project
+from research_swarm.swarm.canonical import canonical_bytes, strict_json_loads
 
 
 def ascii_process(arguments, payload):
@@ -21,23 +20,19 @@ def ascii_process(arguments, payload):
     )
 
 
-def test_committed_unicode_command_replays_as_exact_utf8_json(project, tmp_path):
+def test_committed_unicode_command_replays_as_exact_utf8_json(tmp_path):
     title = "研究 → café 🦊"
-    manifest = project / "research.toml"
-    manifest.write_text(
-        manifest.read_text(encoding="utf-8").replace("CPU research example", title),
-        encoding="utf-8",
-    )
-    arguments = ["project", "register", str(project), "--db", str(tmp_path / "swarm.sqlite")]
+    state_dir = tmp_path / title
+    arguments = ["--state-dir", str(state_dir), "init"]
     output = io.StringIO()
     with redirect_stdout(output):
         assert main(arguments) == 0
     result = ascii_process(["-m", "research_swarm.cli", *arguments], {})
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     assert result.stdout == output.getvalue().encode("utf-8")
-    registered = strict_json_loads(result.stdout)
-    assert registered["manifest"]["manifest"]["project"]["name"] == title
-    assert result.stdout == canonical_bytes(registered) + b"\n"
+    initialized = strict_json_loads(result.stdout)
+    assert initialized["database"] == str(state_dir / "swarm.sqlite")
+    assert result.stdout == canonical_bytes(initialized) + b"\n"
     assert result.stderr == b""
 
 
@@ -47,7 +42,7 @@ def test_json_stderr_preserves_unicode_under_a_restrictive_text_codec():
         [
             "-c",
             "import sys; from research_swarm.cli import _emit_json; "
-            "from research_swarm.domain.canonical import strict_json_loads; "
+            "from research_swarm.swarm.canonical import strict_json_loads; "
             "_emit_json(strict_json_loads(sys.stdin.buffer.read()), stream=sys.stderr)",
         ],
         payload,
@@ -86,5 +81,7 @@ def test_invalid_archived_report_exits_cleanly_without_writing_output(tmp_path):
     assert result.stdout == b""
     error = strict_json_loads(result.stderr)["error"]
     assert error["code"] == "PROJECT_CONTRACT_INVALID"
-    assert error["message"] == "Operation failed: JSONDecodeError"
+    assert error["message"].startswith("JSONDecodeError: ")
+    assert "Expecting value" in error["message"]
+    assert "synthetic-private-value" not in error["message"]
     assert not destination.exists()

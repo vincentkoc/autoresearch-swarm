@@ -1,4 +1,4 @@
-"""Local project bundles and immutable artifact bytes for a campaign database."""
+"""Immutable artifact bytes for a campaign database."""
 
 from __future__ import annotations
 
@@ -6,15 +6,17 @@ import errno
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, BinaryIO
+from typing import BinaryIO
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import TypeAdapter
 
 from research_swarm.swarm.canonical import hash_stream
-from research_swarm.swarm.private_files import private_state_directory, sync_directory
-from research_swarm.swarm.project import capture_project, resolve_project
-from research_swarm.swarm.projects.native_files import SourceReader
+from research_swarm.swarm.private_files import (
+    SourceReader,
+    private_state_directory,
+    sync_directory,
+)
 from research_swarm.swarm.records import ID, ArtifactRef
 from research_swarm.swarm.store import SQLiteStore
 
@@ -87,35 +89,3 @@ class CampaignFiles:
                     destination.unlink(missing_ok=True)
                     raise
             return ref
-
-    def project(
-        self,
-        path: Path,
-        *,
-        register: bool,
-        manifest_path: str,
-        revision: str | None,
-        timeout: float,
-    ) -> dict[str, Any]:
-        with TemporaryDirectory(prefix="swarm-project-") as temporary:
-            bundle = Path(temporary) / "source.zip"
-            source = capture_project(
-                path,
-                bundle,
-                manifest_path=manifest_path,
-                revision=revision,
-                capture_timeout_seconds=timeout,
-            )
-            if not register:
-                return self.put(bundle, "application/zip").model_dump(mode="json")
-            project = resolve_project(bundle, manifest_path=manifest_path)
-            ref = self.put(bundle, "application/zip")
-            snapshot = {
-                "id": project.manifest.project.slug,
-                "source_artifact": ref.model_dump(mode="json"),
-                "source_revision": source.base_revision,
-                "tree_digest": source.tree_digest,
-                "manifest": project.model_dump(mode="json"),
-            }
-            self.store.register_project(project.manifest.project.slug, snapshot)
-            return snapshot

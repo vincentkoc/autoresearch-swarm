@@ -8,9 +8,9 @@ pytest.importorskip("boto3")
 from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
 
-from research_swarm.domain.errors import ErrorCode, ResearchError
-from research_swarm.storage.r2_config import R2Config
-from research_swarm.storage.r2_transport import ObjectAbsent, S3R2Transport
+from research_swarm.swarm.errors import ErrorCode, ResearchError
+from research_swarm.swarm.storage.contracts import R2Config
+from research_swarm.swarm.storage.r2_transport import ObjectAbsent, S3R2Transport
 
 
 @pytest.fixture

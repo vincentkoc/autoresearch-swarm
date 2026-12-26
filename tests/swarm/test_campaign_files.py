@@ -9,31 +9,27 @@ from pathlib import Path
 import pytest
 
 from research_swarm.cli import main
-from research_swarm.projects.manifest import resolve_project
 from research_swarm.swarm.files import CampaignFiles
 
 
-def test_capture_register_and_download_in_campaign_state(
+def test_upload_and_download_in_campaign_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    project = Path(__file__).resolve().parents[2] / "examples/cpu_bigram"
+    payload = tmp_path / "artifact.bin"
+    payload.write_bytes(b"campaign-artifact-bytes")
     db = tmp_path / "campaign.sqlite"
-    assert main(["project", "capture", str(project), "--db", str(db)]) == 0
+    assert main(["artifact", "upload", str(payload), "--db", str(db)]) == 0
     ref = json.loads(capsys.readouterr().out)
-    assert main(["project", "register", str(project), "--db", str(db)]) == 0
-    snapshot = json.loads(capsys.readouterr().out)
-    assert snapshot["source_artifact"] == ref
+    assert ref["size_bytes"] == len(b"campaign-artifact-bytes")
     with closing(sqlite3.connect(db)) as connection:
-        (stored,) = connection.execute(
-            "SELECT snapshot FROM swarm_projects WHERE project_id=?", (snapshot["id"],)
-        ).fetchone()
-        assert json.loads(stored) == snapshot
         assert connection.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
         ).fetchone() == (6,)
-    archive = tmp_path / "source.zip"
-    assert main(["artifact", "download", ref["id"], str(archive), "--db", str(db)]) == 0
-    assert resolve_project(archive).manifest.project.slug == snapshot["id"]
+    restored = tmp_path / "restored.bin"
+    assert main(["artifact", "download", ref["id"], str(restored), "--db", str(db)]) == 0
+    downloaded = json.loads(capsys.readouterr().out)
+    assert downloaded == ref
+    assert restored.read_bytes() == b"campaign-artifact-bytes"
 
 
 def test_concurrent_publication_and_verified_exclusive_download(tmp_path: Path) -> None:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -184,9 +183,9 @@ async def test_protection_failure_blocks_ssh_dispatch(tmp_path: Path) -> None:
 def test_detached_keeper_stops_only_after_activity_finished(tmp_path: Path) -> None:
     lockfile = tmp_path / "activity"
     commands = tmp_path / "commands"
-    echo = shutil.which("echo", path=os.defpath)
-    assert echo is not None
-    (tmp_path / "systemctl").symlink_to(echo)
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\"\n", encoding="utf-8")
+    systemctl.chmod(0o755)
     with commands.open("wb") as output:
         process = subprocess.Popen(
             [

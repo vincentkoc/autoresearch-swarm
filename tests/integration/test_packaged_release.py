@@ -149,8 +149,10 @@ async def test_fresh_wheel_runs_native_research_and_mcp_without_source_imports(
     assert json.loads(run([str(research), "--state-dir", str(state), "init"])) == {
         "database": str(database)
     }
+    trial_script = source / "swarm_trial.py"
+    expected_script_bytes = trial_script.read_bytes()
     captured = json.loads(
-        run([str(research), "project", "capture", str(source), "--db", str(database)])
+        run([str(research), "artifact", "upload", str(trial_script), "--db", str(database)])
     )
     arguments = [str(research), "swarm", "run", str(source / "swarm.yaml"), "--db", str(database)]
     baseline = json.loads(run(arguments))
@@ -178,7 +180,7 @@ async def test_fresh_wheel_runs_native_research_and_mcp_without_source_imports(
         resumed["selected"] == baseline["selected"] and resumed["attempts"] == baseline["attempts"]
     )
     shutil.rmtree(source)
-    restored = neutral / "captured.zip"
+    restored = neutral / "restored_trial.py"
     run(
         [
             str(research),
@@ -193,5 +195,4 @@ async def test_fresh_wheel_runs_native_research_and_mcp_without_source_imports(
     assert hashlib.sha256(restored.read_bytes()).hexdigest() == captured["digest"].removeprefix(
         "sha256:"
     )
-    with zipfile.ZipFile(restored) as archive:
-        assert "swarm_trial.py" in archive.namelist()
+    assert restored.read_bytes() == expected_script_bytes

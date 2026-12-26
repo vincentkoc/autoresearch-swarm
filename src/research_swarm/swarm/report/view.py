@@ -8,10 +8,9 @@ from collections.abc import Sequence
 from html import escape
 from xml.etree.ElementTree import Element, SubElement, tostring
 
-from research_swarm.control.panel_layout import PANEL_SCRIPT, PANEL_STYLE, csp_hash
-from research_swarm.domain.experiments import MetricDefinition
-from research_swarm.domain.types import JsonObject
 from research_swarm.swarm.kpis import KPI_LABELS
+from research_swarm.swarm.records import JsonObject, MetricDefinition
+from research_swarm.swarm.report.panel_layout import PANEL_SCRIPT, PANEL_STYLE, csp_hash
 from research_swarm.swarm.report.plot import (
     MAX_OBSERVATIONS,
     PlotRun,

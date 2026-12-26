@@ -32,12 +32,11 @@ uv run --no-sync research report view --db .research/program.sqlite \
   --campaign program-normalization --output .research/program.html
 ~~~
 
-`uv run --no-sync research --help` lists 12 top-level commands. Including
-subcommands, there are 25 executable paths, including `swarm notify` and `swarm advise`.
+`uv run --no-sync research --help` lists 9 top-level commands. Including
+subcommands, there are 14 executable paths, including `swarm notify` and `swarm advise`.
 The campaign database has six tables for projects,
 campaigns, candidates, trials, attempts and events. A panel study keeps two
-tables in its own database. An optional reactive session also has a separate
-two-table journal. The optional watcher stores hourly digests and alerts in
+tables in its own database. The optional watcher stores hourly digests and alerts in
 `<campaign-db>.notifications.sqlite` and records its progress through failed attempts there.
 
 [Run a campaign](docs/run-a-campaign.md) · [Operator guide](docs/operator-guide.md) · [Campaign ops](docs/campaign-ops.md) · [Design](docs/design.md)
@@ -64,8 +63,6 @@ proposers can call local Ollama.
 | Write a campaign and interpret selection | [Run a campaign](docs/run-a-campaign.md) |
 | Inspect attempts, budgets and panel exposures | [Operator guide](docs/operator-guide.md) |
 | Extend a proposer, backend or evaluator | [Swarm design](docs/design.md) |
-| Adopt a manifest-based research project | [Project adoption](docs/project-adoption.md) · [Manifest](docs/project-manifests.md) · [Workload protocol](docs/workload-protocol.md) |
-| Configure a native training environment | [Engine profiles](docs/engines.md) · [MLX workload](docs/mlx-workload.md) |
 | Upload and retrieve local campaign artifacts | [Artifact storage](docs/r2.md) |
 | Read campaign snapshots, events and budgets | [HTTP API](docs/api.md) · [Qualification history](docs/implementation.md) |
 | Publish a release | [Release guide](docs/releasing.md) |

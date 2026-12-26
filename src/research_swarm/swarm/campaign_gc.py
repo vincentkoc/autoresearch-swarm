@@ -55,7 +55,7 @@ def _mounted(data: Path) -> bool:
         try:
             if os.path.samestat(identity, os.stat(target)):
                 return True
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, NotADirectoryError):
             continue
     return False
 

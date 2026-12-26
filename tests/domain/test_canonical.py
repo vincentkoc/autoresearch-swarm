@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from research_swarm.domain.canonical import (
+from research_swarm.swarm.canonical import (
     MAX_SAFE_INTEGER,
     canonical_bytes,
     record_digest,

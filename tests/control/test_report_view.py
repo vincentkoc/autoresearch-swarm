@@ -12,8 +12,8 @@ from typing import Any
 import pytest
 
 from research_swarm.cli import main
-from research_swarm.control.report_view import render_report_html
-from research_swarm.domain.canonical import canonical_bytes
+from research_swarm.swarm.canonical import canonical_bytes
+from research_swarm.swarm.report.view import render_report_html
 from tests.control.test_report_plot import METRIC, snapshot
 
 

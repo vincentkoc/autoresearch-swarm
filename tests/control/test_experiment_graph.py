@@ -9,12 +9,12 @@ from typing import Any
 
 import pytest
 
-from research_swarm.control.experiment_graph import (
+from research_swarm.swarm.graph import (
     MAX_GRAPH_NODES,
     ExperimentGraph,
     render_experiment_graph_html,
 )
-from research_swarm.control.report_plot import MAX_OBSERVATIONS
+from research_swarm.swarm.report.plot import MAX_OBSERVATIONS
 
 
 def dataset(count: int = 240) -> dict[str, Any]:
