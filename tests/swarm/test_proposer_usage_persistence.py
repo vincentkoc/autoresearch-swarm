@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import replace
@@ -10,10 +11,12 @@ from typing import Any
 
 import pytest
 
+from research_swarm.swarm.cli_ux import campaign_status, render_status, watch_campaign
 from research_swarm.swarm.db import SCHEMA_VERSION, connection, read_proposer_usage
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.loop import SwarmLoop
 from research_swarm.swarm.operators.providers import UsageTotals
+from research_swarm.swarm.report import CampaignReader, capture
 from research_swarm.swarm.store import SQLiteStore
 from research_swarm.swarm.worker import WorkerLoop
 
@@ -462,3 +465,146 @@ async def test_swarm_loop_falls_back_to_in_memory_usage_for_fake_store() -> None
     proposer = _ScriptedProposer([([Candidate(candidate_id="c1", operator="llm")], 42, 11)])
     summary = await SwarmLoop(spec, store, backend, worker, proposer=proposer).run()
     assert summary.proposer_usage == {"requests": 1, "input_tokens": 42, "output_tokens": 11}
+
+
+def test_budget_capture_status_and_watch_surface_persisted_proposer_usage(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "report.sqlite"
+    store = SQLiteStore(db_path)
+    store.create_campaign(
+        _spec(
+            campaign_id="surfaced",
+            max_cost=5.0,
+            price_per_hour=36.0,
+            price_per_million_input_tokens=1000.0,
+            price_per_million_output_tokens=2000.0,
+        )
+    )
+    t1, t2 = _trial(1, campaign_id="surfaced"), _trial(2, campaign_id="surfaced")
+    store.submit(t1)
+    store.submit(t2)
+    a1 = store.claim("surfaced", "w1")
+    assert a1 is not None
+    store.report(Result(attempt=a1, status="ok", metrics={"loss": 1.0}, cost=0.20))
+    store.select("surfaced", t1.trial_id, score=1.0)
+    a2 = store.claim("surfaced", "w1")
+    assert a2 is not None
+    store.report(Result(attempt=a2, status="ok", metrics={"loss": 0.5}, cost=0.30))
+    store.select("surfaced", t2.trial_id, score=0.5)
+
+    reader = CampaignReader(db_path)
+    # Zero proposer usage: no Proposer line in render_status, attempt costs unchanged.
+    status_zero = campaign_status(db_path, "surfaced")
+    assert status_zero["proposer_usage"] == {
+        "requests": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+    }
+    assert "Proposer:" not in render_status(status_zero)
+    budget_zero = reader.budget("surfaced")
+    assert budget_zero["measured_cost"] == pytest.approx(0.50)
+    assert budget_zero["total_cost"] == pytest.approx(0.50)
+    assert budget_zero["proposer_usage"] == status_zero["proposer_usage"]
+
+    # Record persisted proposer usage -> reflected in budget, capture, status, render_status, watch.
+    store.record_proposer_usage(
+        "surfaced", requests=2, input_tokens=200, output_tokens=50, cost=0.30
+    )
+    store.record_proposer_usage(
+        "surfaced", requests=1, input_tokens=100, output_tokens=25, cost=0.15
+    )
+    expected_usage = {
+        "requests": 3,
+        "input_tokens": 300,
+        "output_tokens": 75,
+        "cost": 0.45,
+    }
+
+    budget = reader.budget("surfaced")
+    snapshot = capture(db_path, "surfaced")
+    assert snapshot["meter"] == budget
+    assert snapshot["proposer_usage"] == expected_usage
+    assert budget["proposer_usage"] == expected_usage
+    assert budget["measured_cost"] == pytest.approx(0.95)
+    assert budget["total_cost"] == pytest.approx(0.95)
+    assert budget["missing_prices"] == []
+    # Cost efficiency KPI incorporates proposer cost: 0.95 * 0.01 / 0.50
+    assert snapshot["kpis"]["cost_per_0_01_improvement"]["value"] == pytest.approx(
+        0.95 * 0.01 / 0.5
+    )
+
+    status = campaign_status(db_path, "surfaced")
+    assert status["proposer_usage"] == expected_usage
+    rendered = render_status(status)
+    assert "Proposer: 3 reqs, 300 in / 75 out tokens ($0.4500)" in rendered
+
+    # Local watch renders the Proposer line.
+    local_buf = io.StringIO()
+    watch_data = watch_campaign(db_path, "surfaced", once=True, stream=local_buf)
+    assert watch_data["proposer_usage"] == expected_usage
+    assert "Proposer: 3 reqs, 300 in / 75 out tokens ($0.4500)" in local_buf.getvalue()
+
+    # Remote client watch also surfaces proposer_usage from snapshot/meter.
+    class _StubClient:
+        def campaigns(self, cursor: str | None = None, limit: int = 100) -> dict[str, Any]:
+            return reader.campaigns(cursor=cursor, limit=limit)
+
+        def snapshot(self, campaign_id: str) -> dict[str, Any]:
+            return reader.snapshot(campaign_id)
+
+        def trials(self, campaign_id: str) -> dict[str, Any]:
+            return reader.trials(campaign_id)
+
+    remote_buf = io.StringIO()
+    remote_data = watch_campaign(
+        None,
+        "surfaced",
+        client=_StubClient(),
+        once=True,
+        stream=remote_buf,  # type: ignore[arg-type]
+    )
+    assert remote_data["proposer_usage"] == expected_usage
+    assert "Proposer: 3 reqs, 300 in / 75 out tokens ($0.4500)" in remote_buf.getvalue()
+
+
+def test_budget_marks_missing_token_prices_for_unpriced_proposer_tokens_and_old_db(
+    tmp_path: Path,
+) -> None:
+    # Unpriced proposer tokens report missing_prices and total_cost=None.
+    db_path = tmp_path / "unpriced.sqlite"
+    store = SQLiteStore(db_path)
+    store.create_campaign(
+        _spec(
+            campaign_id="unpriced",
+            price_per_hour=36.0,
+            price_per_million_input_tokens=None,
+            price_per_million_output_tokens=None,
+        )
+    )
+    store.record_proposer_usage("unpriced", requests=1, input_tokens=500, output_tokens=0, cost=0.0)
+    budget = CampaignReader(db_path).budget("unpriced")
+    assert budget["proposer_usage"] == {
+        "requests": 1,
+        "input_tokens": 500,
+        "output_tokens": 0,
+        "cost": 0.0,
+    }
+    assert budget["missing_prices"] == ["price_per_million_input_tokens"]
+    assert budget["total_cost"] is None
+
+    # Pre-migration v1 DB opened read-only via CampaignReader & campaign_status works cleanly.
+    old_db = tmp_path / "legacy_v1.sqlite"
+    SQLiteStore(old_db).create_campaign(_spec(campaign_id="legacy"))
+    with sqlite3.connect(old_db) as db:
+        db.execute("ALTER TABLE swarm_events DROP COLUMN proposer_usage")
+    legacy_budget = CampaignReader(old_db).budget("legacy")
+    assert legacy_budget["proposer_usage"] == {
+        "requests": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+    }
+    legacy_status = campaign_status(old_db, "legacy")
+    assert legacy_status["proposer_usage"] == legacy_budget["proposer_usage"]

@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 from research_swarm.api.campaign import CandidateSubmission, submit_candidate
 from research_swarm.swarm import command as swarm_command
 from research_swarm.swarm.canonical import strict_json_loads
+from research_swarm.swarm.db import read_proposer_usage
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators.llm import (
     _HUNK_HEADER,
@@ -56,6 +57,12 @@ def _format_score(score: float) -> str:
     if score == 0.0 or abs(score) >= 1e-4:
         return f"{score:.4f}"
     return f"{score:.4e}"
+
+
+def _format_cost(cost: float) -> str:
+    if 0.0 < cost < 1e-4:
+        return f"${cost:.6f}"
+    return f"${cost:.4f}"
 
 
 def _clean_error(error: str | None) -> str | None:
@@ -284,6 +291,7 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
             ).fetchone()[0]
         )
 
+        proposer_usage = read_proposer_usage(db, resolved_id)
         results = _load_results(db, resolved_id)
         ranked = _ranked_population(spec, results)
 
@@ -387,6 +395,7 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
         "best": best_entry,
         "operators": ordered_operators,
         "leaderboard": leaderboard,
+        "proposer_usage": proposer_usage,
     }
 
 
@@ -402,6 +411,16 @@ def render_status(data: dict[str, Any]) -> str:
             f"queued={counts['queued']}, running={counts['running']})"
         ),
     ]
+
+    proposer_usage = data.get("proposer_usage")
+    if isinstance(proposer_usage, dict) and int(proposer_usage.get("requests", 0)) > 0:
+        reqs = int(proposer_usage["requests"])
+        in_tok = int(proposer_usage.get("input_tokens", 0))
+        out_tok = int(proposer_usage.get("output_tokens", 0))
+        cost = float(proposer_usage.get("cost", 0.0))
+        lines.append(
+            f"Proposer: {reqs} reqs, {in_tok} in / {out_tok} out tokens ({_format_cost(cost)})"
+        )
 
     best = data.get("selected") or data.get("best")
     label = "Selected" if data.get("selected") is not None else "Best"
@@ -917,11 +936,23 @@ def _watch_signature(data: dict[str, Any], revision: int) -> tuple[Any, ...]:
     counts = data["counts"]
     selected = data.get("selected")
     leaderboard = data.get("leaderboard", [])
+    proposer_usage = data.get("proposer_usage")
+    usage_sig = (
+        (
+            int(proposer_usage.get("requests", 0)),
+            int(proposer_usage.get("input_tokens", 0)),
+            int(proposer_usage.get("output_tokens", 0)),
+            float(proposer_usage.get("cost", 0.0)),
+        )
+        if isinstance(proposer_usage, dict)
+        else None
+    )
     return (
         revision,
         tuple((key, counts[key]) for key in sorted(counts)),
         (selected["candidate_id"], selected.get("score")) if selected is not None else None,
         tuple((row["candidate_id"], row["score"], row["replicates"]) for row in leaderboard),
+        usage_sig,
     )
 
 
@@ -1081,6 +1112,19 @@ def _client_watch_state(
             "has_diff": top["has_diff"],
         }
 
+    raw_proposer = snapshot.get("proposer_usage")
+    if not isinstance(raw_proposer, dict):
+        raw_proposer = meter.get("proposer_usage")
+    proposer_usage: dict[str, int | float] = (
+        {
+            "requests": int(raw_proposer.get("requests", 0)),
+            "input_tokens": int(raw_proposer.get("input_tokens", 0)),
+            "output_tokens": int(raw_proposer.get("output_tokens", 0)),
+            "cost": float(raw_proposer.get("cost", 0.0)),
+        }
+        if isinstance(raw_proposer, dict)
+        else {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cost": 0.0}
+    )
     data: dict[str, Any] = {
         "campaign_id": resolved_id,
         "metric": metric_name,
@@ -1099,6 +1143,7 @@ def _client_watch_state(
         "best": best_entry,
         "operators": ordered_operators,
         "leaderboard": leaderboard,
+        "proposer_usage": proposer_usage,
     }
     raw_rev = snapshot.get("campaign_revision")
     revision = int(raw_rev) if isinstance(raw_rev, int) else 0

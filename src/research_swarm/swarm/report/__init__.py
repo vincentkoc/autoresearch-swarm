@@ -8,10 +8,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from research_swarm.swarm.db import connection
+from research_swarm.swarm.db import connection, proposer_usage_totals
 from research_swarm.swarm.kpis import read_kpis
 from research_swarm.swarm.resources import PRICE_FIELDS
 
@@ -46,20 +47,33 @@ def _usage(db: sqlite3.Connection, campaign: str, spec: dict[str, Any]) -> dict[
            FROM attempts""",
         (campaign,),
     ).fetchone()
+    prop_reqs, prop_in, prop_out, prop_cost = proposer_usage_totals(db, campaign)
+    proposer_usage: dict[str, int | float] = {
+        "requests": prop_reqs,
+        "input_tokens": prop_in,
+        "output_tokens": prop_out,
+        "cost": float(prop_cost),
+    }
+    consumed_components = (
+        bool(usage[4]),
+        bool(usage[5]) or prop_in > 0,
+        bool(usage[6]) or prop_out > 0,
+    )
     # A positive standalone charge with no token counters is usable as supplied. For
     # unit-priced receipts, every consumed component needs a rate, including slot time.
     missing = [
         field
-        for field, consumed in zip(PRICE_FIELDS, usage[4:], strict=True)
+        for field, consumed in zip(PRICE_FIELDS, consumed_components, strict=True)
         if consumed
         and (spec.get(field) is None or ("price_schema" not in spec and spec[field] == 0))
     ]
+    measured_cost = float(Decimal(str(usage[0])) + prop_cost)
     trial_count = db.execute(
         "SELECT COUNT(*) FROM swarm_trials WHERE campaign_id=?", (campaign,)
     ).fetchone()[0]
     return {
-        "measured_cost": usage[0],
-        "total_cost": None if missing else usage[0],
+        "measured_cost": measured_cost,
+        "total_cost": None if missing else measured_cost,
         "missing_prices": missing,
         "pending_estimate": usage[1],
         "max_cost": spec.get("max_cost"),
@@ -69,6 +83,7 @@ def _usage(db: sqlite3.Connection, campaign: str, spec: dict[str, Any]) -> dict[
         "finished_attempts": usage[3],
         "max_hours": spec.get("max_hours"),
         "cost_unit": "campaign currency",
+        "proposer_usage": proposer_usage,
     }
 
 
@@ -242,6 +257,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         "recorded_selection": selection,
         "selection_history": history,
         "meter": meter,
+        "proposer_usage": meter["proposer_usage"],
         "kpis": kpis,
     }
 
