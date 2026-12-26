@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Direct-default evaluation, end-of-search confirmation, and signed bandit accounting**:
+  Changed `CampaignSpec.evaluation_mode` default to `"auto"` (resolving to `"direct"`
+  when no `panel_policy` is declared and `"calibrated"` when panels are configured) so
+  campaigns run out of the box without mandatory pre-search calibration. Added
+  `confirm_policy: "end" | "every"` (default `"end"`) to avoid burning selection and
+  confirmation panel looks on every intermediate incumbent during search. Fixed
+  `OperatorBandit` pull accounting (unaccepted/duplicate asks do not inflate pulls) and
+  signed gain tracking so regressing operators are downweighted, and exposed
+  `finite-factorial` explicitly in `SearchOptions.operators`.
+
 - **Real patchable code-optimization benchmark & docs refresh**: Added
   `benchmarks/code_opt_target.py`, `benchmarks/code_opt.py` (supporting both
   one-shot `LocalBackend` and persistent JSONL `WarmBackend --warm`), and
