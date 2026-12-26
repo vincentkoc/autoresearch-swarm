@@ -1,10 +1,12 @@
 """Factories for the swarm run command's proposer and selection_policy hooks."""
 
+from __future__ import annotations
+
 import random
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from research_swarm.swarm.interfaces import CampaignSpec, Operator
 from research_swarm.swarm.operators import (
@@ -25,24 +27,28 @@ from research_swarm.swarm.operators.params import Scalar
 from research_swarm.swarm.operators.portfolio import ReplicatedSelection, SearchPortfolio
 from research_swarm.swarm.operators.providers import JsonMode, ProviderName
 
+OperatorName = Literal[
+    "param-mutate",
+    "finite-factorial",
+    "param-random-mutate",
+    "optuna",
+    "crossover",
+    "ensemble-add",
+    "new-seed",
+    "llm-text-rewrite",
+    "llm-code-diff",
+    "llm-choice-rewrite",
+]
+
+
+def _default_operators() -> list[OperatorName]:
+    return ["param-mutate", "crossover"]
+
 
 class SearchOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
     space: dict[str, Range | list[Scalar]] = Field(default_factory=dict)
-    operators: list[
-        Literal[
-            "param-mutate",
-            "finite-factorial",
-            "param-random-mutate",
-            "optuna",
-            "crossover",
-            "ensemble-add",
-            "new-seed",
-            "llm-text-rewrite",
-            "llm-code-diff",
-            "llm-choice-rewrite",
-        ]
-    ] = ["param-mutate", "crossover"]
+    operators: list[OperatorName] = Field(default_factory=_default_operators)
     fidelities: list[float] | None = None
     reduction: int = Field(default=3, ge=2)
     family_cap: int = Field(default=2, ge=1)
@@ -67,6 +73,29 @@ class SearchOptions(BaseModel):
     repo_dir: str | None = None
     source: str | None = None
     revision: str | None = None
+
+    @model_validator(mode="after")
+    def _infer_default_operators(self) -> SearchOptions:
+        if "operators" in self.model_fields_set:
+            return self
+        if self.path or self.paths:
+            self.operators = ["llm-code-diff"]
+            return self
+        has_llm_config = (
+            "provider" in self.model_fields_set
+            or self.model is not None
+            or self.agent_command is not None
+        )
+        if has_llm_config and self.objective:
+            is_string_only_space = bool(self.space) and all(
+                isinstance(domain, list)
+                and bool(domain)
+                and all(isinstance(v, str) for v in domain)
+                for domain in self.space.values()
+            )
+            self.operators = ["llm-choice-rewrite" if is_string_only_space else "llm-text-rewrite"]
+            return self
+        return self
 
     def selection(self, spec: CampaignSpec) -> ReplicatedSelection:
         return ReplicatedSelection(
