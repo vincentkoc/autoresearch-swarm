@@ -169,6 +169,7 @@ class SearchOptions(BaseModel):
     descriptors: list[str] = Field(default_factory=list)
     islands: int = Field(default=1, ge=1)
     migration_interval: int = Field(default=10, ge=1)
+    novelty_threshold: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     min_replicates: int = Field(default=2, ge=2)
     seed_std: float = Field(default=0.0, ge=0)
     threshold: float = Field(default=1.96, ge=0)
@@ -388,6 +389,7 @@ class SearchOptions(BaseModel):
             descriptors=self.descriptors,
             islands=self.islands,
             migration_interval=self.migration_interval,
+            novelty_threshold=self.novelty_threshold,
         )
 
 

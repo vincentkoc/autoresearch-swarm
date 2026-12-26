@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from research_swarm.swarm.archive import ArchiveRecord, complementary_pair
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result
 from research_swarm.swarm.loop import candidate_key
+from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.params import child
 from research_swarm.swarm.operators.providers import (
     Anthropic as Anthropic,
@@ -425,6 +426,8 @@ class TextRewrite:
         concurrency: int = 4,
         max_edit_retries: int = 1,
         top_k_memory: int = 5,
+        novelty_threshold: float | None = None,
+        novelty_filter: NoveltyFilter | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be positive")
@@ -437,6 +440,11 @@ class TextRewrite:
         self.concurrency = concurrency
         self.max_edit_retries = max_edit_retries
         self.top_k_memory = top_k_memory
+        self.novelty_filter: NoveltyFilter | None = (
+            novelty_filter
+            if novelty_filter is not None
+            else (NoveltyFilter(novelty_threshold) if novelty_threshold is not None else None)
+        )
         self._slots = threading.BoundedSemaphore(concurrency)
         self._lock = threading.Lock()
         self._sequence = 0
@@ -468,6 +476,23 @@ class TextRewrite:
         with self._lock:
             history = self._rejected_edits.setdefault(campaign_id, deque(maxlen=6))
             history.append({"operator": self.name, "error": error_message})
+
+    def _register_novelty(self, candidate: Candidate) -> None:
+        if self.novelty_filter is not None:
+            self.novelty_filter.register(candidate)
+
+    def _check_novelty(
+        self, candidate: Candidate, *, files: Mapping[str, str] | None = None
+    ) -> None:
+        if self.novelty_filter is None:
+            return
+        novel, sim, closest_id = self.novelty_filter.check_and_register(candidate, files=files)
+        if not novel:
+            raise _RejectedEdit(
+                f"candidate is structurally too similar to {closest_id!r} "
+                f"(similarity={sim:.3f} >= threshold={self.novelty_filter.threshold:.3f}); "
+                "propose a meaningfully different approach"
+            )
 
     def tell(self, result: Result) -> None:
         trial = result.attempt.trial
@@ -549,6 +574,7 @@ class TextRewrite:
                     fidelities: dict[float, dict[int, dict[str, float]]] = rec["fidelities"]
                     seeds = fidelities.setdefault(trial.fidelity, {})
                     seeds.setdefault(trial.seed, finite_metrics)
+        self._register_novelty(candidate)
 
     def _recipe_score(
         self, spec: CampaignSpec, rec: Mapping[str, Any]
@@ -611,6 +637,7 @@ class TextRewrite:
         if parsed.content == parent.text:
             return None
         proposed = child(parent, self.name, text=parsed.content, diff=None)
+        self._check_novelty(proposed)
         self._remember_rationale(proposed.candidate_id, parsed.rationale)
         return proposed
 
@@ -731,8 +758,8 @@ class TextRewrite:
                     "previous_error": error_message,
                     "retry_instruction": (
                         "Your previous proposal was rejected with previous_error. "
-                        "Fix the JSON schema, exact substring match, allowed path, or Python "
-                        "syntax and return a valid proposal."
+                        "Fix the JSON schema, exact substring match, allowed path, Python "
+                        "syntax, or structural novelty and return a valid, distinct proposal."
                     ),
                 }
         return None
@@ -839,6 +866,8 @@ class TextRewrite:
             raise ValueError("proposal timeout must be finite and positive")
         if k <= 0 or not parents:
             return []
+        for parent in parents:
+            self._register_novelty(parent)
         end = asyncio.get_running_loop().time() + timeout
         unique_parents: list[Candidate] = []
         seen_parent_keys: set[str] = set()
@@ -932,6 +961,8 @@ class CodeDiff(TextRewrite):
         concurrency: int = 4,
         max_edit_retries: int = 1,
         top_k_memory: int = 5,
+        novelty_threshold: float | None = None,
+        novelty_filter: NoveltyFilter | None = None,
     ) -> None:
         super().__init__(
             generate,
@@ -939,6 +970,7 @@ class CodeDiff(TextRewrite):
             concurrency=concurrency,
             max_edit_retries=max_edit_retries,
             top_k_memory=top_k_memory,
+            novelty_filter=novelty_filter,
         )
         if path is not None and paths is not None:
             raise ValueError("specify either path or paths, not both")
@@ -979,6 +1011,8 @@ class CodeDiff(TextRewrite):
         self.path = self.paths[0]
         self.source = self.base_files[self.path]
         self.revision = resolved_revision
+        if self.novelty_filter is None and novelty_threshold is not None:
+            self.novelty_filter = NoveltyFilter(novelty_threshold, base_files=self.base_files)
         self._multi_file = len(self.paths) > 1
         if self._multi_file:
             self.schema = MultiFileEdit.model_json_schema()
@@ -996,6 +1030,16 @@ class CodeDiff(TextRewrite):
             return _apply_unified_diff(self.base_files, parent.diff)
         return dict(self.base_files)
 
+    def _register_novelty(self, candidate: Candidate) -> None:
+        if self.novelty_filter is None:
+            return
+        files: dict[str, str] | None = None
+        try:
+            files = self._current_files(candidate)
+        except _RejectedEdit:
+            files = None
+        self.novelty_filter.register(candidate, files=files)
+
     def _source(self, parent: Candidate) -> dict[str, Any]:
         current = self._current_files(parent)
         if self._multi_file:
@@ -1012,7 +1056,9 @@ class CodeDiff(TextRewrite):
             "previous_diff": parent.diff,
         }
 
-    def _apply_edit(self, parent: Candidate, raw: str) -> tuple[str, str] | None:
+    def _apply_edit_with_files(
+        self, parent: Candidate, raw: str
+    ) -> tuple[str, str, dict[str, str]] | None:
         current = self._current_files(parent)
         edits: list[tuple[str, str, str]]
         rationale: str
@@ -1071,16 +1117,24 @@ class CodeDiff(TextRewrite):
         diff = "".join(chunks)
         if not diff:
             return None
+        return diff, rationale, updated
+
+    def _apply_edit(self, parent: Candidate, raw: str) -> tuple[str, str] | None:
+        applied = self._apply_edit_with_files(parent, raw)
+        if applied is None:
+            return None
+        diff, rationale, _ = applied
         return diff, rationale
 
     def _edit(self, parent: Candidate, raw: str) -> Candidate | None:
-        applied = self._apply_edit(parent, raw)
+        applied = self._apply_edit_with_files(parent, raw)
         if applied is None:
             return None
-        diff, rationale = applied
+        diff, rationale, updated = applied
         if diff == parent.diff:
             return None
         proposed = child(parent, self.name, diff=diff, text=None, source_revision=self.revision)
+        self._check_novelty(proposed, files=updated)
         self._remember_rationale(proposed.candidate_id, rationale)
         return proposed
 
@@ -1109,6 +1163,8 @@ class CodeCrossover(CodeDiff):
         concurrency: int = 4,
         max_edit_retries: int = 1,
         top_k_memory: int = 5,
+        novelty_threshold: float | None = None,
+        novelty_filter: NoveltyFilter | None = None,
     ) -> None:
         super().__init__(
             generate,
@@ -1121,6 +1177,8 @@ class CodeCrossover(CodeDiff):
             concurrency=concurrency,
             max_edit_retries=max_edit_retries,
             top_k_memory=top_k_memory,
+            novelty_threshold=novelty_threshold,
+            novelty_filter=novelty_filter,
         )
         if self._multi_file:
             self.instruction = (
@@ -1243,10 +1301,10 @@ class CodeCrossover(CodeDiff):
         return summary
 
     def _edit_pair(self, parent_a: Candidate, parent_b: Candidate, raw: str) -> Candidate | None:
-        applied = self._apply_edit(parent_a, raw)
+        applied = self._apply_edit_with_files(parent_a, raw)
         if applied is None:
             return None
-        diff, rationale = applied
+        diff, rationale, updated = applied
         if diff == parent_a.diff or diff == parent_b.diff:
             return None
         proposed = child(
@@ -1257,6 +1315,7 @@ class CodeCrossover(CodeDiff):
             text=None,
             source_revision=self.revision,
         )
+        self._check_novelty(proposed, files=updated)
         self._remember_rationale(proposed.candidate_id, rationale)
         return proposed
 
@@ -1345,7 +1404,8 @@ class CodeCrossover(CodeDiff):
                     "retry_instruction": (
                         "Your previous synthesis proposal was rejected with previous_error. "
                         "Fix the JSON schema, exact substring match against parent_a's current "
-                        "file(s), allowed path, or Python syntax and return a valid proposal."
+                        "file(s), allowed path, Python syntax, or structural novelty and return a "
+                        "valid, distinct proposal."
                     ),
                 }
         return None
@@ -1414,6 +1474,8 @@ class CodeCrossover(CodeDiff):
             raise ValueError("proposal timeout must be finite and positive")
         if k <= 0 or len(parents) < 2:
             return []
+        for parent in parents:
+            self._register_novelty(parent)
         pairs = self._pairs_for_spec(spec, parents)
         if not pairs:
             return []

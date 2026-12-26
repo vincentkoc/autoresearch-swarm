@@ -8,7 +8,13 @@ from dataclasses import replace
 from typing import Any
 
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
-from research_swarm.swarm.operators import CodeCrossover, CodeDiff, ParamMutation
+from research_swarm.swarm.operators import (
+    CodeCrossover,
+    CodeDiff,
+    NoveltyFilter,
+    ParamMutation,
+    TextRewrite,
+)
 from research_swarm.swarm.operators.config import SearchOptions
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 
@@ -418,3 +424,117 @@ def test_search_options_wires_parent_selection_modes() -> None:
     assert portfolio.migration_interval == 5
     assert portfolio.map_elites is not None
     assert portfolio.map_elites.num_islands == 3
+
+
+def test_novelty_filter_ast_equivalence_and_token_fallback() -> None:
+    flt = NoveltyFilter(threshold=0.95)
+    c1 = Candidate(candidate_id="c1", text="def solve(x):\n    return x + 2\n")
+    c2 = Candidate(
+        candidate_id="c2",
+        text="# formatting and comment noise\ndef solve( x ):\n\n    return (x + 2)  # noop\n",
+    )
+    c3 = Candidate(candidate_id="c3", text="def solve(x):\n    return x * 3 - 1\n")
+
+    assert flt.similarity(c1, c2) == 1.0
+    assert flt.similarity(c1, c3) < 0.8
+
+    assert flt.is_novel(c1) == (True, 0.0, None)
+    flt.register(c1)
+    novel_c2, sim_c2, closest_c2 = flt.is_novel(c2)
+    assert novel_c2 is False
+    assert sim_c2 == 1.0
+    assert closest_c2 == "c1"
+
+    novel_c3, sim_c3, closest_c3 = flt.is_novel(c3)
+    assert novel_c3 is True
+    assert sim_c3 < 0.95
+    assert closest_c3 == "c1"
+
+    # Non-Python prose fallback via token 3-grams.
+    prose_flt = NoveltyFilter(threshold=0.9)
+    p1 = Candidate(candidate_id="p1", text="alpha beta gamma delta epsilon zeta")
+    p2 = Candidate(candidate_id="p2", text="alpha   beta\ngamma delta   epsilon zeta")
+    p3 = Candidate(candidate_id="p3", text="completely different wording about sorting trees")
+    prose_flt.register(p1)
+    assert prose_flt.is_novel(p2)[0] is False
+    assert prose_flt.is_novel(p3)[0] is True
+
+
+async def test_code_diff_novelty_rejects_ast_equivalent_and_retries() -> None:
+    base_src = (
+        "def helper(a):\n    return a * a\n\ndef solve(x):\n    y = helper(x)\n    return y + 1\n"
+    )
+    spec = _spec(direction="maximize")
+    prompts: list[dict[str, Any]] = []
+    calls = 0
+
+    async def gen(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        nonlocal calls
+        calls += 1
+        prompts.append(json.loads(prompt))
+        if calls == 1:
+            # AST-equivalent reformat of existing candidate c1 (adds comment + parens only).
+            return json.dumps(
+                {
+                    "before": "return y + 1",
+                    "after": "# reformatted duplicate\n    return (y + 2)",
+                    "rationale": "add comment",
+                }
+            )
+        # Retry returns a genuinely distinct semantic edit.
+        return json.dumps(
+            {
+                "before": "return y + 1",
+                "after": "return y * 3 + 5",
+                "rationale": "use cubic scaling",
+            }
+        )
+
+    op = CodeDiff(
+        gen,
+        "maximize score",
+        path="m.py",
+        source=base_src,
+        revision="r1",
+        max_edit_retries=1,
+        novelty_threshold=0.95,
+    )
+    root = Candidate(candidate_id="root", family="f0", source_revision="r1")
+    existing = Candidate(
+        candidate_id="c1",
+        family="f1",
+        parents=("root",),
+        diff=(
+            "--- a/m.py\n+++ b/m.py\n@@ -4,3 +4,3 @@\n"
+            " def solve(x):\n     y = helper(x)\n-    return y + 1\n+    return y + 2\n"
+        ),
+        source_revision="r1",
+    )
+    op.tell(_obs(spec, existing, 0.7))
+
+    proposals = await op.propose(spec, [root], 1)
+    assert len(proposals) == 1
+    assert calls == 2
+    assert "previous_error" in prompts[1]
+    assert "c1" in prompts[1]["previous_error"]
+    assert "similarity=" in prompts[1]["previous_error"]
+    assert proposals[0].diff is not None
+    assert "return y * 3 + 5" in proposals[0].diff
+
+
+async def test_portfolio_and_search_options_wire_novelty_threshold() -> None:
+    spec = _spec(direction="maximize")
+    opts = SearchOptions.model_validate(
+        {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "objective": "improve prompt",
+            "novelty_threshold": 0.92,
+        }
+    )
+    portfolio = opts.build(spec)
+    assert portfolio.novelty_threshold == 0.92
+    text_op = portfolio.operators["llm-text-rewrite"]
+    assert isinstance(text_op, TextRewrite)
+    assert text_op.novelty_filter is not None
+    assert text_op.novelty_filter.threshold == 0.92

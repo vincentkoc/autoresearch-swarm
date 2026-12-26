@@ -30,7 +30,8 @@ from research_swarm.swarm.operators.bandit import (
     proposal_result,
     start_proposal,
 )
-from research_swarm.swarm.operators.llm import CodeCrossover, TextRewrite
+from research_swarm.swarm.operators.llm import CodeCrossover, CodeDiff, TextRewrite
+from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.params import child
 from research_swarm.swarm.operators.providers import UsageTotals
 from research_swarm.swarm.population import Ranked
@@ -204,6 +205,7 @@ class SearchPortfolio:
         descriptors: Sequence[str] = (),
         islands: int = 1,
         migration_interval: int = 10,
+        novelty_threshold: float | None = None,
     ) -> None:
         self.spec = spec
         self.operators = dict(operators)
@@ -230,7 +232,12 @@ class SearchPortfolio:
         descriptor_axes = tuple(descriptors)
         if len(descriptor_axes) > 2:
             raise ValueError("descriptors supports at most 2 behavioral axes")
+        if novelty_threshold is not None and (
+            not math.isfinite(novelty_threshold) or not 0.0 <= novelty_threshold <= 1.0
+        ):
+            raise ValueError("novelty_threshold must be finite and between 0 and 1")
         self.family_trial_limit = family_trial_limit
+        self.novelty_threshold = float(novelty_threshold) if novelty_threshold is not None else None
         self.parent_selection: ParentSelectionMode = parent_selection
         self.cmp_weight = float(cmp_weight)
         self.pareto_metrics: tuple[str, ...] = tuple(pareto_metrics)
@@ -268,6 +275,21 @@ class SearchPortfolio:
         self._arm_jobs: dict[ProposalJob, str] = {}
         self._failed: set[tuple[str, int, float]] = set()
         self._handled_failures: set[str] = set()
+        if self.novelty_threshold is not None:
+            shared_text_filter = NoveltyFilter(self.novelty_threshold)
+            code_filters: dict[tuple[tuple[str, str], ...], NoveltyFilter] = {}
+            for op in self.operators.values():
+                if not isinstance(op, TextRewrite) or op.novelty_filter is not None:
+                    continue
+                if isinstance(op, CodeDiff):
+                    key = tuple(sorted(op.base_files.items()))
+                    flt = code_filters.get(key)
+                    if flt is None:
+                        flt = NoveltyFilter(self.novelty_threshold, base_files=op.base_files)
+                        code_filters[key] = flt
+                    op.novelty_filter = flt
+                else:
+                    op.novelty_filter = shared_text_filter
 
     def proposer_usage(self) -> dict[str, int]:
         totals = UsageTotals()
