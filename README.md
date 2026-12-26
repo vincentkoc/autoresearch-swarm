@@ -26,18 +26,29 @@ This applies cumulative unified diffs against `benchmarks/code_opt_target.py`
 in generation 2) and selects `indexed-query`. Re-run the same command to resume
 cleanly without repeating finished trials.
 
-Then inspect the leaderboard, review the winning unified diff, and preview or
-apply it straight onto your working tree:
+Then inspect or monitor the leaderboard live, review the winning unified diff,
+and preview or apply it straight onto your working tree:
 
 ~~~sh
 # Campaign progress, operator breakdown, and top-5 leaderboard (add --json for scripts)
 uv run --no-sync research status --db .research/code_opt.sqlite
+
+# Live terminal monitor (works with --db or --controller + --token-file; add --once for a snapshot)
+uv run --no-sync research watch --db .research/code_opt.sqlite --once
 
 # Raw unified diff of the winning candidate (pipeable to git apply)
 uv run --no-sync research diff --db .research/code_opt.sqlite
 
 # Validate and preview the patch without modifying files (drop --dry-run to apply)
 uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
+~~~
+
+Scaffold a new campaign YAML in seconds with `research new` (`code`, `script`,
+or `params` templates):
+
+~~~sh
+uv run --no-sync research new exp.yaml --template code --target app.py \
+  --command "python eval.py" --metric score
 ~~~
 
 Override concurrency, trial budget, warm workers, or model settings on the fly
@@ -62,13 +73,13 @@ uv run --no-sync research report view --db .research/program.sqlite \
 
 ## Capabilities
 
-- **Dead-simple CLI workflow & SQLite queue**: `research run`, `research status`,
-  `research diff`, `research apply`, and `research submit` cover the full
-  optimize-inspect-apply loop alongside `swarm {run,worker,advise}`, `init`,
-  `serve`, `mcp`, `report {plot,view}`, `budget`, `events`, and
-  `artifact {upload,download}`. Every campaign lives in a portable six-table
-  SQLite database (`projects`, `campaigns`, `candidates`, `trials`,
-  `attempts`, `events`).
+- **Dead-simple CLI workflow & SQLite queue**: `research new`, `research run`,
+  `research status`, `research watch`, `research diff`, `research apply`, and
+  `research submit` cover the full scaffold-optimize-monitor-apply loop alongside
+  `swarm {run,worker,advise}`, `init`, `serve`, `mcp`, `report {plot,view}`,
+  `budget`, `events`, and `artifact {upload,download}`. Every campaign lives in
+  a portable six-table SQLite database (`projects`, `campaigns`, `candidates`,
+  `trials`, `attempts`, `events`).
 - **Pluggable LLM and coding-agent proposers**: `options.search` and
   `research swarm advise` work with `ollama` (local or remote `host` /
   `OLLAMA_HOST`), `openai` (OpenAI or any OpenAI-compatible endpoint such as
@@ -82,12 +93,14 @@ uv run --no-sync research report view --db .research/program.sqlite \
   (or pass `--warm`) to reuse persistent JSONL worker processes across trials
   with zero cold-start overhead, or fan out across dedicated hosts over plain
   OpenSSH via `SSHPoolBackend`.
-- **Write-capable HTTP API, MCP server, and multi-worker pools**: `research serve`
-  exposes campaign reads, trial listings (`GET /v1/campaigns/{id}/trials`),
-  candidate submission (`POST /v1/campaigns/{id}/candidates`), and wildcard
-  multi-worker HTTP pools. `research mcp` exposes the matching stdio tools
-  (including `research_trials` and `research_submit_candidate`) for coding
-  agents.
+- **Write-capable HTTP API, live Web UI, MCP server, and multi-worker pools**:
+  `research serve` exposes campaign reads, trial listings
+  (`GET /v1/campaigns/{id}/trials`), candidate submission
+  (`POST /v1/campaigns/{id}/candidates`), wildcard multi-worker HTTP pools, and a
+  zero-CDN campaign browser with an optional 3-second auto-refresh toggle and a
+  collapsed candidate submission drawer. `research mcp` exposes the matching
+  stdio tools (including `research_trials` and `research_submit_candidate`) for
+  coding agents.
 
 [Run a campaign](docs/run-a-campaign.md) · [Operator guide](docs/operator-guide.md) · [Design](docs/design.md)
 

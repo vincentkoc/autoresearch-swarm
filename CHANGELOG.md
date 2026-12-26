@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Campaign scaffolder, live terminal watch, and interactive Web UI controls**:
+  Added `research new <path>` (`scaffold_campaign_yaml`) supporting `code`,
+  `script`, and `params` templates with overwrite protection (`--force`),
+  `research watch [campaign]` (`watch_campaign`) for live terminal status
+  monitoring against both local SQLite (`--db`) and authenticated HTTP
+  controllers (`--controller` + `--token-file`, with `--interval` and `--once`),
+  and two zero-CDN, CSP-locked controls in the `research serve` campaign browser:
+  a 3-second auto-refresh toggle (polling `/snapshot` and `/trials`, pausing
+  automatically when hidden) and a collapsed candidate submission drawer posting
+  directly to `POST /v1/campaigns/{id}/candidates`.
+
 - **Zero-ceremony runner (`apply_diff`, `metric_regex`, `search:` shorthand, live queue mode)**:
   Added `apply_diff: true` to automatically patch `candidate.diff` inside an isolated
   trial workspace copy, `metric_regex` to parse objective metrics directly from unmodified
