@@ -1,72 +1,93 @@
 # Autoresearch Swarm
 
-Run a bounded search over prompts, code patches or training recipes. A Python
-coordinator fills worker slots, records each attempt in SQLite and selects
-candidates using the campaign's metric. A panel policy measures whether a
-search improvement holds on independent examples.
+Run bounded parallel optimization over code patches, prompts, or training recipes.
+A local-first Python coordinator fills worker slots, persists every candidate and
+attempt in SQLite, selects winners on your metric, and lets you inspect and apply
+the winning diff directly from the CLI. Optional panel policies verify that search
+gains hold on independent held-out examples.
 
 Inspired by [Andrej Karpathy's autoresearch](https://github.com/karpathy/autoresearch).
-The implementation is original and MIT-licensed.
+Original MIT-licensed implementation.
 
 ## Five-minute CPU quickstart
 
-From the root of a source checkout on Linux or macOS, use uv and Python 3.11
-or newer. This example scores three text-normalization programs on local CPU
-workers. It uses the base dependencies and needs no model download or API key.
+From a source checkout on Linux or macOS (Python 3.11+ and `uv`), run the
+patchable code-optimization benchmark with persistent warm workers
+(`WarmBackend`). It uses only base dependencies and requires no model download
+or API key.
 
 ~~~sh
 uv sync --locked --no-dev
-uv run --no-sync python -m research_swarm swarm run benchmarks/program.yaml --db .research/program.sqlite
-~~~
-
-The JSON summary should show `trials: 3`, `attempts: 3` and `failed: 0`.
-Look under `selected.result.attempt.trial.candidate.candidate_id` for
-`normalized`, the program that passes every search case. Run the same command
-again to resume. The winner and attempt count stay the same.
-
-To run the real patchable code-optimization benchmark with persistent warm
-workers (`WarmBackend`), execute:
-
-~~~sh
-uv run --no-sync research swarm run benchmarks/code_opt.yaml --db .research/code_opt.sqlite
+uv run --no-sync research run benchmarks/code_opt.yaml --db .research/code_opt.sqlite
 ~~~
 
 This applies cumulative unified diffs against `benchmarks/code_opt_target.py`
 (fixing correctness edge cases in generation 1 and eliminating quadratic loops
-in generation 2) and selects `indexed-query`.
+in generation 2) and selects `indexed-query`. Re-run the same command to resume
+cleanly without repeating finished trials.
 
-To inspect scores and selection history in a browser, export the campaign to a
-new HTML file:
+Then inspect the leaderboard, review the winning unified diff, and preview or
+apply it straight onto your working tree:
 
 ~~~sh
+# Campaign progress, operator breakdown, and top-5 leaderboard (add --json for scripts)
+uv run --no-sync research status --db .research/code_opt.sqlite
+
+# Raw unified diff of the winning candidate (pipeable to git apply)
+uv run --no-sync research diff --db .research/code_opt.sqlite
+
+# Validate and preview the patch without modifying files (drop --dry-run to apply)
+uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
+~~~
+
+Override concurrency, trial budget, warm workers, or model settings on the fly
+without editing YAML, or inject candidates directly from scripts and agents:
+
+~~~sh
+uv run --no-sync research run benchmarks/code_opt.yaml --db .research/code_opt.sqlite \
+  --workers 2 --trials 6 --warm --quiet
+
+uv run --no-sync research submit code-opt-log-query --db .research/code_opt.sqlite \
+  --id hand-tuned --diff my_patch.diff --operator manual
+~~~
+
+To try the panel-calibrated program normalization benchmark and export an
+interactive HTML report:
+
+~~~sh
+uv run --no-sync research run benchmarks/program.yaml --db .research/program.sqlite
 uv run --no-sync research report view --db .research/program.sqlite \
   --campaign program-normalization --output .research/program.html
 ~~~
 
 ## Capabilities
 
-- **Focused CLI and SQLite queue**: `uv run --no-sync research --help` exposes
-  8 top-level commands across 12 executable paths (`swarm {run,worker,advise}`,
-  `init`, `serve`, `mcp`, `report {plot,view}`, `budget`,
-  `events`, `artifact {upload,download}`). The campaign database keeps six
-  tables (`projects`, `campaigns`, `candidates`, `trials`, `attempts`,
-  `events`); panel studies keep two tables in their sidecar database.
+- **Dead-simple CLI workflow & SQLite queue**: `research run`, `research status`,
+  `research diff`, `research apply`, and `research submit` cover the full
+  optimize-inspect-apply loop alongside `swarm {run,worker,advise}`, `init`,
+  `serve`, `mcp`, `report {plot,view}`, `budget`, `events`, and
+  `artifact {upload,download}`. Every campaign lives in a portable six-table
+  SQLite database (`projects`, `campaigns`, `candidates`, `trials`,
+  `attempts`, `events`).
 - **Pluggable LLM and coding-agent proposers**: `options.search` and
-  `research swarm advise` support `ollama` (local or remote `host`/`OLLAMA_HOST`),
-  `openai` (OpenAI or any OpenAI-compatible server), `anthropic`, and `agent`
-  (external CLI agents such as `claude` or `codex`).
+  `research swarm advise` work with `ollama` (local or remote `host` /
+  `OLLAMA_HOST`), `openai` (OpenAI or any OpenAI-compatible endpoint such as
+  vLLM, OpenRouter, or LiteLLM), `anthropic`, and `agent` (external CLI coding
+  agents such as `claude` or `codex`).
 - **Cumulative multi-generation and multi-file code diffs**: `llm-code-diff`
   reads target files directly from `repo_dir`/`task_dir` via `path` or `paths`
-  (no inline source in YAML), reconstructs each parent's patched state, and
-  emits cumulative unified diffs against the pinned base revision.
-- **Persistent warm workers and plain SSH pools**: Set `options.backend.warm: true`
-  to reuse persistent JSONL worker processes across trials with zero cold-start
-  overhead, or dispatch to dedicated hosts over OpenSSH via `SSHPoolBackend`.
-- **Write-capable HTTP API, MCP tools and worker pools**: `research serve`
-  serves campaign reads, trial listings (`GET /v1/campaigns/{id}/trials`),
-  candidate submission (`POST /v1/campaigns/{id}/candidates`), and multi-worker
-  HTTP pools (optional `--worker-id`). `research mcp` exposes the matching
-  stdio tools, including `research_trials` and `research_submit_candidate`.
+  (no inline source in YAML), reconstructs each parent's patched state, and emits
+  cumulative unified diffs against the pinned base revision.
+- **Persistent warm workers and plain SSH pools**: Enable `options.backend.warm: true`
+  (or pass `--warm`) to reuse persistent JSONL worker processes across trials
+  with zero cold-start overhead, or fan out across dedicated hosts over plain
+  OpenSSH via `SSHPoolBackend`.
+- **Write-capable HTTP API, MCP server, and multi-worker pools**: `research serve`
+  exposes campaign reads, trial listings (`GET /v1/campaigns/{id}/trials`),
+  candidate submission (`POST /v1/campaigns/{id}/candidates`), and wildcard
+  multi-worker HTTP pools. `research mcp` exposes the matching stdio tools
+  (including `research_trials` and `research_submit_candidate`) for coding
+  agents.
 
 [Run a campaign](docs/run-a-campaign.md) · [Operator guide](docs/operator-guide.md) · [Design](docs/design.md)
 

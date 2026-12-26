@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Ergonomic top-level CLI workflow (`run`, `status`, `diff`, `apply`, `submit`)**:
+  Added top-level `research run <spec>` (with non-mutating `--workers`, `--trials`,
+  `--provider`, `--model`, `--warm`, and `--quiet` overrides), `research status`
+  (auto-selecting single-campaign databases, rendering counts, operator breakdown,
+  and top-5 leaderboard, with `--json` output), `research diff` (raw winning or
+  specified candidate unified diff), `research apply` (safe, atomic relative-path
+  patching with `--dry-run` and traversal protection), `research submit` (CLI
+  candidate submission with `--params`, `--diff`, and `--text`), `--quiet` on
+  `research swarm run`, and `format_trial_progress` helpers in `swarm.cli_ux`.
+
 - **Direct-default evaluation, end-of-search confirmation, and signed bandit accounting**:
   Changed `CampaignSpec.evaluation_mode` default to `"auto"` (resolving to `"direct"`
   when no `panel_policy` is declared and `"calibrated"` when panels are configured) so
