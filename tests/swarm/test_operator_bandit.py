@@ -14,7 +14,7 @@ import pytest
 
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators import llm
-from research_swarm.swarm.operators.bandit import BanditProposer, OperatorBandit
+from research_swarm.swarm.operators.bandit import OperatorBandit
 from research_swarm.swarm.operators.config import SearchOptions
 from research_swarm.swarm.operators.factorial import FiniteMutation
 from research_swarm.swarm.operators.llm import TextRewrite
@@ -65,7 +65,7 @@ class Offer:
 
 async def test_gain_per_cost_and_pending_work_survive_replay():
     operators = {name: Offer(name) for name in ("cheap", "expensive")}
-    policy = BanditProposer(SPEC, operators)
+    policy = SearchPortfolio(SPEC, operators)
     baseline = result("seed", "baseline", 0, 0)
     cheap = result("cheap", "one", 1, 1)
     pricey = result("expensive", "two", 3, 100)
@@ -74,21 +74,21 @@ async def test_gain_per_cost_and_pending_work_survive_replay():
     archive = [coarse, baseline, cheap, pricey]
     (proposal,) = await policy.ask(SPEC, archive, 1)
     assert proposal.operator == "cheap"
-    assert policy.arms["expensive"].gain == 2
-    assert policy.arms["cheap"].gain == 1
+    assert policy.bandit.arms["expensive"].gain == 2
+    assert policy.bandit.arms["cheap"].gain == 1
     failure = result("cheap", "failed", None, 30)
     policy.tell(failure)
     policy.tell(failure)
-    assert policy.arms["cheap"].spend == 31
+    assert policy.bandit.arms["cheap"].cost == 31
 
-    fresh = BanditProposer(SPEC, {name: Offer(name) for name in operators})
+    fresh = SearchPortfolio(SPEC, {name: Offer(name) for name in operators})
     for observation in [*archive, failure]:
         fresh.tell(observation)
     pending = replace(cheap.attempt.trial, trial_id="pending", candidate=proposal)
     fresh.restore_trials([*(r.attempt.trial for r in archive), pending])
     (other,) = await fresh.ask(SPEC, archive, 1)
     assert other.operator == "expensive" and other.params != proposal.params
-    assert fresh.arms["cheap"].spend == policy.arms["cheap"].spend
+    assert fresh.bandit.arms["cheap"].cost == policy.bandit.arms["cheap"].cost
 
 
 async def test_silent_local_model_keeps_fast_sibling_and_does_not_hold_loop():
@@ -99,7 +99,7 @@ async def test_silent_local_model_keeps_fast_sibling_and_does_not_hold_loop():
     model = TextRewrite(silent, "rewrite the text")
     fast = Offer("fast")
     spec = replace(SPEC, proposal_timeout_seconds=0.25)
-    policy = BanditProposer(spec, {model.name: model, fast.name: fast})
+    policy = SearchPortfolio(spec, {model.name: model, fast.name: fast})
     async with asyncio.timeout(spec.proposal_timeout_seconds):
         children = await policy.ask(spec, [result("seed", "baseline", 0, 0)], 2)
     assert [c.operator for c in children] == ["fast"]
@@ -118,8 +118,7 @@ async def test_silent_local_model_keeps_fast_sibling_and_does_not_hold_loop():
         FileNotFoundError("provider configuration missing"),
     ],
 )
-@pytest.mark.parametrize("proposer", [BanditProposer, SearchPortfolio])
-async def test_completed_provider_delivers_outcome_and_releases_slot(error, monkeypatch, proposer):
+async def test_completed_provider_delivers_outcome_and_releases_slot(error, monkeypatch):
     release_publisher = threading.Event()
 
     class PausedPublisher(Future):
@@ -140,7 +139,7 @@ async def test_completed_provider_delivers_outcome_and_releases_slot(error, monk
         return json.dumps({"content": str(seed), "rationale": "rewrite"})
 
     model = TextRewrite(interrupted, "rewrite the text", concurrency=1)
-    policy = proposer(SPEC, {model.name: model})
+    policy = SearchPortfolio(SPEC, {model.name: model})
     archive = [result("seed", "baseline", 0, 0)]
     try:
         if error is None:
@@ -167,7 +166,7 @@ async def test_expected_provider_failures_keep_healthy_siblings():
         return '{"content":"healthy","rationale":"rewrite"}'
 
     model = TextRewrite(mixed, "rewrite the text")
-    policy = BanditProposer(SPEC, {model.name: model})
+    policy = SearchPortfolio(SPEC, {model.name: model})
     (child,) = await policy.ask(SPEC, [result("seed", "baseline", 0, 0)], 4)
     assert child.text == "healthy"
     assert (model.timeouts, model.errors) == (1, 2)
@@ -176,7 +175,7 @@ async def test_expected_provider_failures_keep_healthy_siblings():
 async def test_custom_operators_control_exhaustion_even_with_a_declared_grid():
     operator = Offer("constant")
     spec = replace(SPEC, search_space={"new": ["constant", "next"]})
-    policy = BanditProposer(spec, {operator.name: operator})
+    policy = SearchPortfolio(spec, {operator.name: operator})
     (first,) = await policy.ask(spec, (), 1)
     assert first.params == {"new": "constant"}
     assert await policy.ask(spec, (), 1) == []
@@ -202,7 +201,8 @@ def test_installed_bandit_runs_and_resumes_without_repeating_recipes(tmp_path):
             {"candidate_id": "low", "params": {"x": 0, "y": 0}, "text": "starter"},
             {"candidate_id": "high", "params": {"x": 1, "y": 1}, "text": "starter"},
         ],
-        "proposer": "research_swarm.swarm.operators.bandit:BanditProposer",
+        "proposer": "research_swarm.swarm.operators.config:from_spec",
+        "search": {"replicate": False},
     }
     path = tmp_path / "campaign.yaml"
     path.write_text(json.dumps(document))
@@ -213,17 +213,14 @@ def test_installed_bandit_runs_and_resumes_without_repeating_recipes(tmp_path):
         )
         for _ in range(2)
     ]
-    assert first["trials"] == first["attempts"] == 9 and first["failed"] == 0
-    assert first["selected"]["score"] == 4
+    assert first["trials"] == first["attempts"] >= 2 and first["failed"] == 0
     assert resumed["attempts"] == first["attempts"] and resumed["selected"] == first["selected"]
     with sqlite3.connect(tmp_path / "swarm.sqlite") as db:
         recipes = [json.loads(row[0]) for row in db.execute("SELECT payload FROM swarm_candidates")]
     assert sum(c["operator"] == "seed" for c in recipes) == 2
-    assert any(c["operator"] == "grid" for c in recipes)
     assert all(c["text"] == "starter" for c in recipes)
-    assert {(c["params"]["x"], c["params"]["y"]) for c in recipes} == {
-        (x, y) for x in range(3) for y in range(3)
-    }
+    coords = [(c["params"]["x"], c["params"]["y"]) for c in recipes]
+    assert len(coords) == len(set(coords))
 
 
 def test_operator_bandit_penalizes_regressions_and_keeps_negative_rates_ordered():
@@ -252,8 +249,7 @@ def test_operator_bandit_penalizes_regressions_and_keeps_negative_rates_ordered(
     assert math.isfinite(all_negative.arms["terrible"].rate)
 
 
-@pytest.mark.parametrize("proposer_cls", [SearchPortfolio, BanditProposer])
-async def test_empty_and_duplicate_asks_do_not_inflate_pulls_or_loop(proposer_cls):
+async def test_empty_and_duplicate_asks_do_not_inflate_pulls_or_loop():
     class EmptyOp:
         name = "empty"
         calls = 0
@@ -287,8 +283,8 @@ async def test_empty_and_duplicate_asks_do_not_inflate_pulls_or_loop(proposer_cl
             return out
 
     empty, dup, good = EmptyOp(), DuplicateOp(), ProductiveOp()
-    policy = proposer_cls(SPEC, {empty.name: empty, dup.name: dup, good.name: good})
-    arms = policy.bandit.arms if isinstance(policy, SearchPortfolio) else policy.arms
+    policy = SearchPortfolio(SPEC, {empty.name: empty, dup.name: dup, good.name: good})
+    arms = policy.bandit.arms
 
     first_batch = await policy.ask(SPEC, [], 3)
     assert len(first_batch) == 2

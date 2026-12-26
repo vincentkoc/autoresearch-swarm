@@ -1,18 +1,13 @@
 """Cost-aware operator allocation for the campaign proposer's ask/tell interface."""
 
+from __future__ import annotations
+
 import asyncio
 import math
-import random
-from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
-from functools import partial
-from itertools import islice
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 
-from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Operator, Result, Trial
-from research_swarm.swarm.loop import SeedProposer, candidate_key
-from research_swarm.swarm.operators.params import Crossover, ParamMutation, child
-from research_swarm.swarm.population import Population
+from research_swarm.swarm.interfaces import Candidate
 
 DEFAULT_EXPLORATION = 1.0
 _ProposalOutcome = Sequence[Candidate] | KeyboardInterrupt | SystemExit
@@ -50,16 +45,6 @@ class _ArmTotals:
     @property
     def net_gain(self) -> float:
         return self.gain - self.loss
-
-
-@dataclass
-class Arm(_ArmTotals):
-    spend: float = 0.0
-    effort: float = 0.0
-
-    def rate(self, priced: bool) -> float:
-        cost = self.spend if priced else self.effort
-        return self.net_gain / cost if cost else 0.0
 
 
 @dataclass
@@ -136,117 +121,3 @@ class OperatorBandit:
             arm.loss += -gain
             arm.regressions += 1
         arm.cost += cost
-
-
-class BanditProposer:
-    """Credit improvements over the best result at the same fidelity; retain failed costs."""
-
-    def __init__(self, spec: CampaignSpec, operators: Mapping[str, Operator] | None = None) -> None:
-        self.grid: Iterator[Candidate] = iter(())
-        if operators is None:
-            self.grid = SeedProposer(replace(spec, candidates=()), ()).remaining
-            rng = random.Random(spec.seed)
-            defaults = (ParamMutation(spec.search_space, rng), Crossover(rng))
-            operators = {op.name: op for op in defaults}
-        if not operators:
-            raise ValueError("at least one candidate operator is required")
-        self.spec = spec
-        self.operators = dict(operators)
-        self.arms = {name: Arm() for name in operators}
-        self.population = Population(spec)
-        self.best: dict[float, float] = {}
-        self.issued: set[tuple[str, int, float]] = set()
-        self.attempts: set[str] = set()
-        self.jobs: dict[str, ProposalJob] = {}
-
-    def _remember(self, candidate: Candidate, seed: int | None, fidelity: float | None) -> bool:
-        seed = self.spec.seed if seed is None else seed
-        fidelity = self.spec.fidelity if fidelity is None else fidelity
-        key = (candidate_key(candidate), seed, fidelity)
-        if key in self.issued:
-            return False
-        self.issued.add(key)
-        return True
-
-    def restore_trials(self, trials: Sequence[Trial]) -> None:
-        for trial in trials:
-            arm = self.arms.get(trial.candidate.operator)
-            if self._remember(trial.candidate, trial.seed, trial.fidelity) and arm is not None:
-                arm.pulls += 1
-
-    def tell(self, result: Result) -> None:
-        attempt = result.attempt
-        if attempt.attempt_id in self.attempts:
-            return
-        self.population.add(result)
-        self.attempts.add(attempt.attempt_id)
-        trial = attempt.trial
-        self.restore_trials([trial])
-        score = result.metrics.get(self.spec.metric)
-        delta = 0.0
-        if result.status == "ok" and score is not None and math.isfinite(score):
-            value = -score if self.spec.direction == "minimize" else score
-            best = self.best.get(trial.fidelity, value)
-            delta = value - best
-            self.best[trial.fidelity] = max(best, value)
-        if arm := self.arms.get(trial.candidate.operator):
-            if delta >= 0.0:
-                arm.gain += delta
-            else:
-                arm.loss += -delta
-                arm.regressions += 1
-            arm.spend += result.cost
-            arm.effort += trial.fidelity
-        for op in self.operators.values():
-            if observe := getattr(op, "tell", None):
-                observe(result)
-
-    def _choose(self, eligible: Sequence[str]) -> str:
-        priced = any(arm.spend for arm in self.arms.values())
-        rates = {name: self.arms[name].rate(priced) for name in eligible}
-        return _allocate(self.arms, rates, 0.5)
-
-    async def ask(self, spec: CampaignSpec, archive: Sequence[Result], k: int) -> list[Candidate]:
-        for result in archive:
-            self.tell(result)
-        initial = (c for c in spec.candidates if self._remember(c, c.seed, c.fidelity))
-        batch = list(islice(initial, max(0, k)))
-        ranked = self.population.ranked()[: max(2, spec.top_k)]
-        parents = [entry.result.attempt.trial.candidate for entry in ranked] or spec.candidates
-        eligible = [name for name in self.arms if name not in self.jobs or self.jobs[name].done()]
-        loop = asyncio.get_running_loop()
-        end = loop.time() + 0.85 * spec.proposal_timeout_seconds
-        inner = replace(spec, proposal_timeout_seconds=0.7 * spec.proposal_timeout_seconds)
-
-        while len(batch) < k and eligible and loop.time() < end:
-            counts = Counter(self._choose(eligible) for _ in range(k - len(batch)))
-            jobs = {
-                name: start_proposal(partial(self.operators[name].propose, inner, parents, count))
-                for name, count in counts.items()
-            }
-            self.jobs.update(jobs)
-            accepted_by_name: Counter[str] = Counter()
-            try:
-                done, _ = await asyncio.wait(jobs.values(), timeout=max(0, end - loop.time()))
-                for name, job in jobs.items():
-                    eligible.remove(name)
-                    if job not in done:
-                        continue
-                    for candidate in proposal_result(job)[: counts[name]]:
-                        if self._remember(candidate, candidate.seed, candidate.fidelity):
-                            batch.append(replace(candidate, operator=name))
-                            accepted_by_name[name] += 1
-                        elif discard := getattr(self.operators[name], "discard", None):
-                            discard(candidate)
-            finally:
-                for name, count in counts.items():
-                    if accepted_by_name[name] < count:
-                        _cancel_pull(self.arms[name], count - accepted_by_name[name])
-                for job in jobs.values():
-                    job.cancel()
-        while len(batch) < k and loop.time() < end and (grid := next(self.grid, None)) is not None:
-            if parents:
-                grid = child(parents[0], grid.operator, params=parents[0].params | grid.params)
-            if self._remember(grid, grid.seed, grid.fidelity):
-                batch.append(grid)
-        return batch
