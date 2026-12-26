@@ -5,12 +5,22 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from statistics import fmean
+from typing import Any, Literal
 
+from research_swarm.swarm.archive import (
+    ArchiveRecord,
+    MapElitesGrid,
+    clade_metaproductivity,
+    complementary_pair,
+    pareto_parents,
+    records_from_results,
+)
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Operator, Result, Trial
 from research_swarm.swarm.loop import candidate_key
 from research_swarm.swarm.operators.bandit import (
@@ -27,6 +37,91 @@ from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.resources import price_rates
 from research_swarm.swarm.schedule import ASHA
 from research_swarm.swarm.selection import Parent, compare_seeds, island_parents
+
+ParentSelectionMode = Literal["island", "cmp", "pareto", "map_elites"]
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _diff_lines_descriptor(candidate: Candidate) -> float:
+    if candidate.diff:
+        count = 0
+        for line in candidate.diff.splitlines():
+            if line.startswith(("+++", "---", "@@", "diff --git ")):
+                continue
+            if line.startswith(("+", "-")):
+                count += 1
+        return float(count)
+    if candidate.text:
+        return float(len(candidate.text.splitlines()))
+    return 0.0
+
+
+def _extract_descriptors(result: Result, axes: Sequence[str]) -> dict[str, float] | None:
+    desc: dict[str, float] = {}
+    for axis in axes:
+        metric_val = result.metrics.get(axis)
+        if _is_finite_number(metric_val):
+            desc[axis] = float(metric_val)  # type: ignore[arg-type]
+            continue
+        fb_val = result.feedback.get(axis)
+        if _is_finite_number(fb_val):
+            desc[axis] = float(fb_val)  # type: ignore[arg-type]
+            continue
+        if axis == "diff_lines":
+            desc[axis] = _diff_lines_descriptor(result.attempt.trial.candidate)
+            continue
+        if axis == "cost":
+            desc[axis] = float(result.cost)
+            continue
+        return None
+    return desc
+
+
+def _aggregate_archive_record(
+    candidate: Candidate, score: float, results: Sequence[Result]
+) -> ArchiveRecord:
+    metric_lists: dict[str, list[float]] = defaultdict(list)
+    case_lists: dict[str, list[float]] = defaultdict(list)
+    feedback: dict[str, Any] = {}
+    for res in results:
+        for key, val in res.metrics.items():
+            if _is_finite_number(val):
+                metric_lists[key].append(float(val))
+        if res.feedback:
+            for key, val in res.feedback.items():
+                if key != "case_scores":
+                    feedback[key] = val
+            raw_cases = res.feedback.get("case_scores")
+            if isinstance(raw_cases, Mapping):
+                for case_name, case_val in raw_cases.items():
+                    if isinstance(case_name, str) and _is_finite_number(case_val):
+                        case_lists[case_name].append(float(case_val))
+    if case_lists:
+        feedback["case_scores"] = {k: fmean(v) for k, v in case_lists.items()}
+    return ArchiveRecord(
+        candidate_id=candidate.candidate_id,
+        score=score,
+        parents=candidate.parents,
+        metrics={k: fmean(v) for k, v in metric_lists.items()},
+        feedback=feedback,
+    )
+
+
+def _has_pareto_objectives(records: Sequence[ArchiveRecord], pareto_metrics: Sequence[str]) -> bool:
+    for rec in records:
+        raw_cases = rec.feedback.get("case_scores")
+        if isinstance(raw_cases, Mapping) and any(
+            isinstance(k, str) and _is_finite_number(v) for k, v in raw_cases.items()
+        ):
+            return True
+        if pareto_metrics and any(
+            m in rec.metrics and _is_finite_number(rec.metrics[m]) for m in pareto_metrics
+        ):
+            return True
+    return False
 
 
 class ReplicatedSelection:
@@ -103,6 +198,12 @@ class SearchPortfolio:
         family_trial_limit: int | None = None,
         selection: ReplicatedSelection | None = None,
         cost: Callable[[Result], float] | None = None,
+        parent_selection: ParentSelectionMode = "cmp",
+        cmp_weight: float = 0.25,
+        pareto_metrics: Sequence[str] = (),
+        descriptors: Sequence[str] = (),
+        islands: int = 1,
+        migration_interval: int = 10,
     ) -> None:
         self.spec = spec
         self.operators = dict(operators)
@@ -118,7 +219,40 @@ class SearchPortfolio:
         self.family_cap = family_cap
         if family_trial_limit is not None and family_trial_limit < 1:
             raise ValueError("family_trial_limit must be positive")
+        if parent_selection not in ("island", "cmp", "pareto", "map_elites"):
+            raise ValueError(f"unsupported parent_selection mode: {parent_selection!r}")
+        if not math.isfinite(cmp_weight) or not 0.0 <= cmp_weight <= 1.0:
+            raise ValueError("cmp_weight must be finite and between 0 and 1")
+        if islands < 1:
+            raise ValueError("islands must be at least 1")
+        if migration_interval < 1:
+            raise ValueError("migration_interval must be at least 1")
+        descriptor_axes = tuple(descriptors)
+        if len(descriptor_axes) > 2:
+            raise ValueError("descriptors supports at most 2 behavioral axes")
         self.family_trial_limit = family_trial_limit
+        self.parent_selection: ParentSelectionMode = parent_selection
+        self.cmp_weight = float(cmp_weight)
+        self.pareto_metrics: tuple[str, ...] = tuple(pareto_metrics)
+        self.descriptors: tuple[str, ...] = descriptor_axes
+        self.islands = islands
+        self.migration_interval = migration_interval
+        self.map_elites: MapElitesGrid | None = (
+            MapElitesGrid(
+                descriptor_axes if descriptor_axes else ("diff_lines",),
+                minimize=self.minimize,
+                num_islands=islands,
+            )
+            if parent_selection == "map_elites"
+            else None
+        )
+        self._island_rng = random.Random(spec.seed)
+        self._candidate_island: dict[str, int] = {}
+        self._next_island = 0
+        self._map_elites_observations = 0
+        self._island_turn = 0
+        self.migrations = 0
+        self._candidates_by_id: dict[str, Candidate] = {}
         self._family_trials: Counter[str] = Counter()
         self._origin: dict[str, str] = {}
         self.selection = selection
@@ -211,6 +345,9 @@ class SearchPortfolio:
         candidate = trial.candidate
         key = candidate_key(candidate)
         self._remember(candidate, trial.seed, trial.fidelity)
+        self._candidates_by_id[candidate.candidate_id] = replace(
+            candidate, seed=trial.seed, fidelity=trial.fidelity
+        )
         value = result.metrics.get(self.spec.metric)
         ok = result.status == "ok" and value is not None and math.isfinite(value)
         if not ok and (result.status == "ok" or result.attempt.number >= self.spec.max_attempts):
@@ -232,6 +369,17 @@ class SearchPortfolio:
             self._at_seed[trajectory] = replace(candidate, seed=trial.seed, fidelity=trial.fidelity)
             if trial.fidelity == self.scheduler.fidelities[0] or candidate.operator == "asha":
                 self.scheduler.restore(trajectory, trial.fidelity, value)
+            if self.map_elites is not None:
+                desc = _extract_descriptors(result, self.map_elites.axes)
+                if desc is not None:
+                    island = self._assign_island(candidate)
+                    self.map_elites.add(candidate.candidate_id, float(value), desc, island=island)
+                    self._map_elites_observations += 1
+                    if (
+                        self.islands > 1
+                        and self._map_elites_observations % self.migration_interval == 0
+                    ):
+                        self.migrations += self.map_elites.migrate()
         elif candidate.operator == "asha":
             self.scheduler.restore(json.dumps([key, trial.seed]), trial.fidelity, None)
         self._charge(result, gain)
@@ -240,9 +388,24 @@ class SearchPortfolio:
             if observe is not None:
                 observe(result)
 
+    def _assign_island(self, candidate: Candidate) -> int:
+        existing = self._candidate_island.get(candidate.candidate_id)
+        if existing is not None:
+            return existing
+        for parent_id in candidate.parents:
+            parent_island = self._candidate_island.get(parent_id)
+            if parent_island is not None:
+                self._candidate_island[candidate.candidate_id] = parent_island
+                return parent_island
+        island = self._next_island % self.islands
+        self._next_island += 1
+        self._candidate_island[candidate.candidate_id] = island
+        return island
+
     def _parents(self) -> list[Candidate]:
         pool: list[Parent] = []
         candidates: dict[str, Candidate] = {}
+        represented_records: list[ArchiveRecord] = []
         # Use the highest observed fidelity of each recipe. Rank within each
         # fidelity before combining the pools so metrics from different rungs
         # never enter a numerical comparison.
@@ -252,7 +415,8 @@ class SearchPortfolio:
             for (key, level), seeds in self._by_recipe.items():
                 if level != fidelity or key in represented:
                     continue
-                result = next(iter(seeds.values()))
+                seed_results = list(seeds.values())
+                result = seed_results[0]
                 trial = result.attempt.trial
                 candidate = replace(trial.candidate, seed=trial.seed, fidelity=trial.fidelity)
                 features = frozenset(
@@ -260,21 +424,105 @@ class SearchPortfolio:
                 )
                 if candidate.text or candidate.diff:
                     features |= frozenset((candidate.text or candidate.diff or "").split())
-                score = fmean(r.metrics[self.spec.metric] for r in seeds.values())
+                score = fmean(r.metrics[self.spec.metric] for r in seed_results)
                 rung.append(
                     (score, key, Parent(candidate.candidate_id, candidate.family, score, features))
                 )
                 candidates[candidate.candidate_id] = candidate
+                represented_records.append(
+                    _aggregate_archive_record(candidate, score, seed_results)
+                )
                 represented.add(key)
             rung.sort(key=lambda row: (row[0] if self.minimize else -row[0], row[1]))
             offset = len(pool)
             pool.extend(replace(row[2], score=float(i)) for i, row in enumerate(rung, offset))
-        selected = island_parents(pool, max(2, self.spec.top_k), per_family=self.family_cap)
-        parents = [candidates[p.candidate_id] for p in selected] or list(self.spec.candidates)
+
+        count = max(2, self.spec.top_k)
+        parents: list[Candidate] = []
+        if self.parent_selection == "cmp":
+            archive_records = records_from_results(
+                self._archive, self.spec.metric, minimize=self.minimize
+            )
+            clade_scores = (
+                clade_metaproductivity(archive_records, minimize=self.minimize)
+                if archive_records
+                else None
+            )
+            novelty_weight = min(0.25, 1.0 - self.cmp_weight)
+            selected = island_parents(
+                pool,
+                count,
+                per_family=self.family_cap,
+                novelty_weight=novelty_weight,
+                clade_scores=clade_scores,
+                cmp_weight=self.cmp_weight,
+            )
+            parents = [candidates[p.candidate_id] for p in selected]
+        elif self.parent_selection == "pareto":
+            if _has_pareto_objectives(represented_records, self.pareto_metrics):
+                pareto_ids = pareto_parents(
+                    represented_records,
+                    count,
+                    minimize=self.minimize,
+                    metrics=self.pareto_metrics,
+                )
+                parents = [candidates[cid] for cid in pareto_ids if cid in candidates]
+            if not parents:
+                selected = island_parents(pool, count, per_family=self.family_cap)
+                parents = [candidates[p.candidate_id] for p in selected]
+        elif self.parent_selection == "map_elites":
+            if self.map_elites is not None and self.map_elites.elites():
+                island_idx: int | None = None
+                if self.islands > 1:
+                    island_idx = self._island_turn % self.islands
+                    self._island_turn += 1
+                elite_ids = self.map_elites.sample_parents(
+                    count, rng=self._island_rng, island=island_idx
+                )
+                if island_idx is not None and len(elite_ids) < count:
+                    extra_ids = self.map_elites.sample_parents(
+                        count, rng=self._island_rng, island=None
+                    )
+                    for cid in extra_ids:
+                        if cid not in elite_ids:
+                            elite_ids.append(cid)
+                        if len(elite_ids) >= count:
+                            break
+                parents = [
+                    candidates.get(cid) or self._candidates_by_id[cid]
+                    for cid in elite_ids
+                    if cid in candidates or cid in self._candidates_by_id
+                ]
+            if not parents:
+                selected = island_parents(pool, count, per_family=self.family_cap)
+                parents = [candidates[p.candidate_id] for p in selected]
+        else:
+            selected = island_parents(pool, count, per_family=self.family_cap)
+            parents = [candidates[p.candidate_id] for p in selected]
+
+        parents = parents or list(self.spec.candidates)
         return sorted(
             (p for p in parents if self._family_room(p.family)),
             key=lambda p: self._family_trials[p.family],
         )
+
+    def _crossover_parents(self, parents: list[Candidate]) -> list[Candidate]:
+        records = records_from_results(self._archive, self.spec.metric, minimize=self.minimize)
+        eligible_records = [
+            rec
+            for rec in records
+            if rec.candidate_id in self._candidates_by_id
+            and self._family_room(self._candidates_by_id[rec.candidate_id].family)
+        ]
+        pair = complementary_pair(eligible_records)
+        if pair is None:
+            return parents
+        cand_a = self._candidates_by_id[pair[0]]
+        cand_b = self._candidates_by_id[pair[1]]
+        prioritized = [cand_a, cand_b]
+        seen = {cand_a.candidate_id, cand_b.candidate_id}
+        prioritized.extend(p for p in parents if p.candidate_id not in seen)
+        return prioritized
 
     def _reserve(self, candidate: Candidate) -> Candidate | None:
         seed = self.spec.seed if candidate.seed is None else candidate.seed
@@ -410,6 +658,11 @@ class SearchPortfolio:
                     jobs[job] = name
                     failure_jobs[job] = failure.attempt.attempt_id
                     failure_assigned = True
+                elif isinstance(operator, CodeCrossover):
+                    crossover_parents = self._crossover_parents(parents)
+                    jobs[
+                        start_proposal(partial(operator.propose, inner, crossover_parents, count))
+                    ] = name
                 else:
                     jobs[start_proposal(partial(operator.propose, inner, parents, count))] = name
             self._arm_jobs.update(jobs)

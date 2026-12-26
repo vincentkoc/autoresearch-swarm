@@ -26,7 +26,11 @@ from research_swarm.swarm.operators.bandit import DEFAULT_EXPLORATION
 from research_swarm.swarm.operators.choices import ChoiceRewrite
 from research_swarm.swarm.operators.factorial import FiniteMutation
 from research_swarm.swarm.operators.params import Scalar
-from research_swarm.swarm.operators.portfolio import ReplicatedSelection, SearchPortfolio
+from research_swarm.swarm.operators.portfolio import (
+    ParentSelectionMode,
+    ReplicatedSelection,
+    SearchPortfolio,
+)
 from research_swarm.swarm.operators.providers import PROVIDER_NAMES, JsonMode, ProviderName
 
 OperatorName = Literal[
@@ -159,6 +163,12 @@ class SearchOptions(BaseModel):
     family_cap: int = Field(default=2, ge=1)
     family_trial_limit: int | None = Field(default=None, ge=1)
     exploration: float = Field(default=DEFAULT_EXPLORATION, ge=0)
+    parent_selection: ParentSelectionMode = "cmp"
+    cmp_weight: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+    pareto_metrics: list[str] = Field(default_factory=list)
+    descriptors: list[str] = Field(default_factory=list)
+    islands: int = Field(default=1, ge=1)
+    migration_interval: int = Field(default=10, ge=1)
     min_replicates: int = Field(default=2, ge=2)
     seed_std: float = Field(default=0.0, ge=0)
     threshold: float = Field(default=1.96, ge=0)
@@ -372,6 +382,12 @@ class SearchOptions(BaseModel):
             family_cap=self.family_cap,
             family_trial_limit=self.family_trial_limit,
             selection=self.selection(spec) if self.replicate else None,
+            parent_selection=self.parent_selection,
+            cmp_weight=self.cmp_weight,
+            pareto_metrics=self.pareto_metrics,
+            descriptors=self.descriptors,
+            islands=self.islands,
+            migration_interval=self.migration_interval,
         )
 
 

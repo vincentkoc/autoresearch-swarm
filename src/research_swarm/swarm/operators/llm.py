@@ -23,6 +23,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from research_swarm.swarm.archive import ArchiveRecord, complementary_pair
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result
 from research_swarm.swarm.loop import candidate_key
 from research_swarm.swarm.operators.params import child
@@ -127,6 +128,61 @@ def _excerpt(text: str | None, limit: int) -> str | None:
         return text
     marker = "\n...[truncated]"
     return text[: max(0, limit - len(marker))] + marker
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _compact_feedback(feedback: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(feedback, Mapping) or not feedback:
+        return None
+    compact: dict[str, Any] = {}
+
+    summary = feedback.get("summary")
+    if isinstance(summary, str) and summary.strip():
+        compact["summary"] = _excerpt(summary.strip(), 512)
+
+    failing_tests = feedback.get("failing_tests")
+    if isinstance(failing_tests, Sequence) and not isinstance(failing_tests, (str, bytes)):
+        compact["failing_tests"] = [str(item)[:128] for item in failing_tests[:16]]
+
+    raw_cases = feedback.get("case_scores")
+    if isinstance(raw_cases, Mapping):
+        valid_cases = [
+            (key[:128], float(val))
+            for key, val in raw_cases.items()
+            if isinstance(key, str) and _is_finite_number(val)
+        ]
+        if valid_cases:
+            if len(valid_cases) > 32:
+                valid_cases.sort(key=lambda item: (item[1], item[0]))
+                valid_cases = valid_cases[:32]
+            compact["case_scores"] = dict(valid_cases)
+
+    raw_profile = feedback.get("profile")
+    if isinstance(raw_profile, str) and raw_profile.strip():
+        compact["profile"] = _excerpt(raw_profile.strip(), 512)
+    elif isinstance(raw_profile, Mapping) and raw_profile:
+        bounded_profile: dict[str, Any] = {}
+        for key, val in list(raw_profile.items())[:16]:
+            if not isinstance(key, str):
+                continue
+            k_str = key[:64]
+            if _is_finite_number(val) or isinstance(val, bool):
+                bounded_profile[k_str] = val
+            elif isinstance(val, str):
+                bounded_profile[k_str] = _excerpt(val, 128)
+            else:
+                bounded_profile[k_str] = _excerpt(json.dumps(val, default=str), 128)
+        if bounded_profile:
+            compact["profile"] = bounded_profile
+
+    trace = feedback.get("trace")
+    if isinstance(trace, str) and trace.strip():
+        compact["trace"] = _excerpt(trace.strip(), 512)
+
+    return compact or None
 
 
 def _format_edit_error(exc: Exception) -> str:
@@ -391,6 +447,7 @@ class TextRewrite:
         self._rejected_edits: dict[str, deque[dict[str, str]]] = {}
         self._diagnoses: dict[str, deque[tuple[str, dict[str, str]]]] = {}
         self._rationales: dict[str, str] = {}
+        self._feedback_by_candidate: dict[str, dict[str, dict[str, Any]]] = {}
         self.errors = 0
         self.timeouts = 0
 
@@ -422,6 +479,11 @@ class TextRewrite:
                 return
             seen.add(result.attempt.attempt_id)
             rationale = self._rationales.get(candidate.candidate_id)
+            feedback = _compact_feedback(result.feedback)
+            if feedback is not None:
+                self._feedback_by_candidate.setdefault(campaign_id, {})[candidate.candidate_id] = (
+                    feedback
+                )
             recent = self._recent.setdefault(campaign_id, deque(maxlen=8))
             recent_entry: dict[str, Any] = {
                 "candidate": candidate.candidate_id,
@@ -435,6 +497,8 @@ class TextRewrite:
             }
             if rationale is not None:
                 recent_entry["rationale"] = rationale
+            if feedback is not None:
+                recent_entry["feedback"] = feedback
             recent.append(recent_entry)
 
             if result.status == "failed":
@@ -452,6 +516,8 @@ class TextRewrite:
                     failure_entry["text"] = _excerpt(candidate.text, 500)
                 if rationale is not None:
                     failure_entry["rationale"] = rationale
+                if feedback is not None:
+                    failure_entry["feedback"] = feedback
                 failures.append(failure_entry)
             elif result.status == "ok" and result.metrics:
                 finite_metrics = {
@@ -471,11 +537,15 @@ class TextRewrite:
                             "diff_excerpt": _excerpt(candidate.diff, 1500),
                             "text_excerpt": _excerpt(candidate.text, 800),
                             "rationale": rationale,
+                            "feedback": feedback,
                             "fidelities": {},
                         }
                         recipes[key] = rec
-                    elif rationale is not None and rec["rationale"] is None:
-                        rec["rationale"] = rationale
+                    else:
+                        if rationale is not None and rec["rationale"] is None:
+                            rec["rationale"] = rationale
+                        if feedback is not None:
+                            rec["feedback"] = feedback
                     fidelities: dict[float, dict[int, dict[str, float]]] = rec["fidelities"]
                     seeds = fidelities.setdefault(trial.fidelity, {})
                     seeds.setdefault(trial.seed, finite_metrics)
@@ -515,10 +585,23 @@ class TextRewrite:
                 entry["text"] = rec["text_excerpt"]
             if rec["rationale"]:
                 entry["rationale"] = rec["rationale"]
+            if rec.get("feedback"):
+                entry["feedback"] = rec["feedback"]
             sort_score = score if minimize else -score
             ranked.append((-best_fidelity, sort_score, str(rec["candidate_id"]), entry))
         ranked.sort(key=lambda row: (row[0], row[1], row[2]))
         return [row[3] for row in ranked[: self.top_k_memory]]
+
+    def _parent_feedback_locked(self, campaign_id: str, parent: Candidate) -> dict[str, Any] | None:
+        direct = self._feedback_by_candidate.get(campaign_id, {}).get(parent.candidate_id)
+        if direct is not None:
+            return direct
+        rec = self._scored.get(campaign_id, {}).get(candidate_key(parent))
+        if rec is not None:
+            fb = rec.get("feedback")
+            if isinstance(fb, dict):
+                return fb
+        return None
 
     def _source(self, parent: Candidate) -> dict[str, Any]:
         return {"original_text": parent.text}
@@ -549,11 +632,15 @@ class TextRewrite:
             rejected_edits = list(self._rejected_edits.get(spec.campaign_id, ()))
             diagnoses = tuple(self._diagnoses.get(spec.campaign_id, ()))
             best_so_far = self._best_so_far_locked(spec)
+            parent_feedback = self._parent_feedback_locked(spec.campaign_id, parent)
         recent: list[dict[str, Any]] = []
         for row in recent_rows:
             metrics = row["metrics"]
             search_metrics = {spec.metric: metrics[spec.metric]} if spec.metric in metrics else {}
             recent.append({**row, "metrics": search_metrics})
+        parent_recipe = asdict(parent)
+        if parent_feedback is not None:
+            parent_recipe["feedback"] = parent_feedback
         angle, guidance = _angle_for_slot(
             slot_index,
             has_recent_failures=bool(recent_failures),
@@ -565,7 +652,7 @@ class TextRewrite:
             "direction": spec.direction,
             "operator": self.name,
             "best_so_far": best_so_far,
-            "parent_recipe": asdict(parent),
+            "parent_recipe": parent_recipe,
             "source": self._source(parent),
             "recent_results": recent,
             "recent_failures": recent_failures,
@@ -583,13 +670,17 @@ class TextRewrite:
         if diagnoses:
             context["recent_diagnoses"] = [record for _, record in diagnoses]
         if failure is not None:
-            context["failure"] = {
+            failure_payload: dict[str, Any] = {
                 "attempt_number": failure.attempt.number,
                 "error": failure.error,
                 "output_tail": [entry[-1024:] for entry in failure.logs[-2:]],
                 "seed": failure.attempt.trial.seed,
                 "fidelity": failure.attempt.trial.fidelity,
             }
+            failure_fb = _compact_feedback(failure.feedback)
+            if failure_fb is not None:
+                failure_payload["feedback"] = failure_fb
+            context["failure"] = failure_payload
             diagnostic_prompt = {
                 "instruction": (
                     "Classify the observed failure and explain the evidence. A defect in the "
@@ -1043,6 +1134,50 @@ class CodeCrossover(CodeDiff):
         else:
             self.instruction = type(self).instruction
 
+    def _pairs_for_spec(
+        self, spec: CampaignSpec, parents: Sequence[Candidate]
+    ) -> list[tuple[Candidate, Candidate]]:
+        fallback = self._select_pairs(parents)
+        if not fallback:
+            return []
+        by_id: dict[str, Candidate] = {}
+        records: list[ArchiveRecord] = []
+        with self._lock:
+            scored = self._scored.get(spec.campaign_id, {})
+            for parent in parents:
+                if parent.candidate_id in by_id:
+                    continue
+                by_id[parent.candidate_id] = parent
+                fb = self._parent_feedback_locked(spec.campaign_id, parent)
+                if fb is None or "case_scores" not in fb:
+                    continue
+                rec = scored.get(candidate_key(parent))
+                measured = self._recipe_score(spec, rec) if rec is not None else None
+                score = measured[1] if measured is not None else 0.0
+                records.append(
+                    ArchiveRecord(
+                        candidate_id=parent.candidate_id,
+                        score=score,
+                        parents=parent.parents,
+                        feedback=fb,
+                    )
+                )
+        if len(records) < 2:
+            return fallback
+        pair_ids = complementary_pair(records)
+        if pair_ids is None:
+            return fallback
+        cand_a = by_id.get(pair_ids[0])
+        cand_b = by_id.get(pair_ids[1])
+        if cand_a is None or cand_b is None:
+            return fallback
+        target_ids = {cand_a.candidate_id, cand_b.candidate_id}
+        ordered = [(cand_a, cand_b)]
+        ordered.extend(
+            pair for pair in fallback if {pair[0].candidate_id, pair[1].candidate_id} != target_ids
+        )
+        return ordered
+
     @staticmethod
     def _select_pairs(parents: Sequence[Candidate]) -> list[tuple[Candidate, Candidate]]:
         unique_parents: list[Candidate] = []
@@ -1096,6 +1231,9 @@ class CodeCrossover(CodeDiff):
             "rationale": rationale,
             "diff": parent.diff,
         }
+        parent_feedback = self._parent_feedback_locked(spec.campaign_id, parent)
+        if parent_feedback is not None:
+            summary["feedback"] = parent_feedback
         if self._multi_file:
             summary["paths"] = list(self.paths)
             summary["current_files"] = dict(current_files)
@@ -1276,7 +1414,7 @@ class CodeCrossover(CodeDiff):
             raise ValueError("proposal timeout must be finite and positive")
         if k <= 0 or len(parents) < 2:
             return []
-        pairs = self._select_pairs(parents)
+        pairs = self._pairs_for_spec(spec, parents)
         if not pairs:
             return []
         end = asyncio.get_running_loop().time() + timeout
