@@ -1,0 +1,351 @@
+"""HTTP LLM providers: Ollama, OpenAI-compatible APIs, and Anthropic."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Mapping
+from typing import Any
+
+import httpx
+from pydantic import BaseModel
+
+from research_swarm.swarm.operators.providers.base import (
+    JsonMode,
+    ProviderError,
+    UsageTotals,
+    _is_loopback,
+    _non_negative_int,
+    _normalize_base_url,
+    _post_with_retry,
+    _resolve_api_key,
+    _sanitize_httpx_error,
+    _strip_code_fences,
+    _validate_retry_config,
+)
+
+
+class _OllamaResponse(BaseModel):
+    response: str
+    prompt_eval_count: int | None = None
+    eval_count: int | None = None
+
+
+class Ollama:
+    def __init__(
+        self,
+        model: str,
+        *,
+        host: str | None = None,
+        port: int = 11434,
+        base_url: str | None = None,
+        num_predict: int = 4096,
+        timeout: float | None = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.5,
+    ) -> None:
+        if not model or not model.strip():
+            raise ValueError("Ollama model must be non-empty")
+        if num_predict < 1:
+            raise ValueError("num_predict must be positive")
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be finite and positive")
+        _validate_retry_config(max_retries, retry_base_delay)
+        self.model = model
+        self.num_predict = num_predict
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
+        if base_url is not None and base_url.strip():
+            resolved = _normalize_base_url(base_url)
+        elif host is not None and host.strip():
+            cleaned_host = host.strip()
+            resolved = (
+                _normalize_base_url(cleaned_host)
+                if "://" in cleaned_host
+                else f"http://{cleaned_host}:{port}"
+            )
+        elif env_host := os.environ.get("OLLAMA_HOST", "").strip():
+            resolved = _normalize_base_url(env_host)
+        else:
+            resolved = f"http://127.0.0.1:{port}"
+        self.base_url = resolved
+        self.url = resolved if resolved.endswith("/api/generate") else f"{resolved}/api/generate"
+        self.usage = UsageTotals()
+
+    def __repr__(self) -> str:
+        return f"Ollama(model={self.model!r}, url={self.url!r})"
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
+            response = await _post_with_retry(
+                client,
+                self.url,
+                json_body={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "format": schema,
+                    "stream": False,
+                    "options": {"seed": seed, "num_predict": self.num_predict},
+                },
+                max_retries=self.max_retries,
+                retry_base_delay=self.retry_base_delay,
+            )
+            parsed = _OllamaResponse.model_validate_json(response.content)
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(parsed.prompt_eval_count),
+                output_tokens=_non_negative_int(parsed.eval_count),
+            )
+            return _strip_code_fences(parsed.response)
+
+
+class OpenAICompatible:
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str = "https://api.openai.com/v1",
+        api_key: str | None = None,
+        api_key_env: str = "OPENAI_API_KEY",
+        max_tokens: int = 4096,
+        temperature: float | None = None,
+        json_mode: JsonMode = "json_schema",
+        extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.5,
+    ) -> None:
+        if not model or not model.strip():
+            raise ValueError("OpenAICompatible model must be non-empty")
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
+        if json_mode not in ("json_schema", "json_object", "none"):
+            raise ValueError(f"Unsupported json_mode: {json_mode!r}")
+        if temperature is not None and not math.isfinite(temperature):
+            raise ValueError("temperature must be finite")
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be finite and positive")
+        _validate_retry_config(max_retries, retry_base_delay)
+        self.model = model
+        self.base_url = _normalize_base_url(base_url)
+        self.url = f"{self.base_url}/chat/completions"
+        self._api_key = api_key
+        self.api_key_env = api_key_env
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.json_mode = json_mode
+        self.extra_headers = dict(extra_headers) if extra_headers is not None else {}
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
+        self.usage = UsageTotals()
+
+    def __repr__(self) -> str:
+        return (
+            f"OpenAICompatible(model={self.model!r}, base_url={self.base_url!r}, "
+            f"json_mode={self.json_mode!r})"
+        )
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
+        headers: dict[str, str] = {"Content-Type": "application/json", **self.extra_headers}
+        if key is not None:
+            headers["Authorization"] = f"Bearer {key}"
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "seed": seed,
+        }
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        if self.json_mode == "json_schema":
+            body["messages"] = [{"role": "user", "content": prompt}]
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "proposal",
+                    "strict": True,
+                    "schema": schema,
+                },
+            }
+        elif self.json_mode == "json_object":
+            body["messages"] = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Respond with a single JSON object conforming to this JSON Schema:\n"
+                        + json.dumps(schema)
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ]
+            body["response_format"] = {"type": "json_object"}
+        else:
+            body["messages"] = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Respond ONLY with a valid JSON object matching this JSON Schema:\n"
+                        + json.dumps(schema)
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ]
+
+        try:
+            async with httpx.AsyncClient(
+                trust_env=not _is_loopback(self.base_url), timeout=self.timeout
+            ) as client:
+                response = await _post_with_retry(
+                    client,
+                    self.url,
+                    json_body=body,
+                    headers=headers,
+                    max_retries=self.max_retries,
+                    retry_base_delay=self.retry_base_delay,
+                )
+                data = response.json()
+        except httpx.HTTPError as exc:
+            sanitized = _sanitize_httpx_error(exc, key)
+            if sanitized is not exc:
+                raise sanitized from None
+            raise
+        except json.JSONDecodeError as exc:
+            raise ProviderError("OpenAI-compatible endpoint returned invalid JSON") from exc
+
+        if not isinstance(data, dict):
+            raise ProviderError("OpenAI-compatible response was not a JSON object")
+        usage = data.get("usage")
+        if isinstance(usage, Mapping):
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(usage.get("prompt_tokens")),
+                output_tokens=_non_negative_int(usage.get("completion_tokens")),
+            )
+        else:
+            self.usage.record(requests=1)
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError("OpenAI-compatible response contained no choices")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ProviderError("OpenAI-compatible response contained no message")
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "".join(
+                part["text"]
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        elif isinstance(content, str):
+            text = content
+        else:
+            raise ProviderError("OpenAI-compatible response contained no text content")
+        cleaned = _strip_code_fences(text)
+        if not cleaned:
+            raise ProviderError("OpenAI-compatible response contained empty content")
+        return cleaned
+
+
+class Anthropic:
+    def __init__(
+        self,
+        model: str,
+        *,
+        api_key: str | None = None,
+        api_key_env: str = "ANTHROPIC_API_KEY",
+        base_url: str = "https://api.anthropic.com",
+        max_tokens: int = 4096,
+        timeout: float | None = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.5,
+    ) -> None:
+        if not model or not model.strip():
+            raise ValueError("Anthropic model must be non-empty")
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be finite and positive")
+        _validate_retry_config(max_retries, retry_base_delay)
+        self.model = model
+        self._api_key = api_key
+        self.api_key_env = api_key_env
+        self.base_url = _normalize_base_url(base_url)
+        self.url = f"{self.base_url}/v1/messages"
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
+        self.usage = UsageTotals()
+
+    def __repr__(self) -> str:
+        return f"Anthropic(model={self.model!r}, base_url={self.base_url!r})"
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        del seed
+        key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
+        headers: dict[str, str] = {
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        if key is not None:
+            headers["x-api-key"] = key
+
+        body: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+            "tools": [
+                {
+                    "name": "emit_proposal",
+                    "description": "Emit a structured JSON proposal matching the input schema.",
+                    "input_schema": schema,
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "emit_proposal"},
+        }
+
+        try:
+            async with httpx.AsyncClient(
+                trust_env=not _is_loopback(self.base_url), timeout=self.timeout
+            ) as client:
+                response = await _post_with_retry(
+                    client,
+                    self.url,
+                    json_body=body,
+                    headers=headers,
+                    max_retries=self.max_retries,
+                    retry_base_delay=self.retry_base_delay,
+                )
+                data = response.json()
+        except httpx.HTTPError as exc:
+            sanitized = _sanitize_httpx_error(exc, key)
+            if sanitized is not exc:
+                raise sanitized from None
+            raise
+        except json.JSONDecodeError as exc:
+            raise ProviderError("Anthropic endpoint returned invalid JSON") from exc
+
+        if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+            raise ProviderError("Anthropic response did not contain content blocks")
+        usage = data.get("usage")
+        if isinstance(usage, Mapping):
+            self.usage.record(
+                requests=1,
+                input_tokens=_non_negative_int(usage.get("input_tokens")),
+                output_tokens=_non_negative_int(usage.get("output_tokens")),
+            )
+        else:
+            self.usage.record(requests=1)
+        for block in data["content"]:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("name") == "emit_proposal"
+                and "input" in block
+            ):
+                return json.dumps(block["input"])
+        raise ProviderError("Anthropic response did not contain an emit_proposal tool_use block")
