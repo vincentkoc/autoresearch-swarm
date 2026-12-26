@@ -19,7 +19,7 @@ from pydantic import TypeAdapter
 
 from research_swarm.swarm.db import QUEUE_SCHEMA as _SCHEMA  # noqa: F401
 from research_swarm.swarm.db import LegacyDatabaseError as LegacyDatabaseError
-from research_swarm.swarm.db import connection
+from research_swarm.swarm.db import connection, proposer_usage_totals, read_proposer_usage
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.panels import Calibration, Decision
 from research_swarm.swarm.resources import PRICE_FIELDS
@@ -36,9 +36,26 @@ def _json(value: object) -> str:
 
 
 def _cost(value: float) -> float:
-    if not math.isfinite(value) or value < 0:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
         raise ValueError("Cost must be finite and non-negative")
+    return float(value)
+
+
+def _nonnegative_int(value: int, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
     return value
+
+
+def _spent_cost_decimal(db: sqlite3.Connection, campaign_id: str) -> Decimal:
+    charges = db.execute(
+        "SELECT CASE WHEN observation IS NULL THEN max(reserve,cost) ELSE cost END "
+        "FROM swarm_attempts JOIN swarm_trials USING(trial_id) WHERE campaign_id=?",
+        (campaign_id,),
+    )
+    spent = sum((Decimal(str(row[0])) for row in charges), Decimal(0))
+    _, _, _, proposer_cost = proposer_usage_totals(db, campaign_id)
+    return spent + proposer_cost
 
 
 def _trial(row: sqlite3.Row) -> Trial:
@@ -309,6 +326,48 @@ class SQLiteStore:
         with connection(self.path) as db:
             return _deadline(db, campaign_id, _spec(db, campaign_id).get("max_hours"))
 
+    def record_proposer_usage(
+        self,
+        campaign_id: str,
+        *,
+        requests: int,
+        input_tokens: int,
+        output_tokens: int,
+        cost: float = 0.0,
+    ) -> None:
+        """Persist one incremental LLM proposer usage record for a campaign."""
+        req = _nonnegative_int(requests, "requests")
+        in_tok = _nonnegative_int(input_tokens, "input_tokens")
+        out_tok = _nonnegative_int(output_tokens, "output_tokens")
+        charge = _cost(cost)
+        with connection(self.path, write=True) as db:
+            _spec(db, campaign_id)
+            if not (req or in_tok or out_tok or charge):
+                return
+            payload = _json(
+                {
+                    "requests": req,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "cost": charge,
+                }
+            )
+            db.execute(
+                "INSERT INTO swarm_events(campaign_id,kind,at,proposer_usage) "
+                "VALUES(?, 'proposer_usage', ?, ?)",
+                (campaign_id, time.time(), payload),
+            )
+
+    def proposer_usage(self, campaign_id: str) -> dict[str, int | float]:
+        """Return cumulative persisted LLM proposer usage and cost for a campaign."""
+        with connection(self.path) as db:
+            return read_proposer_usage(db, campaign_id)
+
+    def spent_cost(self, campaign_id: str) -> float:
+        """Return cumulative attempt charges (including active reserves) plus proposer cost."""
+        with connection(self.path) as db:
+            return float(_spent_cost_decimal(db, campaign_id))
+
     @staticmethod
     def _submit(db: sqlite3.Connection, trial: Trial) -> bool:
         # Seed and fidelity hints belong to the trial, not the candidate's identity.
@@ -422,12 +481,7 @@ class SQLiteStore:
                 return None
             remaining = None
             if spec["max_cost"] is not None:
-                charges = db.execute(
-                    "SELECT CASE WHEN observation IS NULL THEN max(reserve,cost) ELSE cost END "
-                    "FROM swarm_attempts JOIN swarm_trials USING(trial_id) WHERE campaign_id=?",
-                    (campaign_id,),
-                )
-                spent = sum((Decimal(str(row[0])) for row in charges), Decimal(0))
+                spent = _spent_cost_decimal(db, campaign_id)
                 remaining = Decimal(str(spec["max_cost"])) - spent
             for row in db.execute(
                 _TRIAL + " WHERE t.campaign_id=? AND status='queued' ORDER BY t.rowid",

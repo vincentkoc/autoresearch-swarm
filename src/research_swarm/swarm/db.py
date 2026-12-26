@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -101,6 +103,32 @@ def _validate(db: sqlite3.Connection, schema: Schema | None) -> int:
     return int(version)
 
 
+_QUEUE_COLUMNS: dict[str, dict[str, str]] = {
+    "swarm_projects": {"snapshot": "TEXT"},
+    "swarm_campaigns": {
+        "ranking": "TEXT",
+        "exhausted_after": "INTEGER",
+        "panel_binding": "TEXT",
+    },
+    "swarm_events": {
+        "score": "REAL",
+        "replicates": "INTEGER",
+        "proposed_count": "INTEGER",
+        "accepted_count": "INTEGER",
+        "panel_evidence": "TEXT",
+        "proposer_usage": "TEXT",
+    },
+}
+
+
+def _ensure_queue_columns(db: sqlite3.Connection) -> None:
+    for table, additions in _QUEUE_COLUMNS.items():
+        present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        for name, kind in additions.items():
+            if name not in present:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
+
 def _migrate_v1(db: sqlite3.Connection, schema: Schema) -> None:
     # executescript commits an existing transaction before running its first statement.
     # Execute complete statements so triggers, additive upgrades and the version commit together.
@@ -111,31 +139,48 @@ def _migrate_v1(db: sqlite3.Connection, schema: Schema) -> None:
             db.execute(statement)
             statement = ""
     if schema == "queue":
-        columns = {
-            "swarm_projects": {"snapshot": "TEXT"},
-            "swarm_campaigns": {
-                "ranking": "TEXT",
-                "exhausted_after": "INTEGER",
-                "panel_binding": "TEXT",
-            },
-            "swarm_events": {
-                "score": "REAL",
-                "replicates": "INTEGER",
-                "proposed_count": "INTEGER",
-                "accepted_count": "INTEGER",
-                "panel_evidence": "TEXT",
-            },
-        }
-        for table, additions in columns.items():
-            present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
-            for name, kind in additions.items():
-                if name not in present:
-                    db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        _ensure_queue_columns(db)
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS swarm_panel_outcome ON swarm_events"
             "(campaign_id,kind,json_extract(panel_evidence,'$.key')) "
             "WHERE panel_evidence IS NOT NULL"
         )
+
+
+def proposer_usage_totals(
+    db: sqlite3.Connection, campaign_id: str
+) -> tuple[int, int, int, Decimal]:
+    """Read cumulative proposer usage (requests, input_tokens, output_tokens, cost)."""
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(swarm_events)")}
+    if "proposer_usage" not in columns:
+        return 0, 0, 0, Decimal(0)
+    rows = db.execute(
+        "SELECT proposer_usage FROM swarm_events "
+        "WHERE campaign_id=? AND kind='proposer_usage' AND proposer_usage IS NOT NULL",
+        (campaign_id,),
+    ).fetchall()
+    requests = 0
+    input_tokens = 0
+    output_tokens = 0
+    cost = Decimal(0)
+    for row in rows:
+        data = json.loads(row[0])
+        requests += int(data.get("requests", 0))
+        input_tokens += int(data.get("input_tokens", 0))
+        output_tokens += int(data.get("output_tokens", 0))
+        cost += Decimal(str(data.get("cost", 0.0)))
+    return requests, input_tokens, output_tokens, cost
+
+
+def read_proposer_usage(db: sqlite3.Connection, campaign_id: str) -> dict[str, int | float]:
+    """Return cumulative persisted proposer usage for a campaign without mutating schema."""
+    requests, input_tokens, output_tokens, cost = proposer_usage_totals(db, campaign_id)
+    return {
+        "requests": requests,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost": float(cost),
+    }
 
 
 def _enable_wal(db: sqlite3.Connection) -> None:
@@ -202,4 +247,6 @@ def connection(
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif roots[schema] not in tables:
                 _migrate_v1(db, schema)
+            elif schema == "queue":
+                _ensure_queue_columns(db)
         yield db

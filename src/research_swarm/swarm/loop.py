@@ -8,6 +8,7 @@ import math
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from itertools import chain, islice, product
 from typing import Protocol, runtime_checkable
 from uuid import NAMESPACE_URL, uuid5
@@ -25,6 +26,7 @@ from research_swarm.swarm.interfaces import (
 )
 from research_swarm.swarm.panels import PanelStudy
 from research_swarm.swarm.population import Population, Ranked
+from research_swarm.swarm.resources import _price
 from research_swarm.swarm.spec import search_work, validate_seed
 
 
@@ -401,6 +403,61 @@ class SwarmLoop:
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
             restore(previous)
+        read_usage = getattr(proposer, "proposer_usage", None)
+        record_proposer_usage = getattr(self.store, "record_proposer_usage", None)
+        read_store_usage = getattr(self.store, "proposer_usage", None)
+        read_spent_cost = getattr(self.store, "spent_cost", None)
+        proposer_priced = callable(read_usage) and (
+            (s.price_per_million_input_tokens or 0.0) > 0.0
+            or (s.price_per_million_output_tokens or 0.0) > 0.0
+        )
+
+        def _read_proposer_counts() -> tuple[int, int, int] | None:
+            if not callable(read_usage):
+                return None
+            raw = read_usage()
+            return (
+                int(raw.get("requests", 0)),
+                int(raw.get("input_tokens", 0)),
+                int(raw.get("output_tokens", 0)),
+            )
+
+        initial_counts = _read_proposer_counts()
+        prev_requests, prev_in, prev_out = (
+            initial_counts if initial_counts is not None else (0, 0, 0)
+        )
+
+        def _flush_proposer_usage() -> None:
+            nonlocal prev_requests, prev_in, prev_out
+            current = _read_proposer_counts()
+            if current is None:
+                return
+            cur_req, cur_in, cur_out = current
+            d_req = max(0, cur_req - prev_requests)
+            d_in = max(0, cur_in - prev_in)
+            d_out = max(0, cur_out - prev_out)
+            prev_requests, prev_in, prev_out = cur_req, cur_in, cur_out
+            if not (d_req or d_in or d_out):
+                return
+            if callable(record_proposer_usage):
+                delta_cost = _price(s, 0.0, d_in, d_out)
+                record_proposer_usage(
+                    s.campaign_id,
+                    requests=d_req,
+                    input_tokens=d_in,
+                    output_tokens=d_out,
+                    cost=delta_cost,
+                )
+
+        def _cost_exhausted() -> bool:
+            if s.max_cost is None or not callable(read_spent_cost):
+                return False
+            spent = Decimal(str(read_spent_cost(s.campaign_id)))
+            limit = Decimal(str(s.max_cost))
+            if spent > limit:
+                return True
+            return spent >= limit and (limit > 0 or proposer_priced)
+
         cursor += len(recorded)
         pending: set[asyncio.Task[bool]] = set()
         no_claim = False
@@ -431,6 +488,8 @@ class SwarmLoop:
                     reason = "target"
                 elif work_left == 0:
                     reason = "search_work_limit"
+                elif _cost_exhausted():
+                    reason = "cost_limit"
                 elif room > 0 and remaining_seconds() > 0 and cursor != exhausted_after:
                     try:
                         async with asyncio.timeout(
@@ -440,6 +499,8 @@ class SwarmLoop:
                     except TimeoutError:
                         batch = ()
                         reason = "proposal_timeout"
+                    finally:
+                        _flush_proposer_usage()
                     if not isinstance(batch, Sequence) or isinstance(
                         batch, (str, bytes, bytearray)
                     ):
@@ -489,7 +550,7 @@ class SwarmLoop:
                             declined_offers.clear()
 
                 if not (queued or running or pending) and (
-                    reason in {"target", "trial_limit", "search_work_limit"}
+                    reason in {"target", "trial_limit", "search_work_limit", "cost_limit"}
                     or cursor == exhausted_after
                 ):
                     break
@@ -497,6 +558,9 @@ class SwarmLoop:
                     reason = "time_limit"
                     slots = 0
                 elif no_claim and queued and not pending and not running:
+                    if _cost_exhausted():
+                        reason = "cost_limit"
+                        break
                     retry_after = getattr(self.worker, "retry_after", None)
                     delay = retry_after(s) if retry_after is not None else None
                     if delay is None:
@@ -539,6 +603,7 @@ class SwarmLoop:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            _flush_proposer_usage()
 
         cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
         if s.wait_for_candidates:
@@ -553,9 +618,23 @@ class SwarmLoop:
             checkpoints.record_panel_checkpoint(
                 s.campaign_id, binding, json.dumps([binding, cursor, ranking])
             )
+        _flush_proposer_usage()
         archive = self.population.archive
-        read_usage = getattr(proposer, "proposer_usage", None)
-        proposer_usage = dict(read_usage()) if callable(read_usage) else None
+        proposer_usage: dict[str, int] | None
+        if callable(read_store_usage):
+            persisted = read_store_usage(s.campaign_id)
+            if callable(read_usage) or any(
+                int(persisted[key]) > 0 for key in ("requests", "input_tokens", "output_tokens")
+            ):
+                proposer_usage = {
+                    "requests": int(persisted["requests"]),
+                    "input_tokens": int(persisted["input_tokens"]),
+                    "output_tokens": int(persisted["output_tokens"]),
+                }
+            else:
+                proposer_usage = None
+        else:
+            proposer_usage = dict(read_usage()) if callable(read_usage) else None
         return RunSummary(
             s.campaign_id,
             effective_mode,
