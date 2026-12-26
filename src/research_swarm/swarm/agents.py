@@ -8,12 +8,13 @@ import contextlib
 import json
 import math
 import os
+import shlex
 import signal
 import sys
 import tempfile
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from research_swarm.swarm.agent_guard import Role as Role
 from research_swarm.swarm.agent_guard import record_outcome
+from research_swarm.swarm.operators.providers import ProviderName, build_provider
 from research_swarm.swarm.process import guard_session
 
 
@@ -88,11 +90,13 @@ def _fake(role: Role, context: dict[str, Any], seed: int) -> str:
 
 
 async def _reply(job: Path) -> None:
-    from research_swarm.swarm.operators.llm import Ollama
-
     request = json.load(sys.stdin)
     role, data, seed = request["role"], request["context"], request["seed"]
-    model = request["model"]
+    model = request.get("model")
+    provider_name: ProviderName = request.get("provider", "ollama")
+    base_url = request.get("base_url")
+    api_key_env = request.get("api_key_env")
+    agent_command = request.get("agent_command")
 
     async def heartbeat() -> None:
         while True:
@@ -101,11 +105,18 @@ async def _reply(job: Path) -> None:
 
     pulse = asyncio.create_task(heartbeat())
     try:
-        if model is None:
+        if model is None and agent_command is None:
             raw = _fake(role, data, seed)
         else:
             prompt = json.dumps({"task": INSTRUCTIONS[role], "campaign_data": data})
-            raw = await Ollama(model)(prompt, SCHEMAS[role].model_json_schema(), seed)
+            generate = build_provider(
+                provider_name,
+                model=model,
+                base_url=base_url,
+                api_key_env=api_key_env,
+                agent_command=agent_command,
+            )
+            raw = await generate(prompt, SCHEMAS[role].model_json_schema(), seed)
         advice = SCHEMAS[role].model_validate_json(raw)
         recipe = (
             advice
@@ -129,14 +140,37 @@ async def ask_agent(
     timeout: float,
     jobs: Path,
     seed: int = 0,
+    provider: ProviderName = "ollama",
+    base_url: str | None = None,
+    api_key_env: str | None = None,
+    agent_command: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Return typed advice or an explicit failure. A null model selects the deterministic fake."""
     if role not in SCHEMAS or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Choose an advisory role and a positive finite timeout")
+    if provider not in ("ollama", "openai", "anthropic", "agent"):
+        raise ValueError(f"Unsupported provider: {provider!r}")
     if model is not None and not model.strip():
         raise ValueError("Model name must be nonempty")
+    if agent_command is not None:
+        if not agent_command or any(not part for part in agent_command):
+            raise ValueError("Agent command must be nonempty")
+        if provider != "agent":
+            raise ValueError("--agent-command requires --provider agent")
+    elif provider == "agent" and model is not None:
+        raise ValueError("agent provider requires --agent-command")
     payload = json.dumps(
-        dict(role=role, context=context, seed=seed, model=model), allow_nan=False
+        {
+            "role": role,
+            "context": context,
+            "seed": seed,
+            "model": model,
+            "provider": provider,
+            "base_url": base_url,
+            "api_key_env": api_key_env,
+            "agent_command": list(agent_command) if agent_command is not None else None,
+        },
+        allow_nan=False,
     ).encode()
     jobs.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=role + "-", dir=jobs) as temporary:
@@ -186,9 +220,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("campaign")
     parser.add_argument("--db", type=Path, help="Local swarm campaign database")
     parser.add_argument("--attempt", help="Failed attempt ID for the diagnoser")
-    provider = parser.add_mutually_exclusive_group(required=True)
-    provider.add_argument("--model", help="Installed local Ollama model")
-    provider.add_argument("--fake", action="store_true", help="Use the deterministic test provider")
+    selector = parser.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--model", help="Model name for the configured provider")
+    selector.add_argument("--fake", action="store_true", help="Use the deterministic test provider")
+    selector.add_argument(
+        "--agent-command",
+        help="External agent command line (shell-split into argv; used with --provider agent)",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("ollama", "openai", "anthropic", "agent"),
+        default="ollama",
+        help="Model or external agent provider",
+    )
+    parser.add_argument("--base-url", help="Override provider base URL")
+    parser.add_argument("--api-key-env", help="Environment variable holding the provider API key")
     parser.add_argument("--timeout", type=float, default=10, help="Hard deadline in seconds")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--count", type=int, default=1, help="Number of parallel recipe proposals")
@@ -287,6 +333,8 @@ async def _advise(
 ) -> dict[str, Any]:
     context = _inputs(database, args)
     jobs = database.with_name(database.name + ".agent-jobs")
+    raw_command = getattr(args, "agent_command", None)
+    agent_command = shlex.split(raw_command) if isinstance(raw_command, str) else raw_command
     replies = await asyncio.gather(
         *(
             provider(
@@ -296,6 +344,10 @@ async def _advise(
                 timeout=args.timeout,
                 seed=args.seed + i,
                 jobs=jobs,
+                provider=getattr(args, "provider", "ollama"),
+                base_url=getattr(args, "base_url", None),
+                api_key_env=getattr(args, "api_key_env", None),
+                agent_command=agent_command,
             )
             for i in range(args.count)
         )
@@ -314,6 +366,6 @@ if __name__ == "__main__":
         signal.setitimer(signal.ITIMER_REAL, max(1e-6, float(sys.argv[2]) - time.monotonic()))
         asyncio.run(_reply(Path(sys.argv[1])))
     except Exception as exc:
-        # Provider output may contain task data. Report the error class without echoing it.
-        print(f"Agent response failed: {type(exc).__name__}", file=sys.stderr)
+        detail = " ".join(str(exc).split())[:256]
+        print(f"Agent response failed: {type(exc).__name__}: {detail}", file=sys.stderr)
         sys.exit(1)

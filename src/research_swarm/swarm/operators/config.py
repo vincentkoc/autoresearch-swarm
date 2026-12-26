@@ -1,6 +1,7 @@
 """Factories for the swarm run command's proposer and selection_policy hooks."""
 
 import random
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,17 +12,18 @@ from research_swarm.swarm.operators import (
     Crossover,
     EnsembleAdd,
     NewSeed,
-    Ollama,
     OptunaSampler,
     ParamMutation,
     Range,
     TextRewrite,
+    build_provider,
 )
 from research_swarm.swarm.operators.bandit import DEFAULT_EXPLORATION
 from research_swarm.swarm.operators.choices import ChoiceRewrite
 from research_swarm.swarm.operators.factorial import FiniteMutation
 from research_swarm.swarm.operators.params import Scalar
 from research_swarm.swarm.operators.portfolio import ReplicatedSelection, SearchPortfolio
+from research_swarm.swarm.operators.providers import JsonMode, ProviderName
 
 
 class SearchOptions(BaseModel):
@@ -48,10 +50,19 @@ class SearchOptions(BaseModel):
     seed_std: float = Field(default=0.0, ge=0)
     threshold: float = Field(default=1.96, ge=0)
     replicate: bool = True
+    provider: ProviderName = "ollama"
     model: str | None = None
+    host: str | None = None
     port: int = Field(default=11434, gt=0, le=65535)
+    base_url: str | None = None
+    api_key_env: str | None = None
+    max_tokens: int = Field(default=4096, ge=1)
+    json_mode: JsonMode = "json_schema"
+    agent_command: list[str] | None = None
     objective: str = ""
     path: str | None = None
+    paths: list[str] | None = None
+    repo_dir: str | None = None
     source: str | None = None
     revision: str | None = None
 
@@ -86,19 +97,51 @@ class SearchOptions(BaseModel):
             elif name == "new-seed":
                 operators[name] = NewSeed(rng)
             else:
-                if not self.model or not self.objective:
-                    raise ValueError("model operators need a local model and objective")
-                llm = Ollama(self.model, port=self.port)
+                if not self.objective:
+                    raise ValueError("model operators need an objective")
+                if self.provider == "agent":
+                    if not self.agent_command:
+                        raise ValueError("agent provider requires agent_command")
+                elif not self.model:
+                    raise ValueError("model operators need a model and objective")
+                task_path = (
+                    Path(self.repo_dir) if self.repo_dir is not None else Path(spec.task_dir)
+                )
+                agent_cwd = task_path if task_path.is_dir() else None
+                llm = build_provider(
+                    self.provider,
+                    model=self.model,
+                    host=self.host,
+                    port=self.port,
+                    base_url=self.base_url,
+                    api_key_env=self.api_key_env,
+                    max_tokens=self.max_tokens,
+                    json_mode=self.json_mode,
+                    agent_command=self.agent_command,
+                    cwd=agent_cwd,
+                )
                 if name == "llm-code-diff":
-                    if self.source is None or not self.path or not self.revision:
-                        raise ValueError("code-diff requires source, path and revision")
-                    operators[name] = CodeDiff(
-                        llm,
-                        self.objective,
-                        path=self.path,
-                        source=self.source,
-                        revision=self.revision,
-                    )
+                    if self.source is not None:
+                        if not self.path or self.paths is not None:
+                            raise ValueError("code-diff with inline source requires path only")
+                        operators[name] = CodeDiff(
+                            llm,
+                            self.objective,
+                            path=self.path,
+                            source=self.source,
+                            revision=self.revision,
+                        )
+                    else:
+                        if not self.path and not self.paths:
+                            raise ValueError("code-diff requires path or paths")
+                        operators[name] = CodeDiff(
+                            llm,
+                            self.objective,
+                            path=self.path,
+                            paths=self.paths,
+                            repo_dir=task_path,
+                            revision=self.revision,
+                        )
                 elif name == "llm-choice-rewrite":
                     if not finite or finite.keys() != self.space.keys():
                         raise ValueError("choice rewrite requires string-valued domains")

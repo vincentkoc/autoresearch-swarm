@@ -1,0 +1,595 @@
+"""Tests for multi-provider LLM/agent backends, cumulative/multi-file CodeDiff, and config."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import threading
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from research_swarm.swarm import agents
+from research_swarm.swarm.interfaces import CampaignSpec, Candidate
+from research_swarm.swarm.operators import (
+    Anthropic,
+    CodeDiff,
+    Ollama,
+    OpenAICompatible,
+    ProviderError,
+    SubprocessAgent,
+    TextRewrite,
+    build_provider,
+)
+from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.llm import Ollama as LegacyOllama
+
+SPEC = CampaignSpec(
+    campaign_id="providers-test",
+    metric="loss",
+    direction="minimize",
+    command=("train",),
+    max_workers=2,
+    max_trials=10,
+)
+
+
+def _start_server(
+    handler_cls: type[BaseHTTPRequestHandler],
+) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{server.server_port}"
+
+
+def test_ollama_url_resolution_and_legacy_reexport(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert LegacyOllama is Ollama
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
+    assert Ollama("llama3").url == "http://127.0.0.1:11434/api/generate"
+    assert Ollama("llama3", port=11435).url == "http://127.0.0.1:11435/api/generate"
+    assert Ollama("llama3", host="gpu-box", port=11435).url == "http://gpu-box:11435/api/generate"
+
+    monkeypatch.setenv("OLLAMA_HOST", "remote-ollama:11436")
+    assert Ollama("llama3").url == "http://remote-ollama:11436/api/generate"
+    monkeypatch.setenv("OLLAMA_HOST", "https://ollama.example.com/")
+    assert Ollama("llama3").url == "https://ollama.example.com/api/generate"
+
+    # Explicit host and base_url take precedence over OLLAMA_HOST.
+    assert Ollama("llama3", host="10.0.0.2", port=11434).url == "http://10.0.0.2:11434/api/generate"
+    assert (
+        Ollama("llama3", host="10.0.0.2", base_url="http://override:8080/").url
+        == "http://override:8080/api/generate"
+    )
+
+
+async def test_ollama_posts_expected_payload() -> None:
+    captured: dict[str, Any] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers["Content-Length"])
+            captured["path"] = self.path
+            captured["body"] = json.loads(self.rfile.read(length))
+            payload = json.dumps({"response": '{"x": 1}'}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        provider = Ollama("qwen2.5", base_url=base_url, num_predict=1024, timeout=5.0)
+        schema = {"type": "object", "properties": {"x": {"type": "integer"}}}
+        result = await provider("hello", schema, 42)
+        assert result == '{"x": 1}'
+        assert captured["path"] == "/api/generate"
+        assert captured["body"]["model"] == "qwen2.5"
+        assert captured["body"]["format"] == schema
+        assert captured["body"]["options"] == {"seed": 42, "num_predict": 1024}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("json_mode", ["json_schema", "json_object", "none"])
+async def test_openai_compatible_modes_headers_and_fence_stripping(
+    json_mode: str,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers["Content-Length"])
+            captured["path"] = self.path
+            captured["auth"] = self.headers.get("Authorization")
+            captured["custom"] = self.headers.get("X-Title")
+            captured["body"] = json.loads(self.rfile.read(length))
+            content = '```json\n{"content": "ok", "rationale": "clean"}\n```'
+            payload = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": content}}]}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        secret = "sk-super-secret-value-12345"
+        provider = OpenAICompatible(
+            "gpt-4o-mini",
+            base_url=f"{base_url}/v1",
+            api_key=secret,
+            max_tokens=512,
+            temperature=0.2,
+            json_mode=json_mode,  # type: ignore[arg-type]
+            extra_headers={"X-Title": "swarm-test"},
+            timeout=5.0,
+        )
+        assert secret not in repr(provider)
+        schema = {
+            "type": "object",
+            "properties": {"content": {"type": "string"}, "rationale": {"type": "string"}},
+            "required": ["content", "rationale"],
+            "additionalProperties": False,
+        }
+        out = await provider("rewrite", schema, 7)
+        assert json.loads(out) == {"content": "ok", "rationale": "clean"}
+        assert captured["path"] == "/v1/chat/completions"
+        assert captured["auth"] == f"Bearer {secret}"
+        assert captured["custom"] == "swarm-test"
+        assert captured["body"]["temperature"] == 0.2
+        assert captured["body"]["max_tokens"] == 512
+        assert captured["body"]["seed"] == 7
+        if json_mode == "json_schema":
+            assert captured["body"]["response_format"] == {
+                "type": "json_schema",
+                "json_schema": {"name": "proposal", "strict": True, "schema": schema},
+            }
+        elif json_mode == "json_object":
+            assert captured["body"]["response_format"] == {"type": "json_object"}
+            assert captured["body"]["messages"][0]["role"] == "system"
+        else:
+            assert "response_format" not in captured["body"]
+            assert captured["body"]["messages"][0]["role"] == "system"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def test_openai_compatible_loopback_keyless_and_no_key_leakage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    captured_auth: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            captured_auth.append(self.headers.get("Authorization"))
+            payload = json.dumps({"choices": [{"message": {"content": '{"ok": true}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        local = OpenAICompatible("local-model", base_url=f"{base_url}/v1")
+        assert await local("hi", {"type": "object"}, 1) == '{"ok": true}'
+        assert captured_auth == [None]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    # Non-loopback without API key fails clearly without leaking anything.
+    remote = OpenAICompatible("gpt-4o", base_url="https://api.openai.com/v1")
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        await remote("hi", {"type": "object"}, 1)
+
+    # HTTP errors must never leak the secret key even if embedded in an error string.
+    secret = "sk-leak-check-98765"
+
+    async def boom(*args: object, **kwargs: object) -> httpx.Response:
+        raise httpx.RequestError(f"upstream failed for token {secret}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", boom)
+    with pytest.raises(httpx.HTTPError) as exc_info:
+        await OpenAICompatible("gpt-4o", api_key=secret)("hi", {"type": "object"}, 1)
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+async def test_anthropic_forced_tool_use_and_headers() -> None:
+    captured: dict[str, Any] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers["Content-Length"])
+            captured["path"] = self.path
+            captured["version"] = self.headers.get("anthropic-version")
+            captured["key"] = self.headers.get("x-api-key")
+            captured["body"] = json.loads(self.rfile.read(length))
+            payload = json.dumps(
+                {
+                    "content": [
+                        {"type": "text", "text": "thinking"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "emit_proposal",
+                            "input": {"content": "better", "rationale": "shorter"},
+                        },
+                    ]
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        secret = "sk-ant-secret-xyz"
+        provider = Anthropic(
+            "claude-sonnet-4-20250514",
+            api_key=secret,
+            base_url=base_url,
+            max_tokens=2048,
+            timeout=5.0,
+        )
+        assert secret not in repr(provider)
+        schema = {
+            "type": "object",
+            "properties": {"content": {"type": "string"}, "rationale": {"type": "string"}},
+            "required": ["content", "rationale"],
+            "additionalProperties": False,
+        }
+        raw = await provider("improve", schema, 9)
+        assert json.loads(raw) == {"content": "better", "rationale": "shorter"}
+        assert captured["path"] == "/v1/messages"
+        assert captured["version"] == "2023-06-01"
+        assert captured["key"] == secret
+        assert captured["body"]["tool_choice"] == {"type": "tool", "name": "emit_proposal"}
+        assert captured["body"]["tools"][0]["name"] == "emit_proposal"
+        assert captured["body"]["tools"][0]["input_schema"] == schema
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def test_subprocess_agent_executes_parses_fences_and_times_out(tmp_path: Path) -> None:
+    script = (
+        "import json, os, sys; "
+        "req = json.load(sys.stdin); "
+        "val = ':'.join([str(req['prompt']), str(req['seed']), str(os.environ.get('AGENT_TAG'))]); "
+        "out = {'content': val, 'rationale': 'from-agent'}; "
+        "print('Note:' + chr(10) + '```json' + chr(10) + json.dumps(out) + chr(10) + '```')"
+    )
+    agent = SubprocessAgent(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={"AGENT_TAG": "v1"},
+        timeout=5.0,
+    )
+    raw = await agent("hello", {"type": "object"}, 12)
+    assert json.loads(raw) == {"content": "hello:12:v1", "rationale": "from-agent"}
+
+    failing = SubprocessAgent(
+        [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(2)"]
+    )
+    with pytest.raises(ProviderError, match="boom"):
+        await failing("hello", {"type": "object"}, 1)
+
+    hanging = SubprocessAgent(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        timeout=0.2,
+    )
+    with pytest.raises(TimeoutError):
+        await hanging("hello", {"type": "object"}, 1)
+
+
+async def test_code_diff_cumulative_multi_generation_edits(tmp_path: Path) -> None:
+    base_source = (
+        "LEARNING_RATE = 0.08\n"
+        "WEIGHT_DECAY = 0.01\n"
+        "\n"
+        "def train():\n"
+        "    steps = 10\n"
+        "    return LEARNING_RATE * steps\n"
+        "\n"
+        "BATCH_SIZE = 32\n"
+    )
+    (tmp_path / "train.py").write_text(base_source, encoding="utf-8")
+    seen_current_files: list[str] = []
+
+    async def fake(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        ctx = json.loads(prompt)
+        seen_current_files.append(ctx["source"]["current_file"])
+        if len(seen_current_files) == 1:
+            return json.dumps(
+                {
+                    "before": "LEARNING_RATE = 0.08",
+                    "after": "LEARNING_RATE = 0.04",
+                    "rationale": "halve learning rate",
+                }
+            )
+        return json.dumps(
+            {
+                "before": "BATCH_SIZE = 32",
+                "after": "BATCH_SIZE = 64",
+                "rationale": "double batch size on top of gen 1",
+            }
+        )
+
+    op = CodeDiff(fake, "minimize loss", path="train.py", source=base_source, revision="rev0")
+    root = Candidate(candidate_id="root")
+
+    (gen1,) = await op.propose(SPEC, [root], 1)
+    assert gen1.diff and "LEARNING_RATE = 0.04" in gen1.diff
+    assert gen1.source_revision == "rev0"
+
+    (gen2,) = await op.propose(SPEC, [gen1], 1)
+    # Gen 2 must have seen Gen 1's edited file content, not the stale base file!
+    assert "LEARNING_RATE = 0.04" in seen_current_files[1]
+    assert "LEARNING_RATE = 0.08" not in seen_current_files[1]
+
+    # Gen 2's cumulative diff against base contains BOTH hunk A and hunk B!
+    assert gen2.diff is not None
+    assert "LEARNING_RATE = 0.04" in gen2.diff
+    assert "BATCH_SIZE = 64" in gen2.diff
+
+    subprocess.run(["git", "apply", "-"], cwd=tmp_path, input=gen2.diff, text=True, check=True)
+    applied = (tmp_path / "train.py").read_text(encoding="utf-8")
+    assert "LEARNING_RATE = 0.04" in applied
+    assert "BATCH_SIZE = 64" in applied
+    assert "LEARNING_RATE = 0.08" not in applied
+    assert "BATCH_SIZE = 32" not in applied
+
+
+async def test_code_diff_cumulative_no_trailing_newline_roundtrip(tmp_path: Path) -> None:
+    base_source = "a = 1\nb = 2"
+    (tmp_path / "noeol.py").write_text(base_source, encoding="utf-8")
+
+    async def fake(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        ctx = json.loads(prompt)
+        if "b = 2" in ctx["source"]["current_file"]:
+            return json.dumps({"before": "b = 2", "after": "b = 3", "rationale": "gen1"})
+        return json.dumps({"before": "a = 1", "after": "a = 10", "rationale": "gen2"})
+
+    op = CodeDiff(fake, "edit", path="noeol.py", source=base_source, revision="rev0")
+    (gen1,) = await op.propose(SPEC, [Candidate(candidate_id="root")], 1)
+    (gen2,) = await op.propose(SPEC, [gen1], 1)
+    assert gen2.diff is not None
+    subprocess.run(["git", "apply", "-"], cwd=tmp_path, input=gen2.diff, text=True, check=True)
+    assert (tmp_path / "noeol.py").read_text(encoding="utf-8") == "a = 10\nb = 3"
+
+
+async def test_code_diff_multifile_from_repo_dir_and_path_validation(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "model.py").write_text("HIDDEN = 64\n", encoding="utf-8")
+    (tmp_path / "src" / "train.py").write_text("EPOCHS = 5\n", encoding="utf-8")
+    (tmp_path / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+
+    call_count = 0
+
+    async def fake(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        nonlocal call_count
+        call_count += 1
+        ctx = json.loads(prompt)
+        if call_count == 1:
+            assert set(ctx["source"]["current_files"]) == {"src/model.py", "src/train.py"}
+            return json.dumps(
+                {
+                    "edits": [
+                        {"path": "src/model.py", "before": "HIDDEN = 64", "after": "HIDDEN = 128"}
+                    ],
+                    "rationale": "widen hidden layer",
+                }
+            )
+        if call_count == 2:
+            # Unauthorized path must be rejected.
+            return json.dumps(
+                {
+                    "edits": [{"path": "secret.py", "before": "SECRET = 1", "after": "SECRET = 2"}],
+                    "rationale": "bad path",
+                }
+            )
+        assert ctx["source"]["current_files"]["src/model.py"] == "HIDDEN = 128\n"
+        return json.dumps(
+            {
+                "edits": [{"path": "src/train.py", "before": "EPOCHS = 5", "after": "EPOCHS = 10"}],
+                "rationale": "train longer",
+            }
+        )
+
+    op = CodeDiff(
+        fake,
+        "improve accuracy",
+        repo_dir=tmp_path,
+        paths=["src/model.py", "src/train.py"],
+    )
+    assert len(op.revision) == 64  # defaulted to SHA-256 content digest
+
+    (gen1,) = await op.propose(SPEC, [Candidate(candidate_id="root")], 1)
+    assert await op.propose(SPEC, [gen1], 1) == []
+    assert op.errors == 1
+
+    (gen2,) = await op.propose(SPEC, [gen1], 1)
+    assert gen2.diff is not None
+    subprocess.run(["git", "apply", "-"], cwd=tmp_path, input=gen2.diff, text=True, check=True)
+    assert (tmp_path / "src" / "model.py").read_text(encoding="utf-8") == "HIDDEN = 128\n"
+    assert (tmp_path / "src" / "train.py").read_text(encoding="utf-8") == "EPOCHS = 10\n"
+    assert (tmp_path / "secret.py").read_text(encoding="utf-8") == "SECRET = 1\n"
+
+    # Unsafe paths are rejected at construction.
+    with pytest.raises(ValueError):
+        CodeDiff(fake, "bad", repo_dir=tmp_path, paths=["../escape.py"])
+
+    # In a git repo root, omitted revision defaults to git HEAD.
+    git_dir = tmp_path / "git-repo"
+    git_dir.mkdir()
+    (git_dir / "main.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=git_dir, check=True)
+    subprocess.run(["git", "add", "main.py"], cwd=git_dir, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+        cwd=git_dir,
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_dir, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    git_op = CodeDiff(fake, "improve", repo_dir=git_dir, path="main.py")
+    assert git_op.revision == head
+
+
+def test_search_options_wires_providers_and_repo_dir_paths(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("Y = 2\n", encoding="utf-8")
+
+    # OpenAI provider + multi-file CodeDiff loaded from repo_dir without inline source.
+    opts = SearchOptions.model_validate(
+        {
+            "operators": ["llm-code-diff"],
+            "provider": "openai",
+            "model": "gpt-4o",
+            "base_url": "http://127.0.0.1:8000/v1",
+            "api_key_env": "CUSTOM_OPENAI_KEY",
+            "max_tokens": 2048,
+            "json_mode": "json_object",
+            "objective": "reduce loss",
+            "repo_dir": str(tmp_path),
+            "paths": ["a.py", "b.py"],
+        }
+    )
+    portfolio = opts.build(SPEC)
+    op = portfolio.operators["llm-code-diff"]
+    assert isinstance(op, CodeDiff)
+    assert isinstance(op.generate, OpenAICompatible)
+    assert op.generate.api_key_env == "CUSTOM_OPENAI_KEY"
+    assert op.generate.json_mode == "json_object"
+    assert op.paths == ("a.py", "b.py")
+
+    # Anthropic provider + TextRewrite.
+    anth_opts = SearchOptions.model_validate(
+        {
+            "operators": ["llm-text-rewrite"],
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-20250514",
+            "objective": "shorten",
+        }
+    )
+    anth_op = anth_opts.build(SPEC).operators["llm-text-rewrite"]
+    assert isinstance(anth_op, TextRewrite)
+    assert isinstance(anth_op.generate, Anthropic)
+
+    # SubprocessAgent provider + single path loaded from spec.task_dir automatically.
+    agent_opts = SearchOptions.model_validate(
+        {
+            "operators": ["llm-code-diff"],
+            "provider": "agent",
+            "agent_command": [sys.executable, "-c", "pass"],
+            "objective": "optimize",
+            "path": "a.py",
+        }
+    )
+    spec_with_dir = replace(SPEC, task_dir=str(tmp_path))
+    agent_op = agent_opts.build(spec_with_dir).operators["llm-code-diff"]
+    assert isinstance(agent_op, CodeDiff)
+    assert isinstance(agent_op.generate, SubprocessAgent)
+    assert agent_op.source == "X = 1\n"
+
+    # Factory validation.
+    with pytest.raises(ValueError):
+        build_provider("openai", model=None)
+    with pytest.raises(ValueError):
+        build_provider("agent", agent_command=None)
+
+
+async def test_agents_supports_new_providers_and_reports_sanitized_errors(tmp_path: Path) -> None:
+    parser = argparse.ArgumentParser()
+    agents.add_arguments(parser)
+    cmd_str = shlex.join([sys.executable, "-c", "pass"])
+    parsed = parser.parse_args(
+        [
+            "reporter",
+            "camp",
+            "--provider",
+            "agent",
+            "--agent-command",
+            cmd_str,
+        ]
+    )
+    assert parsed.provider == "agent"
+    assert shlex.split(parsed.agent_command) == [sys.executable, "-c", "pass"]
+
+    agent_script = (
+        "import json, sys; "
+        "req = json.load(sys.stdin); "
+        "print(json.dumps({'summary': 'agent-ok:' + str(req['seed'])}))"
+    )
+    ok_reply = await agents.ask_agent(
+        "reporter",
+        {"campaign": "c1", "purpose": "test"},
+        model=None,
+        provider="agent",
+        agent_command=[sys.executable, "-c", agent_script],
+        timeout=5,
+        jobs=tmp_path,
+        seed=3,
+    )
+    assert ok_reply == {"role": "reporter", "status": "ok", "advice": {"summary": "agent-ok:3"}}
+
+    fail_script = "import sys; sys.stderr.write('custom failure detail\nline2'); sys.exit(1)"
+    fail_reply = await agents.ask_agent(
+        "reporter",
+        {"campaign": "c1", "purpose": "test"},
+        model=None,
+        provider="agent",
+        agent_command=[sys.executable, "-c", fail_script],
+        timeout=5,
+        jobs=tmp_path,
+    )
+    assert fail_reply["status"] == "failed"
+    assert "Agent response failed: ProviderError:" in fail_reply["error"]
+    assert "custom failure detail" in fail_reply["error"]
