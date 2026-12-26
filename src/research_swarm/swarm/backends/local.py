@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from research_swarm.swarm.backends.capacity import Slots
 from research_swarm.swarm.backends.gpu_time import GPU_UUID, GPUTimeStore, sample_allocation
@@ -21,6 +22,9 @@ from research_swarm.swarm.data_stage import Stage, local_stage, verify_local_sta
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
 from research_swarm.swarm.process import run_async
 from research_swarm.swarm.resources import workload_started
+
+if TYPE_CHECKING:
+    from research_swarm.swarm.backends.warm import WarmBackend
 
 
 async def _tail(stream: asyncio.StreamReader) -> bytes:
@@ -206,14 +210,23 @@ class LocalBackend:
         )
 
 
-def from_spec(spec: CampaignSpec) -> LocalBackend:
+def from_spec(spec: CampaignSpec) -> LocalBackend | WarmBackend:
     """Bind a local device and data directory from campaign options.backend.
 
-    Setting sample_gpu_time declares the full UUID device (or devices_mib set)
-    dedicated to this controller from first dispatch until drain. Shared devices
-    and capacity already allocated outside that window require allocator telemetry.
+    Setting warm=True returns a WarmBackend keeping persistent worker processes
+    alive across trials. Setting sample_gpu_time declares the full UUID device
+    (or devices_mib set) dedicated to this controller from first dispatch until
+    drain. Shared devices and capacity already allocated outside that window
+    require allocator telemetry.
     """
     options = dict(getattr(spec, "options", {}).get("backend", {}))
+    warm = options.pop("warm", False)
+    if type(warm) is not bool:
+        raise ValueError("options.backend.warm must be a boolean")
+    if warm:
+        from research_swarm.swarm.backends.warm import from_spec as warm_from_spec
+
+        return warm_from_spec(spec)
     data = options.pop("data_dir", None)
     if spec.resource == "gpu" and options.get("device", "cpu") == "cpu":
         raise ValueError("set options.backend.device to mps or cuda for GPU trials")

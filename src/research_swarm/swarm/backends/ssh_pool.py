@@ -1,9 +1,8 @@
-"""Dispatch to dedicated, already provisioned EC2 hosts through OpenSSH.
+"""Dispatch to dedicated SSH hosts (plain SSH or EC2-managed) through OpenSSH.
 
-Install the swarm and its keeper systemd service on each Linux host. The SSH
-account belongs to the swarm group, can bind the configured read-only mount,
-and has the workload checkout at task_dir. Configure a stable SSH alias for
-each instance. The location volume and NVMe roots are existing mounted paths.
+Plain SSH hosts require only SSH access and the workload checkout at task_dir.
+When EC2 instance_id and region are configured, the controller manages stop/start
+protection and defaults require_keeper=True for the optional systemd idle keeper.
 """
 
 from __future__ import annotations
@@ -28,21 +27,33 @@ from research_swarm.swarm.process import run as run_command
 @dataclass(frozen=True, kw_only=True)
 class PoolHost:
     target: str
-    instance_id: str
-    region: str
     task_dir: str
+    instance_id: str | None = None
+    region: str | None = None
+    require_keeper: bool | None = None
     python: str = "python3"
     device: str = "cuda"
     data: BootData | None = None
+
+    def __post_init__(self) -> None:
+        if (self.instance_id is None) != (self.region is None):
+            raise ValueError("instance_id and region must both be set or both be None")
+        if self.instance_id is not None and (not self.instance_id or not self.region):
+            raise ValueError("instance_id and region must be non-empty when set")
+        if self.require_keeper is None:
+            object.__setattr__(self, "require_keeper", self.instance_id is not None)
+        elif type(self.require_keeper) is not bool:
+            raise ValueError("require_keeper must be a boolean")
 
 
 class SSHPoolBackend:
     startup_timeout_seconds = 2640.0  # EC2 readiness plus the worker-local data copy.
 
     def __init__(self, hosts: list[PoolHost], *, ssh: str = "ssh", aws: str = "aws") -> None:
+        ec2_hosts = [h for h in hosts if h.instance_id is not None]
         if len({h.target for h in hosts}) != len(hosts) or len(
-            {(h.region, h.instance_id) for h in hosts}
-        ) != len(hosts):
+            {(h.region, h.instance_id) for h in ec2_hosts}
+        ) != len(ec2_hosts):
             raise ValueError("pool hosts and instance identities must be unique")
         if any(
             not h.target or h.target.startswith("-") or any(c.isspace() for c in h.target)
@@ -58,11 +69,14 @@ class SSHPoolBackend:
         return 0 if self._stopping else self._slots.free(spec)
 
     async def _ec2(self, host: PoolHost, *args: str, timeout: float = 60.0) -> str:
+        assert host.region is not None and host.instance_id is not None
         return await remote.command(
             [self.aws, "ec2", *args, "--region", host.region, "--output", "json"], timeout=timeout
         )
 
     async def _prepare_host(self, host: PoolHost) -> None:
+        if host.instance_id is None:
+            return
         # Configure both attributes before allowing a stopped instance to boot.
         await self._ec2(
             host,
@@ -117,6 +131,7 @@ class SSHPoolBackend:
                 payload = remote.request(spec, attempt, host.task_dir, host.device)
                 payload["data"] = asdict(host.data) if host.data else None
                 payload["acknowledge_start"] = True
+                payload["require_keeper"] = bool(host.require_keeper)
                 failure_class = "remote_dispatch"
                 output = await remote.command(
                     [
@@ -155,7 +170,8 @@ class SSHPoolBackend:
         if self._slots.active:
             raise RuntimeError("pool is draining active attempts")
         for host in self._available:
-            await self._ec2(host, "stop-instances", "--instance-ids", host.instance_id)
+            if host.instance_id is not None:
+                await self._ec2(host, "stop-instances", "--instance-ids", host.instance_id)
 
 
 def from_spec(spec: CampaignSpec) -> SSHPoolBackend:
@@ -170,8 +186,13 @@ def from_spec(spec: CampaignSpec) -> SSHPoolBackend:
 
 
 async def run_on_host(payload: dict[str, Any], activity: Path = ACTIVITY) -> None:
-    run_command(["systemctl", "is-active", "--quiet", "research-swarm-keeper.service"], check=True)
-    with active(activity):
+    if payload.get("require_keeper", False):
+        run_command(
+            ["systemctl", "is-active", "--quiet", "research-swarm-keeper.service"], check=True
+        )
+        with active(activity):
+            await remote.run(payload)
+    else:
         await remote.run(payload)
 
 

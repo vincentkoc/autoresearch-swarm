@@ -215,3 +215,110 @@ def test_detached_keeper_stops_only_after_activity_finished(tmp_path: Path) -> N
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+async def test_plain_ssh_host_runs_without_aws_or_systemd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FIXTURE", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    # Both aws and systemctl fail if invoked — plain SSH hosts must not touch either.
+    aws = executable(
+        tmp_path,
+        "aws",
+        'import os\nopen(os.environ["FIXTURE"] + "/aws-called", "w").close()\n'
+        "raise SystemExit(9)\n",
+    )
+    executable(
+        tmp_path,
+        "systemctl",
+        'import os\nopen(os.environ["FIXTURE"] + "/systemctl-called", "w").close()\n'
+        "raise SystemExit(9)\n",
+    )
+    ssh = executable(
+        tmp_path,
+        "ssh",
+        """
+import asyncio, json, sys
+from research_swarm.swarm.backends import ssh_pool
+assert sys.argv[-2] in {"gpu-box-1", "gpu-box-2"}
+assert sys.argv[-1] == "python3 -m research_swarm.swarm.backends.ssh_pool run"
+asyncio.run(ssh_pool.run_on_host(json.load(sys.stdin)))
+""",
+    )
+    host1 = PoolHost(target="gpu-box-1", task_dir=str(tmp_path), device="cpu")
+    host2 = PoolHost(target="gpu-box-2", task_dir=str(tmp_path), device="cpu")
+    assert host1.instance_id is None and host1.region is None and host1.require_keeper is False
+    pool = SSHPoolBackend([host1, host2], aws=aws, ssh=ssh)
+    script = """
+import json, os
+from pathlib import Path
+Path(os.environ["SWARM_METRICS"]).write_text(json.dumps({"score": 21}))
+"""
+    trial = Trial(
+        trial_id="plain-trial",
+        campaign_id="demo",
+        seed=0,
+        fidelity=1,
+        candidate=Candidate(candidate_id="one"),
+    )
+    attempt = Attempt(attempt_id="plain-1", trial=trial, worker_id="w", number=1, started_at=0)
+    spec = CampaignSpec(
+        campaign_id="demo",
+        direction="maximize",
+        metric="score",
+        command=(sys.executable, "-c", script),
+        max_workers=2,
+        max_trials=2,
+    )
+    result = await pool.execute(spec, attempt)
+    assert result.status == "ok" and result.metrics == {"score": 21}
+    assert pool.free_slots(spec) == 2
+    await pool.stop()
+    assert pool.free_slots(spec) == 0
+    assert not (tmp_path / "aws-called").exists()
+    assert not (tmp_path / "systemctl-called").exists()
+
+
+def test_pool_host_validation_and_from_spec_for_plain_ssh(tmp_path: Path) -> None:
+    from research_swarm.swarm.backends.ssh_pool import from_spec
+
+    with pytest.raises(ValueError, match="both be set or both be None"):
+        PoolHost(target="bad-1", task_dir=".", instance_id="i-123")
+    with pytest.raises(ValueError, match="both be set or both be None"):
+        PoolHost(target="bad-2", task_dir=".", region="us-east-1")
+    with pytest.raises(ValueError, match="unique"):
+        SSHPoolBackend([PoolHost(target="dup", task_dir="."), PoolHost(target="dup", task_dir=".")])
+    with pytest.raises(ValueError, match="unique"):
+        SSHPoolBackend(
+            [
+                PoolHost(target="a", task_dir=".", instance_id="i-1", region="us-east-1"),
+                PoolHost(target="b", task_dir=".", instance_id="i-1", region="us-east-1"),
+            ]
+        )
+
+    ec2_host = PoolHost(target="ec2", task_dir=".", instance_id="i-1", region="us-east-1")
+    assert ec2_host.require_keeper is True
+    ec2_no_keeper = PoolHost(
+        target="ec2-nk", task_dir=".", instance_id="i-2", region="us-east-1", require_keeper=False
+    )
+    assert ec2_no_keeper.require_keeper is False
+
+    spec = CampaignSpec(
+        campaign_id="demo",
+        metric="score",
+        direction="maximize",
+        command=("true",),
+        max_workers=2,
+        max_trials=1,
+        options={
+            "backend": {
+                "hosts": [
+                    {"target": "mac-studio", "task_dir": str(tmp_path), "device": "mps"},
+                    {"target": "hetzner-gpu", "task_dir": str(tmp_path), "device": "cuda"},
+                ]
+            }
+        },
+    )
+    pool = from_spec(spec)
+    assert pool.free_slots(spec) == 2
