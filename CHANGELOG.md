@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Zero-ceremony runner (`apply_diff`, `metric_regex`, `search:` shorthand, live queue mode)**:
+  Added `apply_diff: true` to automatically patch `candidate.diff` inside an isolated
+  trial workspace copy, `metric_regex` to parse objective metrics directly from unmodified
+  command stdout/stderr, top-level `search:` YAML shorthand (auto-wiring `SearchPortfolio`
+  and inferring default operators), `proposer: queue` / `wait_for_candidates: true` for
+  continuous external-agent campaigns, and live stderr trial progress during `research run`.
+
 - **Ergonomic top-level CLI workflow (`run`, `status`, `diff`, `apply`, `submit`)**:
   Added top-level `research run <spec>` (with non-mutating `--workers`, `--trials`,
   `--provider`, `--model`, `--warm`, and `--quiet` overrides), `research status`
