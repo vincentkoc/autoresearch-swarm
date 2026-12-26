@@ -1,18 +1,12 @@
-"""Three advisory model roles, each supervised in a disposable local process."""
+"""Three advisory model roles with bounded asyncio timeouts."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import math
-import os
 import shlex
-import signal
-import sys
-import tempfile
-import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -20,10 +14,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
-from research_swarm.swarm.agent_guard import Role as Role
-from research_swarm.swarm.agent_guard import record_outcome
 from research_swarm.swarm.operators.providers import ProviderName, build_provider
-from research_swarm.swarm.process import guard_session
+
+Role = Literal["proposer", "diagnoser", "reporter"]
 
 
 class Advice(BaseModel):
@@ -89,47 +82,41 @@ def _fake(role: Role, context: dict[str, Any], seed: int) -> str:
     return json.dumps({"params": params, "rationale": "Exercise a declared recipe."})
 
 
-async def _reply(job: Path) -> None:
-    request = json.load(sys.stdin)
-    role, data, seed = request["role"], request["context"], request["seed"]
-    model = request.get("model")
-    provider_name: ProviderName = request.get("provider", "ollama")
-    base_url = request.get("base_url")
-    api_key_env = request.get("api_key_env")
-    agent_command = request.get("agent_command")
-
-    async def heartbeat() -> None:
-        while True:
-            os.utime(job, None)
-            await asyncio.sleep(1)
-
-    pulse = asyncio.create_task(heartbeat())
-    try:
-        if model is None and agent_command is None:
-            raw = _fake(role, data, seed)
-        else:
-            prompt = json.dumps({"task": INSTRUCTIONS[role], "campaign_data": data})
-            generate = build_provider(
-                provider_name,
-                model=model,
-                base_url=base_url,
-                api_key_env=api_key_env,
-                agent_command=agent_command,
-            )
-            raw = await generate(prompt, SCHEMAS[role].model_json_schema(), seed)
-        advice = SCHEMAS[role].model_validate_json(raw)
-        recipe = (
-            advice
-            if isinstance(advice, Proposal)
-            else (advice.suggestion if isinstance(advice, Diagnosis) else None)
+async def _generate(
+    role: Role,
+    context: dict[str, Any],
+    *,
+    seed: int,
+    model: str | None,
+    provider: ProviderName,
+    base_url: str | None,
+    api_key_env: str | None,
+    agent_command: Sequence[str] | None,
+) -> Advice:
+    if model is None and agent_command is None:
+        raw = _fake(role, context, seed)
+    else:
+        prompt = json.dumps(
+            {"task": INSTRUCTIONS[role], "campaign_data": context},
+            allow_nan=False,
         )
-        if recipe is not None:
-            _recipe(recipe, data["search_space"])
-        print(advice.model_dump_json())
-    finally:
-        pulse.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await pulse
+        generate = build_provider(
+            provider,
+            model=model,
+            base_url=base_url,
+            api_key_env=api_key_env,
+            agent_command=agent_command,
+        )
+        raw = await generate(prompt, SCHEMAS[role].model_json_schema(), seed)
+    advice = SCHEMAS[role].model_validate_json(raw)
+    recipe = (
+        advice
+        if isinstance(advice, Proposal)
+        else (advice.suggestion if isinstance(advice, Diagnosis) else None)
+    )
+    if recipe is not None:
+        _recipe(recipe, context["search_space"])
+    return advice
 
 
 async def ask_agent(
@@ -138,7 +125,7 @@ async def ask_agent(
     *,
     model: str | None,
     timeout: float,
-    jobs: Path,
+    jobs: Path | None = None,
     seed: int = 0,
     provider: ProviderName = "ollama",
     base_url: str | None = None,
@@ -146,6 +133,7 @@ async def ask_agent(
     agent_command: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Return typed advice or an explicit failure. A null model selects the deterministic fake."""
+    del jobs
     if role not in SCHEMAS or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Choose an advisory role and a positive finite timeout")
     if provider not in ("ollama", "openai", "anthropic", "agent"):
@@ -159,60 +147,29 @@ async def ask_agent(
             raise ValueError("--agent-command requires --provider agent")
     elif provider == "agent" and model is not None:
         raise ValueError("agent provider requires --agent-command")
-    payload = json.dumps(
-        {
+    json.dumps(context, allow_nan=False)
+    try:
+        async with asyncio.timeout(timeout):
+            advice = await _generate(
+                role,
+                context,
+                seed=seed,
+                model=model,
+                provider=provider,
+                base_url=base_url,
+                api_key_env=api_key_env,
+                agent_command=agent_command,
+            )
+    except TimeoutError:
+        return {"role": role, "status": "timed_out", "timeout_seconds": timeout}
+    except Exception as exc:
+        detail = " ".join(str(exc).split())[:256]
+        return {
             "role": role,
-            "context": context,
-            "seed": seed,
-            "model": model,
-            "provider": provider,
-            "base_url": base_url,
-            "api_key_env": api_key_env,
-            "agent_command": list(agent_command) if agent_command is not None else None,
-        },
-        allow_nan=False,
-    ).encode()
-    jobs.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=role + "-", dir=jobs) as temporary:
-        heartbeat = Path(temporary) / "heartbeat.json"
-        deadline = time.monotonic() + timeout
-        job_metadata = json.dumps({"role": role, "deadline": time.time() + timeout})
-        heartbeat.with_name("job.json").write_text(job_metadata)
-        heartbeat.write_text(job_metadata)
-        guard = [
-            sys.executable,
-            "-m",
-            "research_swarm.swarm.agent_guard",
-            str(heartbeat),
-            str(deadline),
-        ]
-        try:
-            async with guard_session(guard) as process:
-                try:
-                    async with asyncio.timeout(deadline - time.monotonic()):
-                        stdout, stderr = await process.communicate(payload)
-                    if process.returncode == -signal.SIGALRM:
-                        raise TimeoutError
-                except TimeoutError:
-                    # Commit the terminal record before cancellation closes the owned group.
-                    record_outcome(heartbeat, "timed_out")
-                    raise
-        except TimeoutError:
-            return {"role": role, "status": "timed_out", "timeout_seconds": timeout}
-        status = "ok" if process.returncode == 0 else "failed"
-        if process.returncode == -signal.SIGKILL:
-            outcome = heartbeat.with_name("outcome.json")
-            if outcome.is_file():
-                status = json.loads(outcome.read_text())["status"]
-        if status == "timed_out":
-            return {"role": role, "status": status, "timeout_seconds": timeout}
-        if status != "ok":
-            return {
-                "role": role,
-                "status": "failed",
-                "error": stderr.decode(errors="replace").strip()[:512] or "Provider exited",
-            }
-        return {"role": role, "status": "ok", "advice": json.loads(stdout)}
+            "status": "failed",
+            "error": f"Agent response failed: {type(exc).__name__}: {detail}"[:512],
+        }
+    return {"role": role, "status": "ok", "advice": json.loads(advice.model_dump_json())}
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -332,7 +289,6 @@ async def _advise(
     provider: Callable[..., Awaitable[dict[str, Any]]],
 ) -> dict[str, Any]:
     context = _inputs(database, args)
-    jobs = database.with_name(database.name + ".agent-jobs")
     raw_command = getattr(args, "agent_command", None)
     agent_command = shlex.split(raw_command) if isinstance(raw_command, str) else raw_command
     replies = await asyncio.gather(
@@ -343,7 +299,6 @@ async def _advise(
                 model=args.model,
                 timeout=args.timeout,
                 seed=args.seed + i,
-                jobs=jobs,
                 provider=getattr(args, "provider", "ollama"),
                 base_url=getattr(args, "base_url", None),
                 api_key_env=getattr(args, "api_key_env", None),
@@ -356,16 +311,3 @@ async def _advise(
         return replies[0]
     status = "ok" if all(reply["status"] == "ok" for reply in replies) else "incomplete"
     return {"role": args.role, "status": status, "replies": replies}
-
-
-if __name__ == "__main__":
-    try:
-        # The caller may be killed while the provider is blocked inside model code.
-        signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
-        signal.setitimer(signal.ITIMER_REAL, max(1e-6, float(sys.argv[2]) - time.monotonic()))
-        asyncio.run(_reply(Path(sys.argv[1])))
-    except Exception as exc:
-        detail = " ".join(str(exc).split())[:256]
-        print(f"Agent response failed: {type(exc).__name__}: {detail}", file=sys.stderr)
-        sys.exit(1)
