@@ -12,12 +12,11 @@ from fastapi.testclient import TestClient
 from research_swarm.api.campaign import campaign_app
 from research_swarm.cli import main
 from research_swarm.swarm.interfaces import Result
-from research_swarm.swarm.meter import CostMeter
-from research_swarm.swarm.reader import CampaignReader
 from research_swarm.swarm.records import MetricDefinition
-from research_swarm.swarm.report import capture
+from research_swarm.swarm.report import CampaignReader, capture
 from research_swarm.swarm.report.plot import project_hill_climb
 from research_swarm.swarm.report.view import render_report_html
+from research_swarm.swarm.resources import CostMeter
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec, trial
 
@@ -91,7 +90,7 @@ def test_kpis_reopen_queue_and_replay_archive(tmp_path: Path) -> None:
     queue.create_campaign(spec(max_attempts=2))
     queue.create_campaign(spec(campaign_id="other"))
     empty = capture(database, "test")["kpis"]
-    assert len(empty) == 8
+    assert len(empty) == 7
     assert empty["trials_per_hour"]["value"] == 0
     assert all(item["value"] is None for key, item in empty.items() if key != "trials_per_hour")
     queue.submit(trial(1))
@@ -162,7 +161,7 @@ def test_kpis_reopen_queue_and_replay_archive(tmp_path: Path) -> None:
         html = output.read_text()
         assert "Campaign KPIs" in html and "Proxy-to-target slope" in html
         if name == "legacy":
-            assert html.count("This archive did not capture this KPI.") == 8
+            assert html.count("This archive did not capture this KPI.") == 7
         else:
             assert "timeout 50%" in html and "1 trials/h" in html and "2.5 s" in html
 

@@ -13,7 +13,7 @@ from mcp import Client, StdioServerParameters
 import research_swarm
 from research_swarm.api.campaign import campaign_app
 from research_swarm.swarm.interfaces import Result
-from research_swarm.swarm.reader import CampaignReader
+from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.report import CampaignReader as ReportReader
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec, trial

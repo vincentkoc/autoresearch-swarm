@@ -41,9 +41,6 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="action", required=True)
     swarm = commands.add_parser("swarm", help="Run a capacity-driven research campaign")
     swarm_commands = swarm.add_subparsers(dest="swarm_action", required=True)
-    from research_swarm.swarm import notify
-
-    notify.add_arguments(swarm_commands.add_parser("notify", help="Watch campaign metrics"))
     swarm_run = swarm_commands.add_parser("run", help="Run or resume a YAML campaign")
     swarm_run.add_argument("spec", type=Path, help="Campaign YAML file")
     swarm_run.add_argument(
@@ -95,9 +92,6 @@ def parser() -> argparse.ArgumentParser:
             plot.add_argument(
                 "--project-repository", help="Optional HTTPS GitHub project repository for About"
             )
-    from research_swarm.swarm.campaign_gc import register as register_campaign_gc
-
-    register_campaign_gc(commands)
     budget = commands.add_parser("budget")
     budget.add_argument("campaign_id")
     budget.add_argument("--db", type=Path, help="Read measured campaign cost from SQLite")
@@ -248,15 +242,6 @@ def main(argv: list[str] | None = None) -> int:
                     campaign_app(reader, token, worker=worker), host=args.host, port=args.port
                 )
             return 0
-        if args.action == "campaign" and args.campaign_action == "gc":
-            from research_swarm.swarm.campaign_gc import collect
-            from research_swarm.swarm.private_files import default_state_directory
-
-            if args.controller or args.token_file:
-                raise ValueError("campaign gc operates on the local resource inventory")
-            result, code = asyncio.run(collect(args, args.state_dir or default_state_directory()))
-            _emit_json(result)
-            return code
         if args.action == "swarm" and args.swarm_action == "advise":
             from research_swarm.swarm.agents import advise
 
@@ -280,13 +265,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"Worker request returned HTTP {error.response.status_code}"
                 ) from error
             _emit_json({"worker_id": args.worker_id, "ran": ran})
-            return 0
-        if args.action == "swarm" and args.swarm_action == "notify":
-            from research_swarm.swarm.notify import watch
-
-            if args.controller or args.token_file:
-                raise ValueError("The notifier reads a local campaign database")
-            watch(_database(args), args, _emit_json)
             return 0
         if args.action == "swarm":
             from research_swarm.swarm.command import run_campaign

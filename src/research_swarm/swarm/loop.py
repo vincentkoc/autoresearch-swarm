@@ -7,7 +7,6 @@ import json
 import math
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from itertools import chain, islice, product
 from typing import Protocol, runtime_checkable
@@ -379,8 +378,6 @@ class SwarmLoop:
         pending: set[asyncio.Task[bool]] = set()
         no_claim = False
         declined_offers: set[str] = set()
-        allocations = ExitStack()
-        monitor = getattr(self.backend, "monitor_gpu_allocation", None)
         try:
             while True:
                 cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
@@ -483,9 +480,6 @@ class SwarmLoop:
                     await asyncio.sleep(min(delay, remaining_seconds()))
                     no_claim = False
                     continue
-                if monitor is not None and ((slots > 0 and queued) or (running and not pending)):
-                    allocations.enter_context(monitor(s, self.store, self.worker))
-                    monitor = None
                 for _ in range(min(slots, queued)):
                     pending.add(asyncio.create_task(self._run_worker()))
                 if pending:
@@ -505,10 +499,7 @@ class SwarmLoop:
         finally:
             for task in pending:
                 task.cancel()
-            try:
-                await asyncio.gather(*pending, return_exceptions=True)
-            finally:
-                allocations.close()
+            await asyncio.gather(*pending, return_exceptions=True)
 
         cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
         if defer_confirm and self._needs_confirm:

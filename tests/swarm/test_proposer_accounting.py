@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result, Trial
-from research_swarm.swarm.reader import CampaignReader
+from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.store import _SCHEMA, SQLiteStore
 from tests.swarm.test_store import spec, trial
 

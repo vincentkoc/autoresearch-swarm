@@ -8,17 +8,14 @@ import math
 import os
 import signal
 import weakref
-from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from copy import copy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.backends.capacity import Slots
-from research_swarm.swarm.backends.gpu_time import GPU_UUID, GPUTimeStore, sample_allocation
 from research_swarm.swarm.backends.local import _device_env
-from research_swarm.swarm.data_stage import Stage, local_stage, verify_local_stage
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
 from research_swarm.swarm.resources import workload_started
 
@@ -296,51 +293,18 @@ class WarmBackend:
         *,
         device: str = "cpu",
         data_dir: Path | None = None,
-        sample_gpu_time: bool = False,
         shutdown_timeout_seconds: float = 0.5,
     ) -> None:
         if not math.isfinite(shutdown_timeout_seconds) or shutdown_timeout_seconds < 0:
             raise ValueError("shutdown_timeout_seconds must be finite and nonnegative")
         self._slots = Slots(slots)
         self._env = {**_device_env(device), "SWARM_WARM_WORKER": "1"}
-        if type(sample_gpu_time) is not bool or (
-            sample_gpu_time and not GPU_UUID.fullmatch(device)
-        ):
-            raise ValueError(
-                "sample_gpu_time requires a dedicated local CUDA device by full GPU UUID"
-            )
-        self._sample_gpu_time = sample_gpu_time
         self._shutdown_timeout = shutdown_timeout_seconds
-        self._stage: Stage | None = None
         if data_dir is not None:
             data = data_dir.resolve(strict=True)
             self._env["SWARM_DATA"] = str(data)
-            self._stage = local_stage(data)
         self._state = _PoolState()
         self._finalizer = weakref.finalize(self._state, _kill_live_workers_sync, self._state.live)
-
-    @contextmanager
-    def monitor_gpu_allocation(
-        self, spec: CampaignSpec, store: GPUTimeStore, worker: object
-    ) -> Iterator[None]:
-        if not self._sample_gpu_time:
-            yield
-            return
-        device = self._env["CUDA_VISIBLE_DEVICES"]
-        devices = tuple(spec.options.get("resources", {}).get("devices_mib", {})) or (device,)
-        worker_id = getattr(worker, "worker_id", None)
-        if (
-            spec.resource != "gpu"
-            or device not in devices
-            or not all(GPU_UUID.fullmatch(name) for name in devices)
-            or not isinstance(worker_id, str)
-            or not worker_id
-        ):
-            raise ValueError(
-                "GPU sampling requires a local GPU worker and dedicated devices by full UUID"
-            )
-        with sample_allocation(store, spec.campaign_id, worker_id, devices):
-            yield
 
     def for_device(self, device: str) -> WarmBackend:
         backend = copy(self)
@@ -477,10 +441,6 @@ class WarmBackend:
                     failure_class="backend_setup",
                 )
             try:
-                if self._stage is not None:
-                    await asyncio.to_thread(
-                        verify_local_stage, Path(self._env["SWARM_DATA"]), self._stage
-                    )
                 worker = await self._acquire_worker(spec)
             except (OSError, ValueError, OverflowError) as error:
                 return Result(

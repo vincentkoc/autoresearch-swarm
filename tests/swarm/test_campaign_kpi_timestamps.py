@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from research_swarm.swarm.interfaces import Result
-from research_swarm.swarm.reader import CampaignReader
+from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec, trial
 

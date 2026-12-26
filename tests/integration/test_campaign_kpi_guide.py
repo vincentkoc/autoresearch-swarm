@@ -66,7 +66,7 @@ def test_operator_inspects_only_the_requested_campaign(tmp_path: Path) -> None:
         metrics = json.loads(run_block('snapshot["kpis"]'))
         section = guide.split("## Read campaign KPIs", 1)[1].split("\n## ", 1)[0]
         documented = set(re.findall(r"^\| `(\w+)` \|", section, re.M))
-        assert len(documented) == 8 and documented == metrics.keys()
+        assert len(documented) == 7 and documented == metrics.keys()
         assert all({"value", "unit", "detail"} <= metric.keys() for metric in metrics.values())
         assert metrics["trials_per_hour"]["value"] == 1
         assert metrics["failed_attempts_by_class"]["value"] == {"unclassified": 50}

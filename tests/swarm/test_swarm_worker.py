@@ -16,10 +16,13 @@ import pytest
 
 from research_swarm.swarm.backends.local import LocalBackend
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
-from research_swarm.swarm.meter import CostMeter
-from research_swarm.swarm.resources import ResourcePool, workload_started
+from research_swarm.swarm.resources import (
+    CostMeter,
+    ResourcePool,
+    observe_starts,
+    workload_started,
+)
 from research_swarm.swarm.store import SQLiteStore
-from research_swarm.swarm.telemetry import observe_starts
 from research_swarm.swarm.worker import WorkerLoop, from_spec
 
 

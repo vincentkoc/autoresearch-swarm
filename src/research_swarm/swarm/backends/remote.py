@@ -7,27 +7,17 @@ import asyncio
 import json
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.backends.local import LocalBackend
-from research_swarm.swarm.data_stage import hydrate, mount_readonly, stage_path
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.process import read_all, run_async
 from research_swarm.swarm.resources import observe_starts, workload_started
 
 RESULT_PREFIX = "SWARM_RESULT "
 START_PREFIX = "SWARM_STARTED "
-
-
-@dataclass(frozen=True, kw_only=True)
-class BootData:
-    revision: str
-    volume: str
-    nvme: str
-    mount_root: str
-    threads: int = 16
 
 
 async def _ssh_diagnostics(stream: asyncio.StreamReader, attempt_id: str) -> bytes:
@@ -86,20 +76,6 @@ def request(spec: CampaignSpec, attempt: Attempt, task_dir: str, device: str) ->
 
 
 async def run(request_data: dict[str, Any]) -> None:
-    mountpoint = None
-    if request_data.get("data") is not None:
-        data = BootData(**request_data["data"])
-        campaign = request_data["spec"]["campaign_id"]
-        local = await asyncio.to_thread(
-            hydrate,
-            Path(data.volume),
-            Path(data.nvme),
-            campaign,
-            data.revision,
-            threads=data.threads,
-        )
-        mountpoint = stage_path(Path(data.mount_root), campaign, data.revision)
-        await asyncio.to_thread(mount_readonly, local, mountpoint)
     spec = CampaignSpec(**request_data["spec"])
     attempt_data = dict(request_data["attempt"])
     trial_data = dict(attempt_data.pop("trial"))
@@ -110,9 +86,7 @@ async def run(request_data: dict[str, Any]) -> None:
         print(START_PREFIX + attempt_id, file=sys.stderr, flush=True)
 
     with observe_starts(announce if request_data.get("acknowledge_start") else None):
-        result = await LocalBackend(1, device=request_data["device"], data_dir=mountpoint).execute(
-            spec, attempt
-        )
+        result = await LocalBackend(1, device=request_data["device"]).execute(spec, attempt)
     fields = asdict(result)
     del fields["attempt"]
     if not request_data.get("attempt_telemetry"):

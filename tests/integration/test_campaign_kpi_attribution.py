@@ -13,12 +13,9 @@ from pathlib import Path
 import pytest
 
 from benchmarks.study import WorkerPanelPolicy, recipe_key
-from research_swarm.swarm.interfaces import Result
-from research_swarm.swarm.reader import CampaignReader
-from research_swarm.swarm.store import SQLiteStore
+from research_swarm.swarm.report import CampaignReader
 from tests.benchmarks.test_panels import study
 from tests.paths import REPO_ROOT
-from tests.swarm.test_store import spec, trial
 
 
 def generated_policy(spec):
@@ -148,12 +145,10 @@ def test_cli_proposal_and_panel_evidence_is_bound_to_the_campaign(tmp_path):
             fit = metrics["proxy_to_target_slope"]
             assert fit["value"] == calibration["slope"]
             assert fit["seed_noise"] == calibration["seed_noise"] == pytest.approx(math.sqrt(0.005))
-            assert metrics["gpu_utilization"]["value"] is None
             html = export(tmp_path, queue, campaign)
             assert html["Proposer acceptance rate"] == f"{100 * accepted / proposed:g} %"
             assert html["Confirmation pass rate"] == f"{100 * sum(outcomes) / len(measured):g} %"
             assert html["Proxy-to-target slope"] == f"{slope} target / proxy"
-            assert html["GPU utilization"] == "Unavailable"
 
         def event_ids():
             return db.execute("SELECT id, kind FROM swarm_events ORDER BY id").fetchall()
@@ -165,58 +160,3 @@ def test_cli_proposal_and_panel_evidence_is_bound_to_the_campaign(tmp_path):
             cli(tmp_path, "swarm", "run", primary, "--db", queue)
             assert event_ids() == before
             assert panel.execute("SELECT * FROM panel_looks ORDER BY id").fetchall() == looks
-
-
-def test_offline_report_weights_generated_device_intervals_by_allocated_time(tmp_path):
-    queue = tmp_path / "queue.sqlite"
-    store = SQLiteStore(queue)
-    device = "GPU-00000000-0000-0000-0000-000000000001"
-    for campaign, second_busy in [("complete", 0), ("gap", None)]:
-        store.create_campaign(
-            spec(campaign_id=campaign, resource="gpu", options={"backend": {"device": device}})
-        )
-        store.submit(trial(1, campaign_id=campaign))
-        identity = {"allocation_id": campaign, "device": device, "worker_id": "fixture"}
-        store.record_gpu_time(campaign, "gpu_allocation_started", {**identity, "sequence": 0})
-        attempt = store.claim(campaign, "fixture")
-        assert attempt is not None
-        for sequence, (busy, allocated) in enumerate([(0.5, 1), (second_busy, 1.5)], 1):
-            store.record_gpu_time(
-                campaign,
-                "gpu_device_interval",
-                {
-                    **identity,
-                    "sequence": sequence,
-                    "busy_device_seconds": busy,
-                    "allocated_device_seconds": allocated,
-                },
-            )
-        assert store.report(Result(attempt=attempt, status="ok", metrics={"loss": 2}))
-        store.record_gpu_time(campaign, "gpu_allocation_finished", {**identity, "sequence": 3})
-
-    with closing(sqlite3.connect(queue.as_uri() + "?mode=ro", uri=True)) as db:
-        for campaign in ("complete", "gap"):
-            intervals = [
-                json.loads(row["gpu_time"])
-                for row in guide_evidence(db, campaign)
-                if row["kind"] == "gpu_device_interval"
-            ]
-            covered = [s for s in intervals if s["busy_device_seconds"] is not None]
-            busy = sum(s["busy_device_seconds"] for s in covered)
-            allocated = sum(s["allocated_device_seconds"] for s in intervals)
-            observed = sum(s["allocated_device_seconds"] for s in covered)
-            assert (busy, allocated, observed) == (0.5, 2.5, 2.5 if campaign == "complete" else 1)
-            metric = CampaignReader(queue).snapshot(campaign)["kpis"]["gpu_utilization"]
-            assert (
-                metric["busy_device_seconds"],
-                metric["allocated_device_seconds"],
-                metric["covered_device_seconds"],
-            ) == (busy, allocated, observed)
-            report = export(tmp_path, queue, campaign)
-            if observed == allocated:
-                assert metric["coverage"] == "complete"
-                assert metric["value"] == 100 * busy / allocated
-                assert report["GPU utilization"] == "20 %"
-            else:
-                assert metric["coverage"] == "partial" and metric["value"] is None
-                assert report["GPU utilization"] == "Unavailable"

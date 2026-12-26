@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 
-Schema = Literal["queue", "panels", "notifications"]
+Schema = Literal["queue", "panels"]
 BUSY_TIMEOUT_MS = 15_000
 SCHEMA_VERSION = 1
 
@@ -74,18 +74,9 @@ CREATE TABLE IF NOT EXISTS panel_looks (
 CREATE UNIQUE INDEX IF NOT EXISTS confirm_once ON panel_looks(candidate) WHERE role='confirmation';
 """
 
-_NOTIFICATION_SCHEMA = """
-CREATE TABLE IF NOT EXISTS notifications (
-    campaign TEXT, created REAL, key TEXT, payload TEXT, PRIMARY KEY(campaign,created,key));
-CREATE TABLE IF NOT EXISTS failure_cursor (
-    campaign TEXT, created REAL, last_event INTEGER, consecutive INTEGER,
-    PRIMARY KEY(campaign,created));
-"""
-
 _SCHEMAS = {
     "queue": QUEUE_SCHEMA,
     "panels": _PANEL_SCHEMA,
-    "notifications": _NOTIFICATION_SCHEMA,
 }
 
 
@@ -132,7 +123,6 @@ def _migrate_v1(db: sqlite3.Connection, schema: Schema) -> None:
                 "replicates": "INTEGER",
                 "proposed_count": "INTEGER",
                 "accepted_count": "INTEGER",
-                "gpu_time": "TEXT",
                 "panel_evidence": "TEXT",
             },
         }
@@ -141,12 +131,6 @@ def _migrate_v1(db: sqlite3.Connection, schema: Schema) -> None:
             for name, kind in additions.items():
                 if name not in present:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
-        db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS swarm_gpu_sequence ON swarm_events("
-            "campaign_id,json_extract(gpu_time,'$.allocation_id'),"
-            "json_extract(gpu_time,'$.sequence')) "
-            "WHERE gpu_time IS NOT NULL"
-        )
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS swarm_panel_outcome ON swarm_events"
             "(campaign_id,kind,json_extract(panel_evidence,'$.key')) "
@@ -207,7 +191,6 @@ def connection(
             roots: dict[Schema, str] = {
                 "queue": "swarm_campaigns",
                 "panels": "panel_state",
-                "notifications": "notifications",
             }
             tables = {
                 row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")

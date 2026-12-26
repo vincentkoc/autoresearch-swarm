@@ -1,8 +1,7 @@
 """One managed SkyPilot job per claimed attempt, using the versioned CLI contract.
 
 The remote image or setup command installs the same swarm worker package. Sky
-syncs task_dir into its workdir. For staged data, every eligible location exposes
-its prepared volume at the configured path and supports worker-local bind mounts.
+syncs task_dir into its workdir.
 """
 
 from __future__ import annotations
@@ -15,14 +14,12 @@ import shlex
 import shutil
 import tempfile
 from contextlib import suppress
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.backends import remote
 from research_swarm.swarm.backends.capacity import Slots
 from research_swarm.swarm.backends.jobs import Inventory, Job
-from research_swarm.swarm.backends.remote import BootData
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Result
 
 TERMINAL = {
@@ -82,7 +79,6 @@ class SkyPilotBackend:
         poll_seconds: float = 5.0,
         startup_timeout_seconds: float = 1800.0,
         setup: str | None = None,
-        data: BootData | None = None,
         python: str = "python3",
         device: str | None = None,
     ) -> None:
@@ -108,7 +104,7 @@ class SkyPilotBackend:
                 placement = f"aws/{location}"
             self.placements.append(placement)
         self.aws_regions = sorted(aws_regions)
-        self.accelerators, self.setup, self.data = accelerators, setup, data
+        self.accelerators, self.setup = accelerators, setup
         self.device = device or ("cuda" if accelerators else "cpu")
         self.python = python
         self.idle_minutes, self.poll_seconds = idle_minutes, poll_seconds
@@ -130,7 +126,6 @@ class SkyPilotBackend:
         with tempfile.TemporaryDirectory(prefix="swarm-sky-") as temp:
             request_path, task = Path(temp) / "request.json", Path(temp) / "task.yaml"
             payload = remote.request(spec, attempt, ".", self.device)
-            payload["data"] = asdict(self.data) if self.data else None
             request_path.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
             remote_path = f"/tmp/{job.name}.json"
             definition = {
@@ -253,10 +248,8 @@ class SkyPilotBackend:
 
 def from_spec(spec: CampaignSpec) -> SkyPilotBackend:
     options = dict(getattr(spec, "options", {}).get("backend", {}))
-    data = options.pop("data", None)
     return SkyPilotBackend(
         state=Path(options.pop("state")),
         max_workers=options.pop("max_workers", spec.max_workers),
-        data=BootData(**data) if data else None,
         **options,
     )

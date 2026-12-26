@@ -13,7 +13,7 @@ from research_swarm.swarm.backends.ssh_pool import PoolHost, SSHPoolBackend
 from research_swarm.swarm.interfaces import Backend, CampaignSpec, Candidate, Trial
 from research_swarm.swarm.store import SQLiteStore
 from research_swarm.swarm.worker import WorkerLoop
-from tests.swarm.test_ssh_pool import fake_pool_commands
+from tests.swarm.test_ssh_pool import fake_ssh
 
 
 @pytest.mark.parametrize("kind", ["local", "ssh"])
@@ -32,18 +32,9 @@ Path(os.environ['SWARM_METRICS']).write_text('{"score":13}')
 """
     backend: Backend
     if kind == "ssh":
-        aws, ssh = fake_pool_commands(tmp_path, monkeypatch)
+        ssh = fake_ssh(tmp_path, monkeypatch)
         backend = SSHPoolBackend(
-            [
-                PoolHost(
-                    target="demo-worker",
-                    instance_id="pool",
-                    region="test-region",
-                    task_dir=str(tmp_path),
-                    device="cpu",
-                )
-            ],
-            aws=aws,
+            [PoolHost(target="demo-worker", task_dir=str(tmp_path), device="cpu")],
             ssh=ssh,
         )
         (tmp_path / "drop-next-ssh").touch()

@@ -23,7 +23,7 @@ from research_swarm.api.worker import WorkerGrant
 from research_swarm.swarm.files import CampaignFiles
 from research_swarm.swarm.http_worker import HTTPWorkerQueue
 from research_swarm.swarm.interfaces import Attempt, Result
-from research_swarm.swarm.reader import CampaignReader
+from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.spec import load_spec
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec, trial

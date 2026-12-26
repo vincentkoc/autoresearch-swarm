@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from research_swarm.swarm.reader import CampaignReader
 from research_swarm.swarm.records import JsonObject, MetricDefinition
+from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.report.view import render_report_html
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec
