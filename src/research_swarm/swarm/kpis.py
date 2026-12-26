@@ -138,7 +138,9 @@ def _panel_kpis(db: sqlite3.Connection, campaign: str) -> dict[str, Any]:
             detail=f"Bound calibration recorded target seed noise {noise:g}.",
         )
         if slope["value"] is None:
-            slope["detail"] += " The calibration proxy was constant, so the slope is undefined."
+            slope["detail"] = (
+                f"{slope['detail']} The calibration proxy was constant, so the slope is undefined."
+            )
 
     # An upgraded queue may have selected or rejected challengers before capture began.
     earlier_results = db.execute(
@@ -187,7 +189,9 @@ def _panel_kpis(db: sqlite3.Connection, campaign: str) -> dict[str, Any]:
         gain = decision["confirmation_gain"]
         rate["last_confirmation"] = {"promoted": decision["promoted"], "confirmation_gain": gain}
         verdict = "passed" if decision["promoted"] else "failed"
-        rate["detail"] += f" Last recorded confirmation {verdict} with gain {gain:g}."
+        rate["detail"] = (
+            f"{rate['detail']} Last recorded confirmation {verdict} with gain {gain:g}."
+        )
     return metrics
 
 

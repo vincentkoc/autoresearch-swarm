@@ -42,12 +42,13 @@ def validate_space(space: Space) -> None:
 
 
 def child(parent: Candidate, operator: str, **changes: Any) -> Candidate:
-    return replace(
-        parent,
-        candidate_id=uuid4().hex,
-        operator=operator,
-        **({"parents": (parent.candidate_id,), "seed": None, "fidelity": None} | changes),
-    )
+    updates: dict[str, Any] = {
+        "parents": (parent.candidate_id,),
+        "seed": None,
+        "fidelity": None,
+        **changes,
+    }
+    return replace(parent, candidate_id=uuid4().hex, operator=operator, **updates)
 
 
 def _draw(domain: Range | Sequence[Scalar], rng: random.Random, previous: Any) -> Scalar:
