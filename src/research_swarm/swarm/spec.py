@@ -77,6 +77,7 @@ def load_spec(path: Path) -> CampaignSpec:
             spec.fidelity,
             spec.trial_timeout_seconds,
             spec.proposal_timeout_seconds,
+            spec.poll_interval_seconds,
         )
         <= 0
     ):
@@ -92,8 +93,40 @@ def load_spec(path: Path) -> CampaignSpec:
         < 0
     ):
         raise ValueError("Improvement, costs and token counts must be non-negative")
-    if not (spec.candidates or spec.proposer or spec.search_space):
-        raise ValueError("Supply candidates, a search_space or a proposer")
+    if not (
+        spec.candidates
+        or spec.proposer
+        or spec.search_space
+        or spec.search
+        or spec.wait_for_candidates
+    ):
+        raise ValueError(
+            "Supply candidates, a search_space, search, proposer, or wait_for_candidates"
+        )
+    if spec.proposer == "queue" and not spec.wait_for_candidates:
+        spec = replace(spec, wait_for_candidates=True)
+    if spec.search:
+        existing_options = dict(spec.options)
+        raw_opt_search = existing_options.get("search")
+        if raw_opt_search is None:
+            merged_search = dict(spec.search)
+        elif isinstance(raw_opt_search, dict):
+            merged_search = {**spec.search, **raw_opt_search}
+        else:
+            raise ValueError("options.search must be a mapping")
+        existing_options["search"] = merged_search
+        proposer = (
+            "research_swarm.swarm.operators.config:from_spec"
+            if spec.proposer is None
+            else spec.proposer
+        )
+        spec = replace(spec, proposer=proposer, options=existing_options)
+        from research_swarm.swarm.operators.config import SearchOptions
+
+        validated = dict(merged_search)
+        validated.setdefault("space", spec.search_space)
+        validated.setdefault("min_replicates", max(2, spec.min_replicates))
+        SearchOptions.model_validate(validated)
     if any(not values for values in spec.search_space.values()):
         raise ValueError("Search space dimensions require at least one value")
     if spec.evaluation_mode in {"direct", "smoke"} and any(

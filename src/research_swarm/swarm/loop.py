@@ -137,6 +137,18 @@ class SeedProposer:
         pass
 
 
+class QueueProposer:
+    """No-op proposer for external-agent queue mode; trials arrive via SQLite."""
+
+    async def ask(
+        self, spec: CampaignSpec, archive: Sequence[Result], k: int
+    ) -> Sequence[Candidate]:
+        return ()
+
+    def tell(self, result: Result) -> None:
+        pass
+
+
 @dataclass(frozen=True)
 class RunSummary:
     campaign_id: str
@@ -161,6 +173,7 @@ class SwarmLoop:
         proposer: Proposer | None = None,
         selection: Callable[[Sequence[Result]], Ranked | Result | None] | None = None,
         panels: PanelPolicy | None = None,
+        on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
     ) -> None:
         self.spec = spec
         self.store = store
@@ -169,22 +182,32 @@ class SwarmLoop:
         self.proposer = proposer
         self.selection = selection
         self.panels = panels
+        self.on_result = on_result
         self._panel_binding: str | None = None
         self.population = Population(spec, min_replicates=spec.min_replicates)
         self.incumbent: Ranked | None = None
         self._rejected: set[str] = set()
+        self._observed_trials: set[str] = set()
         self._needs_confirm: bool = False
 
     async def _observe(self, proposer: Proposer, offset: int, *, confirm: bool = True) -> int:
         observations = self.store.results(self.spec.campaign_id, after=offset)
         for result in observations:
             self.population.add(result)
+            self._observed_trials.add(result.attempt.trial.trial_id)
             proposer.tell(result)
             if result.status == "ok":
                 if confirm or self.panels is None:
                     await self._select(confirm=True)
                 else:
                     self._needs_confirm = True
+            if self.on_result is not None:
+                self.on_result(
+                    result,
+                    self.incumbent,
+                    len(self._observed_trials),
+                    self.spec.max_trials,
+                )
         return offset + len(observations)
 
     def _eligible(self, result: Result) -> bool:
@@ -333,7 +356,9 @@ class SwarmLoop:
         read_fidelities = getattr(self.store, "trial_fidelities", None)
         previous = self.store.trials(s.campaign_id)
         seen = {trial.trial_id for trial in previous}
-        proposer = self.proposer or SeedProposer(s, previous)
+        proposer = self.proposer or (
+            QueueProposer() if s.proposer == "queue" else SeedProposer(s, previous)
+        )
         cursor = len(self.population.archive)
         recorded = self.store.results(s.campaign_id, after=cursor)
         if self.panels is not None and (
@@ -348,6 +373,7 @@ class SwarmLoop:
         incumbent = self.store.incumbent(s.campaign_id)
         for result in recorded:
             self.population.add(result)
+            self._observed_trials.add(result.attempt.trial.trial_id)
             proposer.tell(result)
             if (
                 incumbent
@@ -381,6 +407,8 @@ class SwarmLoop:
         try:
             while True:
                 cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
+                if s.wait_for_candidates:
+                    seen.update(trial.trial_id for trial in self.store.trials(s.campaign_id))
                 queued, running = self.store.queue_depth(s.campaign_id)
                 slots = min(s.max_workers - len(pending), self.backend.free_slots(s))
                 work_left = None
@@ -491,6 +519,16 @@ class SwarmLoop:
                     await asyncio.sleep(0.25)
                     await self._run_worker()
                     continue
+                if (
+                    s.wait_for_candidates
+                    and reason == "exhausted"
+                    and len(seen) < s.max_trials
+                    and remaining_seconds() > 0
+                    and not self._at_target()
+                    and slots > 0
+                ):
+                    await asyncio.sleep(min(s.poll_interval_seconds, remaining_seconds()))
+                    continue
                 if reason != "time_limit" and slots <= 0 and (queued or len(seen) < s.max_trials):
                     reason = "dispatch_unavailable"
                 if reason == "exhausted" and exhaustion and cursor != exhausted_after:
@@ -502,6 +540,8 @@ class SwarmLoop:
             await asyncio.gather(*pending, return_exceptions=True)
 
         cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
+        if s.wait_for_candidates:
+            seen.update(trial.trial_id for trial in self.store.trials(s.campaign_id))
         if defer_confirm and self._needs_confirm:
             await self._select(confirm=True)
         if checkpoints and binding:

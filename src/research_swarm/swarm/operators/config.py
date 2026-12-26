@@ -201,7 +201,10 @@ class SearchOptions(BaseModel):
 
 
 def _options(spec: CampaignSpec) -> SearchOptions:
-    options = dict(spec.options.get("search", {}))
+    raw_opt_search = spec.options.get("search")
+    if raw_opt_search is not None and not isinstance(raw_opt_search, dict):
+        raise ValueError("options.search must be a mapping")
+    options = {**spec.search, **(raw_opt_search or {})}
     options.setdefault("space", spec.search_space)
     options.setdefault("min_replicates", max(2, spec.min_replicates))
     return SearchOptions.model_validate(options)

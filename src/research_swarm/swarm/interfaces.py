@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -54,7 +55,10 @@ class CampaignSpec:
     resource: Resource = "cpu"
     candidates: tuple[Candidate, ...] = ()
     search_space: dict[str, list[Any]] = field(default_factory=dict)
+    search: dict[str, Any] = field(default_factory=dict)
     proposer: str | None = None
+    wait_for_candidates: bool = False
+    poll_interval_seconds: float = 0.5
     selection_policy: str | None = None
     panel_policy: str | None = None
     evaluation_mode: Literal["auto", "direct", "smoke", "calibrated"] = "auto"
@@ -94,6 +98,12 @@ class CampaignSpec:
                 re.compile(self.metric_regex, re.MULTILINE)
             except re.error as exc:
                 raise ValueError(f"Invalid metric_regex {self.metric_regex!r}: {exc}") from exc
+        if (
+            isinstance(self.poll_interval_seconds, bool)
+            or not math.isfinite(self.poll_interval_seconds)
+            or self.poll_interval_seconds <= 0
+        ):
+            raise ValueError("poll_interval_seconds must be finite and positive")
         if self.full_fidelity_work is None and self.max_search_work is None:
             return
         if any(

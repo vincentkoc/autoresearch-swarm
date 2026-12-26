@@ -6,14 +6,15 @@ import asyncio
 import importlib
 import inspect
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
 from research_swarm.swarm.backends.local import from_spec as local_backend
 from research_swarm.swarm.canonical import MAX_SAFE_INTEGER
-from research_swarm.swarm.interfaces import Backend, CampaignSpec, Worker
-from research_swarm.swarm.loop import SwarmLoop, candidate_key
+from research_swarm.swarm.interfaces import Backend, CampaignSpec, Proposer, Result, Worker
+from research_swarm.swarm.loop import QueueProposer, SwarmLoop, candidate_key
+from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.report import _read
 from research_swarm.swarm.spec import load_spec, validate_seed
 from research_swarm.swarm.store import SQLiteStore
@@ -56,9 +57,15 @@ def _check_archived_seeds(database: Path, campaign_id: str) -> None:
 
 
 def run_campaign(
-    path: Path, database: Path, *, retry_exhausted: bool = False
+    path: Path,
+    database: Path,
+    *,
+    retry_exhausted: bool = False,
+    on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     spec = load_spec(path)
+    if spec.proposer == "queue" and not spec.wait_for_candidates:
+        spec = replace(spec, wait_for_candidates=True)
     _check_archived_seeds(database, spec.campaign_id)
     backend = campaign_backend(spec)
     database.parent.mkdir(parents=True, exist_ok=True)
@@ -68,14 +75,22 @@ def run_campaign(
         worker = _factory(spec.worker)(spec, store, backend)
     else:
         worker = from_spec(spec, store, backend)
+    proposer: Proposer | None
+    if spec.proposer == "queue":
+        proposer = QueueProposer()
+    elif spec.proposer:
+        proposer = _factory(spec.proposer)(spec)
+    else:
+        proposer = None
     loop = SwarmLoop(
         spec,
         store,
         backend,
         worker,
-        proposer=_factory(spec.proposer)(spec) if spec.proposer else None,
+        proposer=proposer,
         selection=_factory(spec.selection_policy)(spec) if spec.selection_policy else None,
         panels=_factory(spec.panel_policy)(spec) if spec.panel_policy else None,
+        on_result=on_result,
     )
 
     async def _run() -> Any:
