@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from research_swarm.swarm import agents
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
@@ -572,3 +573,21 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "outp
         "input_tokens": 640,
         "output_tokens": 160,
     }
+
+
+def test_bundled_skills_exist_with_valid_frontmatter() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    expected = ("swarm-setup", "swarm-run", "swarm-inspect")
+    for skill_name in expected:
+        skill_path = repo_root / "skills" / skill_name / "SKILL.md"
+        assert skill_path.is_file(), f"missing bundled skill: {skill_path}"
+        content = skill_path.read_text(encoding="utf-8")
+        assert content.startswith("---\n"), f"{skill_path} must start with YAML frontmatter"
+        parts = content.split("---\n", 2)
+        assert len(parts) == 3, f"{skill_path} frontmatter must be closed by ---"
+        meta = yaml.safe_load(parts[1])
+        assert isinstance(meta, dict)
+        assert meta.get("name") == skill_name
+        description = meta.get("description")
+        assert isinstance(description, str) and len(description.strip()) >= 20
+        assert parts[2].strip(), f"{skill_path} must include markdown instructions"

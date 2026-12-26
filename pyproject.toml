@@ -53,7 +53,7 @@ research = "research_swarm.cli:main"
 packages = ["src/research_swarm"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src/research_swarm", "/README.md", "/LICENSE", "/pyproject.toml", "/uv.lock"]
+include = ["/src/research_swarm", "/skills", "/README.md", "/LICENSE", "/pyproject.toml", "/uv.lock"]
 
 [tool.ruff]
 target-version = "py311"
