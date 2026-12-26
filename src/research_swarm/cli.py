@@ -33,12 +33,90 @@ def _emit_json(value: Any, *, stream: TextIO | None = None) -> None:
     target.flush()
 
 
+def _emit_text(value: str, *, stream: TextIO | None = None) -> None:
+    """Emit UTF-8 text regardless of the terminal or pipe's text encoding."""
+    target = stream if stream is not None else sys.stdout
+    buffer = getattr(target, "buffer", None)
+    if buffer is None:
+        target.write(value)
+    else:
+        target.flush()
+        buffer.write(value.encode("utf-8"))
+        buffer.flush()
+    target.flush()
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="research", description=__doc__)
     root.add_argument("--state-dir", type=Path)
     root.add_argument("--controller", help="Use an HTTP research controller")
     root.add_argument("--token-file", type=Path, help="Private credential file, never a raw token")
     commands = root.add_subparsers(dest="action", required=True)
+    run_cmd = commands.add_parser("run", help="Run or resume a YAML campaign")
+    run_cmd.add_argument("spec", type=Path, help="Campaign YAML file")
+    run_cmd.add_argument(
+        "--retry-exhausted", action="store_true", help="Ask the proposer again after exhaustion"
+    )
+    run_cmd.add_argument("--db", type=Path, help="SQLite queue (default: swarm.sqlite beside spec)")
+    run_cmd.add_argument("--workers", type=int, help="Override max_workers for this run")
+    run_cmd.add_argument("--trials", type=int, help="Override max_trials for this run")
+    run_cmd.add_argument("--provider", help="Override options.search.provider for this run")
+    run_cmd.add_argument("--model", help="Override options.search.model for this run")
+    run_cmd.add_argument(
+        "--warm", action="store_true", help="Enable persistent WarmBackend workers for this run"
+    )
+    run_cmd.add_argument(
+        "--quiet", action="store_true", help="Suppress live progress lines on stderr"
+    )
+    status_cmd = commands.add_parser("status", help="Show campaign progress and top candidates")
+    status_cmd.add_argument(
+        "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
+    )
+    status_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
+    status_cmd.add_argument(
+        "--json", action="store_true", dest="as_json", help="Emit canonical JSON"
+    )
+    diff_cmd = commands.add_parser("diff", help="Print a candidate's raw unified diff")
+    diff_cmd.add_argument(
+        "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
+    )
+    diff_cmd.add_argument(
+        "--candidate", help="Candidate ID (defaults to selected or best scored candidate)"
+    )
+    diff_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
+    apply_cmd = commands.add_parser(
+        "apply", help="Apply a candidate's unified diff to target files"
+    )
+    apply_cmd.add_argument(
+        "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
+    )
+    apply_cmd.add_argument(
+        "--candidate", help="Candidate ID (defaults to selected or best scored candidate)"
+    )
+    apply_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
+    apply_cmd.add_argument(
+        "--dir",
+        type=Path,
+        default=Path("."),
+        dest="directory",
+        help="Target directory to patch (default: current directory)",
+    )
+    apply_cmd.add_argument(
+        "--dry-run", action="store_true", help="Validate and simulate the patch without writing"
+    )
+    submit_cmd = commands.add_parser(
+        "submit", help="Submit a candidate into a local campaign queue"
+    )
+    submit_cmd.add_argument("campaign", help="Target campaign ID")
+    submit_cmd.add_argument("--id", required=True, dest="candidate_id", help="Candidate ID")
+    submit_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
+    submit_cmd.add_argument("--params", help="Candidate parameters as a JSON object")
+    submit_cmd.add_argument("--diff", type=Path, help="Path to a unified diff file")
+    submit_cmd.add_argument("--text", type=Path, help="Path to a candidate text artifact")
+    submit_cmd.add_argument("--operator", default="cli", help="Recorded operator name")
+    submit_cmd.add_argument("--family", default="default", help="Recorded candidate family")
+    submit_cmd.add_argument("--seed", type=int, help="Optional evaluation seed override")
+    submit_cmd.add_argument("--fidelity", type=float, help="Optional fidelity rung override")
     swarm = commands.add_parser("swarm", help="Run a capacity-driven research campaign")
     swarm_commands = swarm.add_subparsers(dest="swarm_action", required=True)
     swarm_run = swarm_commands.add_parser("run", help="Run or resume a YAML campaign")
@@ -48,6 +126,9 @@ def parser() -> argparse.ArgumentParser:
     )
     swarm_run.add_argument(
         "--db", type=Path, help="SQLite queue (default: swarm.sqlite beside spec)"
+    )
+    swarm_run.add_argument(
+        "--quiet", action="store_true", help="Suppress live progress lines on stderr"
     )
     remote_worker = swarm_commands.add_parser(
         "worker", help="Run a locally configured workload for an HTTP campaign"
@@ -265,6 +346,83 @@ def main(argv: list[str] | None = None) -> int:
                     f"Worker request returned HTTP {error.response.status_code}"
                 ) from error
             _emit_json({"worker_id": args.worker_id, "ran": ran})
+            return 0
+        if args.action == "run":
+            from research_swarm.swarm.cli_ux import run_spec_overrides
+            from research_swarm.swarm.private_files import campaign_database
+
+            if args.controller or args.token_file or (args.db and args.state_dir):
+                raise ValueError("Choose a local swarm database with --db or --state-dir")
+            database = args.db or campaign_database(
+                args.state_dir or args.spec.parent, project_directory=args.state_dir is None
+            )
+            try:
+                result, code = run_spec_overrides(
+                    args.spec,
+                    database,
+                    retry_exhausted=args.retry_exhausted,
+                    workers=args.workers,
+                    trials=args.trials,
+                    provider=args.provider,
+                    model=args.model,
+                    warm=args.warm,
+                    quiet=args.quiet,
+                )
+            except ValueError as error:
+                raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
+            _emit_json(result)
+            return code
+        if args.action == "status":
+            from research_swarm.swarm.cli_ux import campaign_status, render_status
+
+            if args.controller or args.token_file:
+                raise ValueError("Campaign status reads a local campaign database")
+            data = campaign_status(_database(args), args.campaign)
+            if args.as_json:
+                _emit_json(data)
+            else:
+                _emit_text(render_status(data) + "\n")
+            return 0
+        if args.action == "diff":
+            from research_swarm.swarm.cli_ux import candidate_diff
+
+            if args.controller or args.token_file:
+                raise ValueError("Campaign diff reads a local campaign database")
+            _, _, diff_text = candidate_diff(_database(args), args.campaign, args.candidate)
+            _emit_text(diff_text if diff_text.endswith("\n") else diff_text + "\n")
+            return 0
+        if args.action == "apply":
+            from research_swarm.swarm.cli_ux import apply_candidate_diff
+
+            if args.controller or args.token_file:
+                raise ValueError("Applying a candidate diff requires a local campaign database")
+            result = apply_candidate_diff(
+                _database(args),
+                campaign_id=args.campaign,
+                candidate_id=args.candidate,
+                directory=args.directory,
+                dry_run=args.dry_run,
+            )
+            _emit_json(result)
+            return 0
+        if args.action == "submit":
+            from research_swarm.swarm.cli_ux import submit_cli_candidate
+
+            if args.controller or args.token_file:
+                raise ValueError("Submitting a candidate requires a local campaign database")
+            result = submit_cli_candidate(
+                _database(args),
+                args.campaign,
+                candidate_id=args.candidate_id,
+                params_json=args.params,
+                diff_file=args.diff,
+                text_file=args.text,
+                operator=args.operator,
+                family=args.family,
+                seed=args.seed,
+                fidelity=args.fidelity,
+            )
+            _emit_json(result)
             return 0
         if args.action == "swarm":
             from research_swarm.swarm.command import run_campaign
