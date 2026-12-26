@@ -127,6 +127,10 @@ def load_spec(path: Path) -> CampaignSpec:
         validated.setdefault("space", spec.search_space)
         validated.setdefault("min_replicates", max(2, spec.min_replicates))
         SearchOptions.model_validate(validated)
+    if spec.verify:
+        from research_swarm.swarm.verifier import VerifierConfig
+
+        VerifierConfig.model_validate(spec.verify)
     if any(not values for values in spec.search_space.values()):
         raise ValueError("Search space dimensions require at least one value")
     if spec.evaluation_mode in {"direct", "smoke"} and any(

@@ -18,6 +18,7 @@ from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.report import _read
 from research_swarm.swarm.spec import load_spec, validate_seed
 from research_swarm.swarm.store import SQLiteStore
+from research_swarm.swarm.verifier import from_spec as verifier_from_spec
 from research_swarm.swarm.worker import from_spec
 
 
@@ -81,6 +82,7 @@ def run_spec(
         proposer = _factory(spec.proposer)(spec)
     else:
         proposer = None
+    verifier = verifier_from_spec(spec) if spec.verify else None
     loop = SwarmLoop(
         spec,
         store,
@@ -89,6 +91,7 @@ def run_spec(
         proposer=proposer,
         selection=_factory(spec.selection_policy)(spec) if spec.selection_policy else None,
         panels=_factory(spec.panel_policy)(spec) if spec.panel_policy else None,
+        verifier=verifier,
         on_result=on_result,
     )
 

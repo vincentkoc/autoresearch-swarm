@@ -56,6 +56,7 @@ class CampaignSpec:
     candidates: tuple[Candidate, ...] = ()
     search_space: dict[str, list[Any]] = field(default_factory=dict)
     search: dict[str, Any] = field(default_factory=dict)
+    verify: dict[str, Any] = field(default_factory=dict)
     proposer: str | None = None
     wait_for_candidates: bool = False
     poll_interval_seconds: float = 0.5

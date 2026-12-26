@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -28,6 +29,14 @@ from research_swarm.swarm.panels import PanelStudy
 from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.resources import _price
 from research_swarm.swarm.spec import search_work, validate_seed
+from research_swarm.swarm.verifier import (
+    CandidateVerifier,
+    PromotionAuditor,
+    StaticCandidateVerifier,
+    VerificationResult,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class PanelDecision(Protocol):
@@ -176,6 +185,7 @@ class SwarmLoop:
         proposer: Proposer | None = None,
         selection: Callable[[Sequence[Result]], Ranked | Result | None] | None = None,
         panels: PanelPolicy | None = None,
+        verifier: CandidateVerifier | None = None,
         on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
     ) -> None:
         self.spec = spec
@@ -185,11 +195,15 @@ class SwarmLoop:
         self.proposer = proposer
         self.selection = selection
         self.panels = panels
+        self.verifier = verifier
         self.on_result = on_result
         self._panel_binding: str | None = None
         self.population = Population(spec, min_replicates=spec.min_replicates)
         self.incumbent: Ranked | None = None
         self._rejected: set[str] = set()
+        self._audit_rejected: set[str] = set()
+        self._audit_approved: set[str] = set()
+        self.verification_rejections: list[tuple[str, VerificationResult]] = []
         self._observed_trials: set[str] = set()
         self._needs_confirm: bool = False
 
@@ -262,6 +276,25 @@ class SwarmLoop:
                     and gain < self.spec.min_delta
                 ):
                     return
+            if (
+                isinstance(self.verifier, PromotionAuditor)
+                and getattr(self.verifier, "audit_enabled", True)
+                and key != old_key
+                and key not in self._audit_approved
+            ):
+                audit = await self.verifier.audit_promotion(self.spec, trial.candidate, best.score)
+                if not audit.approved:
+                    self.verification_rejections.append((trial.candidate.candidate_id, audit))
+                    _LOGGER.warning(
+                        "Audit verifier rejected promotion of %s (%s): %s",
+                        trial.candidate.candidate_id,
+                        ",".join(audit.flags) or audit.stage,
+                        audit.reason,
+                    )
+                    self._rejected.add(key)
+                    self._audit_rejected.add(key)
+                    continue
+                self._audit_approved.add(key)
             if self.panels is not None and key != old_key:
                 decision = await asyncio.to_thread(self.panels.consider, key, old_key)
                 record = getattr(self.store, "record_panel_outcome", None)
@@ -279,6 +312,7 @@ class SwarmLoop:
             self._save(best)
             if key != old_key:
                 self._rejected.clear()
+                self._rejected.update(self._audit_rejected)
             return
 
     def _save(self, best: Ranked) -> None:
@@ -462,6 +496,8 @@ class SwarmLoop:
         pending: set[asyncio.Task[bool]] = set()
         no_claim = False
         declined_offers: set[str] = set()
+        static_rejected_seen: set[tuple[str, str]] = set()
+        static_reject_streak = 0
         try:
             while True:
                 cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
@@ -511,7 +547,34 @@ class SwarmLoop:
                             if isinstance(candidate, Candidate):
                                 validate_seed(candidate.seed)
                     if proposed or reason == "proposal_timeout":
-                        trials = _returned_trials(s, batch, room, remaining_seconds)
+                        filtered_batch: Sequence[Candidate] = batch
+                        static_rejected_in_batch: list[tuple[Candidate, VerificationResult]] = []
+                        if (
+                            proposed
+                            and proposed <= room
+                            and isinstance(self.verifier, StaticCandidateVerifier)
+                        ):
+                            approved_candidates: list[Candidate] = []
+                            for candidate in batch:
+                                if not isinstance(candidate, Candidate):
+                                    approved_candidates.append(candidate)
+                                    continue
+                                check = self.verifier.verify_candidate(candidate)
+                                if check.approved:
+                                    approved_candidates.append(candidate)
+                                else:
+                                    static_rejected_in_batch.append((candidate, check))
+                                    self.verification_rejections.append(
+                                        (candidate.candidate_id, check)
+                                    )
+                                    _LOGGER.warning(
+                                        "Static verifier rejected candidate %s (%s): %s",
+                                        candidate.candidate_id,
+                                        ",".join(check.flags) or check.stage,
+                                        check.reason,
+                                    )
+                            filtered_batch = approved_candidates
+                        trials = _returned_trials(s, filtered_batch, room, remaining_seconds)
                         if work_left is not None and s.full_fidelity_work is not None:
                             trials = _affordable_trials(
                                 trials, seen, s.full_fidelity_work, work_left
@@ -530,6 +593,26 @@ class SwarmLoop:
                         for trial_id, accepted in processed:
                             queued += int(accepted)
                             seen.add(trial_id)
+                        if (
+                            static_rejected_in_batch
+                            and not processed
+                            and not queued
+                            and remaining_seconds() > 0
+                        ):
+                            rejected_keys = {
+                                (cand.candidate_id, candidate_key(cand))
+                                for cand, _ in static_rejected_in_batch
+                            }
+                            new_rejected = rejected_keys - static_rejected_seen
+                            static_rejected_seen.update(new_rejected)
+                            static_reject_streak += 1
+                            if not (pending or running) and (
+                                isinstance(proposer, SeedProposer)
+                                or (new_rejected and static_reject_streak <= s.max_trials)
+                            ):
+                                continue
+                        elif processed:
+                            static_reject_streak = 0
                         if (
                             work_left is not None
                             and len(processed) < proposed
