@@ -69,6 +69,8 @@ def request(spec: CampaignSpec, attempt: Attempt, task_dir: str, device: str) ->
             "max_workers": 1,
             "max_trials": 1,
             "trial_timeout_seconds": spec.trial_timeout_seconds,
+            "apply_diff": spec.apply_diff,
+            "metric_regex": spec.metric_regex,
         },
         "attempt": asdict(attempt),
         "device": device,
@@ -76,7 +78,11 @@ def request(spec: CampaignSpec, attempt: Attempt, task_dir: str, device: str) ->
 
 
 async def run(request_data: dict[str, Any]) -> None:
-    spec = CampaignSpec(**request_data["spec"])
+    spec_data = dict(request_data["spec"])
+    spec_data["command"] = tuple(spec_data["command"])
+    spec_data.setdefault("apply_diff", False)
+    spec_data.setdefault("metric_regex", None)
+    spec = CampaignSpec(**spec_data)
     attempt_data = dict(request_data["attempt"])
     trial_data = dict(attempt_data.pop("trial"))
     trial_data["candidate"] = Candidate(**trial_data["candidate"])
