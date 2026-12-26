@@ -129,46 +129,118 @@ def _extract_diff_paths(diff_text: str) -> list[str]:
     return paths
 
 
-def _prepare_workspace(task_dir: Path, workspace: Path, diff_text: str | None) -> Path:
-    """Copy task_dir into an isolated workspace and apply candidate.diff if present."""
+def _build_symlink_overlay(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    rel_prefix: tuple[str, ...],
+    ancestor_dirs: set[tuple[str, ...]],
+    target_files: set[tuple[str, ...]],
+    temp_parent: Path,
+    temp_name: str,
+) -> None:
+    """Recursively symlink untouched entries and materialize ancestor dirs and target files."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    is_temp_parent = source_dir.resolve() == temp_parent
+    with os.scandir(source_dir) as entries:
+        for entry in entries:
+            name = entry.name
+            if name in _WORKSPACE_IGNORED_NAMES:
+                continue
+            if is_temp_parent and name == temp_name:
+                continue
+            rel_parts = (*rel_prefix, name)
+            dst_path = dest_dir / name
+            if rel_parts in ancestor_dirs:
+                _build_symlink_overlay(
+                    Path(entry.path),
+                    dst_path,
+                    rel_prefix=rel_parts,
+                    ancestor_dirs=ancestor_dirs,
+                    target_files=target_files,
+                    temp_parent=temp_parent,
+                    temp_name=temp_name,
+                )
+            elif rel_parts in target_files:
+                shutil.copy2(entry.path, dst_path, follow_symlinks=True)
+            else:
+                os.symlink(entry.path, dst_path)
+
+
+def _prepare_workspace(
+    task_dir: Path,
+    workspace: Path,
+    diff_text: str | None,
+    copy_all: bool = False,
+) -> Path:
+    """Prepare an isolated symlink-overlay (or full-copy) workspace and apply candidate.diff."""
     source_root = task_dir.resolve(strict=True)
     temp_parent = workspace.parent.parent.resolve()
     temp_name = workspace.parent.name
+    source_is_temp_parent = source_root == temp_parent
 
-    def _ignore(directory: str, names: list[str]) -> set[str]:
-        ignored = {name for name in names if name in _WORKSPACE_IGNORED_NAMES}
-        if Path(directory).resolve() == temp_parent and temp_name in names:
-            ignored.add(temp_name)
-        return ignored
-
-    shutil.copytree(source_root, workspace, ignore=_ignore, symlinks=True)
-    if not diff_text:
-        return workspace
-
-    from research_swarm.swarm.operators.llm import (
-        _apply_unified_diff,
-        _validate_relative_path,
-    )
-
-    workspace_root = workspace.resolve()
     base_files: dict[str, str] = {}
-    for raw_path in _extract_diff_paths(diff_text):
-        rel_path = _validate_relative_path(raw_path)
-        target = workspace_root / PurePosixPath(rel_path)
-        resolved = target.resolve()
-        if not resolved.is_relative_to(workspace_root):
-            raise ValueError(f"diff target {rel_path!r} escapes workspace")
-        if not resolved.is_file():
-            raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
-        base_files[rel_path] = resolved.read_text(encoding="utf-8")
+    patched: dict[str, str] = {}
+    target_files: set[tuple[str, ...]] = set()
+    ancestor_dirs: set[tuple[str, ...]] = set()
 
-    patched = _apply_unified_diff(base_files, diff_text)
-    for rel_path, new_content in patched.items():
-        if new_content != base_files.get(rel_path):
-            target = workspace_root / PurePosixPath(rel_path)
-            if target.is_symlink():
-                target.unlink()
-            target.write_text(new_content, encoding="utf-8")
+    if diff_text:
+        from research_swarm.swarm.operators.llm import (
+            _apply_unified_diff,
+            _validate_relative_path,
+        )
+
+        for raw_path in _extract_diff_paths(diff_text):
+            rel_path = _validate_relative_path(raw_path)
+            parts = PurePosixPath(rel_path).parts
+            if any(part in _WORKSPACE_IGNORED_NAMES for part in parts) or (
+                source_is_temp_parent and parts[0] == temp_name
+            ):
+                raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
+            cur = source_root
+            resolved_cur = source_root
+            for part in parts:
+                cur = cur / part
+                resolved_cur = cur.resolve()
+                if not resolved_cur.is_relative_to(source_root):
+                    raise ValueError(f"diff target {rel_path!r} escapes workspace")
+            if not resolved_cur.is_file():
+                raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
+            base_files[rel_path] = resolved_cur.read_text(encoding="utf-8")
+            target_files.add(parts)
+            for depth in range(1, len(parts)):
+                ancestor_dirs.add(parts[:depth])
+
+        patched = _apply_unified_diff(base_files, diff_text)
+
+    if copy_all:
+
+        def _ignore(directory: str, names: list[str]) -> set[str]:
+            ignored = {name for name in names if name in _WORKSPACE_IGNORED_NAMES}
+            if Path(directory).resolve() == temp_parent and temp_name in names:
+                ignored.add(temp_name)
+            return ignored
+
+        shutil.copytree(source_root, workspace, ignore=_ignore, symlinks=True)
+    else:
+        _build_symlink_overlay(
+            source_root,
+            workspace,
+            rel_prefix=(),
+            ancestor_dirs=ancestor_dirs,
+            target_files=target_files,
+            temp_parent=temp_parent,
+            temp_name=temp_name,
+        )
+
+    if diff_text:
+        workspace_root = workspace.resolve()
+        for rel_path, new_content in patched.items():
+            if new_content != base_files.get(rel_path):
+                target = workspace_root / PurePosixPath(rel_path)
+                if target.is_symlink():
+                    target.unlink()
+                target.write_text(new_content, encoding="utf-8")
     return workspace
 
 
@@ -269,7 +341,25 @@ class LocalBackend:
                     failure_class="backend_setup",
                 )
             run_cwd = workspace
+            workspace_resolved = workspace.resolve()
             env["SWARM_WORKDIR"] = str(workspace)
+            extra_paths: list[str] = [str(workspace_resolved)]
+            for arg in spec.command[1:]:
+                if arg in ("-c", "-m"):
+                    break
+                if arg.startswith("-"):
+                    continue
+                if arg.endswith(".py"):
+                    script_path = Path(arg) if Path(arg).is_absolute() else workspace_resolved / arg
+                    parent = str(script_path.parent)
+                    if parent not in extra_paths and script_path.exists():
+                        extra_paths.append(parent)
+                break
+            existing_pp = env.get("PYTHONPATH")
+            if existing_pp:
+                extra_paths.append(existing_pp)
+            env["PYTHONPATH"] = os.pathsep.join(extra_paths)
+            env.setdefault("PYTHONSAFEPATH", "1")
         error_message = None
         failure_class: FailureClass | None = None
         try:

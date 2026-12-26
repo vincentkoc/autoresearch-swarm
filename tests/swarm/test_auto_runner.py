@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 import yaml
 
-from research_swarm.swarm.backends.local import LocalBackend
+from research_swarm.swarm.backends.local import LocalBackend, _prepare_workspace
 from research_swarm.swarm.backends.local import from_spec as local_from_spec
 from research_swarm.swarm.backends.warm import WarmBackend
 from research_swarm.swarm.command import run_campaign
@@ -136,6 +136,116 @@ async def test_apply_diff_patches_multifile_project_in_isolation(tmp_path: Path)
     assert baseline_result.status == "ok", baseline_result.error
     assert baseline_result.metrics == {"val_bpb": pytest.approx(10.0 / 3.0)}
     assert not (project / "dirty_artifact.txt").exists()
+
+
+async def test_symlink_overlay_workspace_preserves_symlinks_and_isolates_patches(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    (project / "datasets").mkdir(parents=True)
+    (project / "datasets" / "weights.bin").write_bytes(b"large-checkpoint-bytes")
+    (project / "README.md").write_text("docs\n", encoding="utf-8")
+    (project / ".git").mkdir()
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    (project / "pkg" / "sub").mkdir(parents=True)
+    (project / "pkg" / "untouched_sub").mkdir(parents=True)
+    (project / "pkg" / "untouched_sub" / "meta.txt").write_text("untouched\n", encoding="utf-8")
+    (project / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (project / "pkg" / "helper.py").write_text("HELPER = 10\n", encoding="utf-8")
+    (project / "pkg" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+    orig_deep = "FACTOR = 2\n"
+    new_deep = "FACTOR = 5\n"
+    (project / "pkg" / "sub" / "deep.py").write_text(orig_deep, encoding="utf-8")
+    (project / "train.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from pkg.helper import HELPER\n"
+        "from pkg.sub.deep import FACTOR\n"
+        "assert os.path.islink('datasets')\n"
+        "assert os.path.islink('README.md')\n"
+        "assert os.path.islink('train.py')\n"
+        "assert not os.path.islink('pkg')\n"
+        "assert os.path.islink('pkg/helper.py')\n"
+        "assert os.path.islink('pkg/untouched_sub')\n"
+        "assert not os.path.islink('pkg/sub/deep.py')\n"
+        "assert Path('datasets/weights.bin').read_bytes() == b'large-checkpoint-bytes'\n"
+        "Path('trial_output.txt').write_text('isolated', encoding='utf-8')\n"
+        "print(f'score: {HELPER * FACTOR}')\n",
+        encoding="utf-8",
+    )
+
+    deep_diff = _unified_diff("pkg/sub/deep.py", orig_deep, new_deep)
+
+    # 1. Baseline workspace (diff_text=None): top-level entries are symlinks, ignored skipped.
+    ws_base_parent = tmp_path / "ws-base"
+    ws_base_parent.mkdir()
+    ws_base = _prepare_workspace(project, ws_base_parent / "workspace", None)
+    assert ws_base.is_dir() and not ws_base.is_symlink()
+    for name in ("datasets", "README.md", "pkg", "train.py"):
+        assert (ws_base / name).is_symlink()
+        assert (ws_base / name).resolve() == (project / name).resolve()
+    assert not (ws_base / ".git").exists()
+    (ws_base / "ephemeral.txt").write_text("ok", encoding="utf-8")
+    assert not (project / "ephemeral.txt").exists()
+
+    # 2. Patched workspace: untouched siblings symlinked, ancestor dirs materialized, target copied.
+    ws_patch_parent = tmp_path / "ws-patch"
+    ws_patch_parent.mkdir()
+    ws_patch = _prepare_workspace(project, ws_patch_parent / "workspace", deep_diff)
+    assert (ws_patch / "datasets").is_symlink()
+    assert (ws_patch / "README.md").is_symlink()
+    assert (ws_patch / "train.py").is_symlink()
+    assert (ws_patch / "pkg").is_dir() and not (ws_patch / "pkg").is_symlink()
+    assert (ws_patch / "pkg" / "helper.py").is_symlink()
+    assert (ws_patch / "pkg" / "untouched_sub").is_symlink()
+    assert (ws_patch / "pkg" / "sub").is_dir() and not (ws_patch / "pkg" / "sub").is_symlink()
+    assert (ws_patch / "pkg" / "sub" / "__init__.py").is_symlink()
+    patched_target = ws_patch / "pkg" / "sub" / "deep.py"
+    assert patched_target.is_file() and not patched_target.is_symlink()
+    assert patched_target.read_text(encoding="utf-8") == new_deep
+    assert (project / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == orig_deep
+
+    # 3. End-to-end execution with untouched symlinked entrypoint importing patched nested module.
+    spec = CampaignSpec(
+        campaign_id="overlay-e2e",
+        metric="score",
+        direction="maximize",
+        command=(sys.executable, "train.py"),
+        task_dir=str(project),
+        max_trials=2,
+        max_workers=1,
+        apply_diff=True,
+        metric_regex=r"score:\s*([0-9.]+)",
+    )
+    res = await LocalBackend(1).execute(
+        spec, _make_attempt(Candidate(candidate_id="overlay-c1", diff=deep_diff))
+    )
+    assert res.status == "ok", res.error
+    assert res.metrics == {"score": 50.0}
+    assert (project / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == orig_deep
+    assert not (project / "trial_output.txt").exists()
+
+    # 4. Escaping symlinks inside task_dir are rejected without touching external files.
+    outside = tmp_path / "outside.py"
+    outside.write_text("SECRET = 1\n", encoding="utf-8")
+    (project / "escape_link.py").symlink_to(outside)
+    escape_diff = _unified_diff("escape_link.py", "SECRET = 1\n", "SECRET = 2\n")
+    ws_esc_parent = tmp_path / "ws-esc"
+    ws_esc_parent.mkdir()
+    with pytest.raises(ValueError, match="escapes workspace"):
+        _prepare_workspace(project, ws_esc_parent / "workspace", escape_diff)
+    assert outside.read_text(encoding="utf-8") == "SECRET = 1\n"
+    (project / "escape_link.py").unlink()
+
+    # 5. Optional copy_all=True fallback copies entries as real files/directories.
+    ws_full_parent = tmp_path / "ws-full"
+    ws_full_parent.mkdir()
+    ws_full = _prepare_workspace(project, ws_full_parent / "workspace", deep_diff, copy_all=True)
+    assert not (ws_full / "datasets").is_symlink()
+    assert not (ws_full / "README.md").is_symlink()
+    assert (ws_full / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == new_deep
+    assert (project / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == orig_deep
 
 
 async def test_apply_diff_enabled_via_backend_options(tmp_path: Path) -> None:
