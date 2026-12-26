@@ -13,6 +13,8 @@ from functools import partial
 from statistics import fmean
 from typing import Any, Literal
 
+from pydantic import ValidationError
+
 from research_swarm.swarm.archive import (
     ArchiveRecord,
     MapElitesGrid,
@@ -30,13 +32,19 @@ from research_swarm.swarm.operators.bandit import (
     proposal_result,
     start_proposal,
 )
-from research_swarm.swarm.operators.llm import CodeCrossover, CodeDiff, TextRewrite
+from research_swarm.swarm.operators.llm import (
+    CodeCrossover,
+    CodeDiff,
+    TextRewrite,
+    _compact_feedback,
+)
 from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.params import child
-from research_swarm.swarm.operators.providers import UsageTotals
+from research_swarm.swarm.operators.providers import ProviderError, UsageTotals
 from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.resources import price_rates
 from research_swarm.swarm.schedule import ASHA
+from research_swarm.swarm.scratchpad import ProgramEvolver, Scratchpad, distill_scratchpad
 from research_swarm.swarm.selection import Parent, compare_seeds, island_parents
 
 ParentSelectionMode = Literal["island", "cmp", "pareto", "map_elites"]
@@ -206,6 +214,10 @@ class SearchPortfolio:
         islands: int = 1,
         migration_interval: int = 10,
         novelty_threshold: float | None = None,
+        scratchpad_interval: int | None = None,
+        program_file: str | None = None,
+        program: str | None = None,
+        evolve_program: bool = False,
     ) -> None:
         self.spec = spec
         self.operators = dict(operators)
@@ -236,8 +248,28 @@ class SearchPortfolio:
             not math.isfinite(novelty_threshold) or not 0.0 <= novelty_threshold <= 1.0
         ):
             raise ValueError("novelty_threshold must be finite and between 0 and 1")
+        if scratchpad_interval is not None and scratchpad_interval < 1:
+            raise ValueError("scratchpad_interval must be positive")
         self.family_trial_limit = family_trial_limit
         self.novelty_threshold = float(novelty_threshold) if novelty_threshold is not None else None
+        self.scratchpad_interval = scratchpad_interval
+        self.scratchpad: Scratchpad | None = None
+        self.program_evolver: ProgramEvolver | None = (
+            ProgramEvolver(
+                program_file=program_file,
+                program=program,
+                evolve=evolve_program,
+                base_dir=spec.task_dir,
+            )
+            if (program_file is not None or program is not None or evolve_program)
+            else None
+        )
+        self._observations_since_scratchpad = 0
+        self._scratchpad_rounds = 0
+        self._window_trials = 0
+        self._window_hits = 0
+        self._op_window_trials: Counter[str] = Counter()
+        self._op_window_hits: Counter[str] = Counter()
         self.parent_selection: ParentSelectionMode = parent_selection
         self.cmp_weight = float(cmp_weight)
         self.pareto_metrics: tuple[str, ...] = tuple(pareto_metrics)
@@ -290,6 +322,8 @@ class SearchPortfolio:
                     op.novelty_filter = flt
                 else:
                     op.novelty_filter = shared_text_filter
+        if self.program_evolver is not None:
+            self._broadcast_research_program(self.program_evolver.prompt_text())
 
     def proposer_usage(self) -> dict[str, int]:
         totals = UsageTotals()
@@ -404,6 +438,16 @@ class SearchPortfolio:
                         self.migrations += self.map_elites.migrate()
         elif candidate.operator == "asha":
             self.scheduler.restore(json.dumps([key, trial.seed]), trial.fidelity, None)
+        self._observations_since_scratchpad += 1
+        self._window_trials += 1
+        improved = ok and gain > 0.0
+        if improved:
+            self._window_hits += 1
+        origin = self._origin.get(candidate.candidate_id)
+        if origin is not None:
+            self._op_window_trials[origin] += 1
+            if improved:
+                self._op_window_hits[origin] += 1
         self._charge(result, gain)
         for op in self.operators.values():
             observe = getattr(op, "tell", None)
@@ -599,6 +643,107 @@ class SearchPortfolio:
                 batch.append(proposal)
         return batch
 
+    def _broadcast_scratchpad(self, scratchpad: Scratchpad | None) -> None:
+        for op in self.operators.values():
+            if isinstance(op, TextRewrite):
+                op.set_scratchpad(scratchpad)
+
+    def _broadcast_research_program(self, program: str | None) -> None:
+        for op in self.operators.values():
+            if isinstance(op, TextRewrite):
+                op.set_research_program(program)
+
+    def _meta_result_summary(self, result: Result) -> dict[str, Any]:
+        candidate = result.attempt.trial.candidate
+        val = result.metrics.get(self.spec.metric)
+        entry: dict[str, Any] = {
+            "candidate_id": candidate.candidate_id,
+            "operator": candidate.operator,
+            "status": result.status,
+            "metrics": {self.spec.metric: val} if _is_finite_number(val) else {},
+        }
+        if result.error:
+            entry["error"] = result.error[:256]
+        fb = _compact_feedback(result.feedback)
+        if fb is not None:
+            entry["feedback"] = fb
+        return entry
+
+    async def _refresh_meta(self, spec: CampaignSpec) -> None:
+        llm_op = next((op for op in self.operators.values() if isinstance(op, TextRewrite)), None)
+        self._observations_since_scratchpad = 0
+        window_trials = self._window_trials
+        window_hits = self._window_hits
+        op_trials = dict(self._op_window_trials)
+        op_hits = dict(self._op_window_hits)
+        self._window_trials = 0
+        self._window_hits = 0
+        self._op_window_trials.clear()
+        self._op_window_hits.clear()
+
+        if llm_op is None:
+            return
+
+        self._scratchpad_rounds += 1
+        meta_seed = spec.seed + 1000 * self._scratchpad_rounds
+        scored_ok = [
+            res
+            for res in self._archive
+            if res.status == "ok" and _is_finite_number(res.metrics.get(self.spec.metric))
+        ]
+        scored_ok.sort(
+            key=lambda res: (
+                res.metrics[self.spec.metric] if self.minimize else -res.metrics[self.spec.metric],
+                res.attempt.trial.candidate.candidate_id,
+            )
+        )
+        top_rows = [self._meta_result_summary(res) for res in scored_ok[:6]]
+        recent_rows = [self._meta_result_summary(res) for res in self._archive[-10:]]
+        failure_rows = [
+            self._meta_result_summary(res) for res in self._archive if res.status == "failed"
+        ][-6:]
+
+        meta_timeout = max(1.0, spec.proposal_timeout_seconds * 0.4)
+        try:
+            async with asyncio.timeout(meta_timeout):
+                distilled = await distill_scratchpad(
+                    llm_op.generate,
+                    objective=llm_op.objective,
+                    metric=spec.metric,
+                    direction=spec.direction,
+                    top_results=top_rows,
+                    recent_results=recent_rows,
+                    recent_failures=failure_rows,
+                    previous=self.scratchpad,
+                    seed=meta_seed,
+                )
+        except (TimeoutError, ProviderError, ValidationError, ValueError, OSError):
+            distilled = None
+        if distilled is not None:
+            self.scratchpad = distilled
+            self._broadcast_scratchpad(distilled)
+
+        if self.program_evolver is not None and self.program_evolver.evolve:
+            window_hit_rate = window_hits / window_trials if window_trials > 0 else 0.0
+            operator_hit_rates = {
+                name: op_hits.get(name, 0) / count for name, count in op_trials.items() if count > 0
+            }
+            try:
+                async with asyncio.timeout(meta_timeout):
+                    await self.program_evolver.step(
+                        llm_op.generate,
+                        objective=llm_op.objective,
+                        metric=spec.metric,
+                        direction=spec.direction,
+                        scratchpad=self.scratchpad,
+                        operator_hit_rates=operator_hit_rates,
+                        window_hit_rate=window_hit_rate,
+                        seed=meta_seed + 1,
+                    )
+            except (TimeoutError, ProviderError, ValidationError, ValueError, OSError):
+                pass
+            self._broadcast_research_program(self.program_evolver.prompt_text())
+
     def _finished(self, task: ProposalJob) -> None:
         self._arm_jobs.pop(task, None)
         if not task.cancelled():
@@ -613,6 +758,11 @@ class SearchPortfolio:
             return []
         for result in archive:
             self.tell(result)
+        if (
+            self.scratchpad_interval is not None
+            and self._observations_since_scratchpad >= self.scratchpad_interval
+        ):
+            await self._refresh_meta(spec)
         batch = self._followups(k)
         for initial in spec.candidates:
             if len(batch) == k:

@@ -61,6 +61,7 @@ from research_swarm.swarm.operators.providers import (
 from research_swarm.swarm.operators.providers import (
     build_provider as build_provider,
 )
+from research_swarm.swarm.scratchpad import Scratchpad
 
 __all__ = [
     "Anthropic",
@@ -456,6 +457,8 @@ class TextRewrite:
         self._diagnoses: dict[str, deque[tuple[str, dict[str, str]]]] = {}
         self._rationales: dict[str, str] = {}
         self._feedback_by_candidate: dict[str, dict[str, dict[str, Any]]] = {}
+        self._scratchpad: Scratchpad | None = None
+        self._research_program: str | None = None
         self.errors = 0
         self.timeouts = 0
 
@@ -464,6 +467,14 @@ class TextRewrite:
         if isinstance(raw, UsageTotals):
             return raw.snapshot()
         return UsageTotals()
+
+    def set_scratchpad(self, scratchpad: Scratchpad | None) -> None:
+        with self._lock:
+            self._scratchpad = scratchpad
+
+    def set_research_program(self, program: str | None) -> None:
+        with self._lock:
+            self._research_program = _excerpt(program.strip(), 4000) if program else None
 
     def _remember_rationale(self, candidate_id: str, rationale: str) -> None:
         with self._lock:
@@ -660,6 +671,8 @@ class TextRewrite:
             diagnoses = tuple(self._diagnoses.get(spec.campaign_id, ()))
             best_so_far = self._best_so_far_locked(spec)
             parent_feedback = self._parent_feedback_locked(spec.campaign_id, parent)
+            scratchpad = self._scratchpad
+            research_program = self._research_program
         recent: list[dict[str, Any]] = []
         for row in recent_rows:
             metrics = row["metrics"]
@@ -692,6 +705,12 @@ class TextRewrite:
             },
             "instruction": self.instruction,
         }
+        if scratchpad is not None:
+            sp_dict = scratchpad.as_prompt_dict()
+            if any(sp_dict.values()):
+                context["scratchpad"] = sp_dict
+        if research_program:
+            context["research_program"] = research_program
         if rejected_edits:
             context["recent_rejected_edits"] = rejected_edits
         if diagnoses:
@@ -1339,6 +1358,8 @@ class CodeCrossover(CodeDiff):
             best_so_far = self._best_so_far_locked(spec)
             summary_a = self._parent_summary_locked(spec, parent_a, files_a)
             summary_b = self._parent_summary_locked(spec, parent_b, files_b)
+            scratchpad = self._scratchpad
+            research_program = self._research_program
         recent: list[dict[str, Any]] = []
         for row in recent_rows:
             metrics = row["metrics"]
@@ -1382,6 +1403,12 @@ class CodeCrossover(CodeDiff):
             },
             "instruction": self.instruction,
         }
+        if scratchpad is not None:
+            sp_dict = scratchpad.as_prompt_dict()
+            if any(sp_dict.values()):
+                context["scratchpad"] = sp_dict
+        if research_program:
+            context["research_program"] = research_program
         if rejected_edits:
             context["recent_rejected_edits"] = rejected_edits
         prompt_context = context

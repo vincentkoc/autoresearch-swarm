@@ -170,6 +170,9 @@ class SearchOptions(BaseModel):
     islands: int = Field(default=1, ge=1)
     migration_interval: int = Field(default=10, ge=1)
     novelty_threshold: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    scratchpad_interval: int | None = Field(default=None, ge=1)
+    program_file: str | None = None
+    evolve_program: bool = False
     min_replicates: int = Field(default=2, ge=2)
     seed_std: float = Field(default=0.0, ge=0)
     threshold: float = Field(default=1.96, ge=0)
@@ -374,6 +377,12 @@ class SearchOptions(BaseModel):
             )
             for name in llm_ops:
                 operators[name] = self._build_llm_operator(name, llm, task_path, finite)
+        resolved_program_file: str | None = None
+        if self.program_file is not None:
+            prog_path = Path(self.program_file)
+            resolved_program_file = str(
+                prog_path if prog_path.is_absolute() else (task_path / prog_path)
+            )
         return SearchPortfolio(
             spec,
             operators,
@@ -390,6 +399,9 @@ class SearchOptions(BaseModel):
             islands=self.islands,
             migration_interval=self.migration_interval,
             novelty_threshold=self.novelty_threshold,
+            scratchpad_interval=self.scratchpad_interval,
+            program_file=resolved_program_file,
+            evolve_program=self.evolve_program,
         )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
@@ -538,3 +539,164 @@ async def test_portfolio_and_search_options_wire_novelty_threshold() -> None:
     assert isinstance(text_op, TextRewrite)
     assert text_op.novelty_filter is not None
     assert text_op.novelty_filter.threshold == 0.92
+
+
+async def test_periodic_scratchpad_distillation_injects_insights_into_proposals() -> None:
+    spec = _spec(direction="minimize", candidates=())
+    distill_prompts: list[dict[str, Any]] = []
+    proposal_prompts: list[dict[str, Any]] = []
+    proposal_idx = 0
+
+    async def gen(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        nonlocal proposal_idx
+        ctx = json.loads(prompt)
+        props = schema.get("properties", {})
+        if "working_hypotheses" in props:
+            distill_prompts.append(ctx)
+            return json.dumps(
+                {
+                    "working_hypotheses": ["shorter prompts generalize better"],
+                    "confirmed_insights": ["structured bullet steps cut loss by 20%"],
+                    "dead_ends": ["verbose preamble hurts latency"],
+                    "next_directions": ["combine bullet steps with explicit constraints"],
+                }
+            )
+        proposal_prompts.append(ctx)
+        proposal_idx += 1
+        return json.dumps(
+            {
+                "content": f"rewritten-v{proposal_idx}",
+                "rationale": "apply distilled insights",
+            }
+        )
+
+    op = TextRewrite(gen, "minimize loss")
+    portfolio = SearchPortfolio(spec, {op.name: op}, scratchpad_interval=2)
+
+    # First observation (below interval=2): no distillation yet.
+    c0 = Candidate(candidate_id="c0", text="base", operator=op.name)
+    await portfolio.ask(spec, [_obs(spec, c0, 1.0, extra_metrics={"selection": -999.0})], 1)
+    assert len(distill_prompts) == 0
+    assert portfolio.scratchpad is None
+    assert "scratchpad" not in proposal_prompts[-1]
+
+    # Second observation hits scratchpad_interval=2 -> distills and injects into next proposal.
+    c1 = Candidate(candidate_id="c1", text="improved", parents=("c0",), operator=op.name)
+    batch = await portfolio.ask(
+        spec,
+        [_obs(spec, c1, 0.7, extra_metrics={"confirmation": 888.0})],
+        1,
+    )
+    assert len(batch) == 1
+    assert len(distill_prompts) == 1
+    assert "selection" not in json.dumps(distill_prompts[0])
+    assert "confirmation" not in json.dumps(distill_prompts[0])
+    assert portfolio.scratchpad is not None
+    assert proposal_prompts[-1]["scratchpad"]["confirmed_insights"] == [
+        "structured bullet steps cut loss by 20%"
+    ]
+    assert proposal_prompts[-1]["scratchpad"]["dead_ends"] == ["verbose preamble hurts latency"]
+
+
+async def test_program_evolver_loads_evolves_and_rolls_back_on_regression(tmp_path: Path) -> None:
+    prog_path = tmp_path / "program.md"
+    v0_text = "# Strategy v0\nPrefer clean vectorization and keep diffs minimal."
+    v1_text = "# Strategy v1\nRewrite algorithm recursively with memoization."
+    prog_path.write_text(v0_text, encoding="utf-8")
+
+    spec = _spec(
+        direction="minimize",
+        task_dir=str(tmp_path),
+        candidates=(),
+    )
+    proposal_prompts: list[dict[str, Any]] = []
+    evolve_prompts: list[dict[str, Any]] = []
+    proposal_idx = 0
+
+    async def gen(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        nonlocal proposal_idx
+        ctx = json.loads(prompt)
+        props = schema.get("properties", {})
+        if "working_hypotheses" in props:
+            return json.dumps(
+                {
+                    "working_hypotheses": ["vectorization helps"],
+                    "confirmed_insights": ["small diffs succeed"],
+                    "dead_ends": ["deep recursion overflows"],
+                    "next_directions": ["try loop tiling"],
+                }
+            )
+        if "program" in props:
+            evolve_prompts.append(ctx)
+            return json.dumps(
+                {
+                    "program": v1_text,
+                    "rationale": "explore recursive memoization",
+                }
+            )
+        proposal_prompts.append(ctx)
+        proposal_idx += 1
+        return json.dumps(
+            {
+                "content": f"candidate-{proposal_idx}",
+                "rationale": "follow active research program",
+            }
+        )
+
+    op = TextRewrite(gen, "minimize loss")
+    portfolio = SearchPortfolio(
+        spec,
+        {op.name: op},
+        scratchpad_interval=2,
+        program_file="program.md",
+        evolve_program=True,
+    )
+    assert portfolio.program_evolver is not None
+    assert portfolio.program_evolver.current_program == v0_text
+
+    # Initial proposal before distillation carries v0 research_program.
+    c0 = Candidate(candidate_id="c0", text="t0", operator=op.name)
+    await portfolio.ask(spec, [_obs(spec, c0, 1.0)], 1)
+    assert proposal_prompts[-1]["research_program"] == v0_text
+
+    # 2nd observation improves (1.0 -> 0.5, window hit rate = 0.5) -> evolves strategy to v1.
+    c1 = Candidate(candidate_id="c1", text="t1", parents=("c0",), operator=op.name)
+    await portfolio.ask(spec, [_obs(spec, c1, 0.5)], 1)
+    assert len(evolve_prompts) == 1
+    assert portfolio.program_evolver.current_program == v1_text
+    assert portfolio.program_evolver.current_version == 1
+    assert proposal_prompts[-1]["research_program"] == v1_text
+
+    # Next window regresses (hit rate 0.0 < 0.5) -> automatic rollback to v0.
+    c2 = Candidate(candidate_id="c2", text="t2", parents=("c1",), operator=op.name)
+    c3 = Candidate(candidate_id="c3", text="t3", parents=("c1",), operator=op.name)
+    await portfolio.ask(spec, [_obs(spec, c2, 0.9), _obs(spec, c3, 1.2)], 1)
+    assert portfolio.program_evolver.rollbacks == 1
+    assert portfolio.program_evolver.current_program == v0_text
+    assert portfolio.program_evolver.current_version == 0
+    assert proposal_prompts[-1]["research_program"] == v0_text
+    # Rollback did not immediately overwrite v0 with another LLM evolution call.
+    assert len(evolve_prompts) == 1
+
+
+def test_search_options_wires_scratchpad_and_program_file(tmp_path: Path) -> None:
+    (tmp_path / "strategy.md").write_text("# Strategy\nUse fast kernels.", encoding="utf-8")
+    spec = _spec(direction="minimize", task_dir=str(tmp_path))
+    opts = SearchOptions.model_validate(
+        {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "objective": "minimize runtime",
+            "scratchpad_interval": 4,
+            "program_file": "strategy.md",
+            "evolve_program": True,
+        }
+    )
+    portfolio = opts.build(spec)
+    assert portfolio.scratchpad_interval == 4
+    assert portfolio.program_evolver is not None
+    assert portfolio.program_evolver.evolve is True
+    assert portfolio.program_evolver.current_program == "# Strategy\nUse fast kernels."
+    text_op = portfolio.operators["llm-text-rewrite"]
+    assert isinstance(text_op, TextRewrite)
+    assert text_op._research_program == "# Strategy\nUse fast kernels."
