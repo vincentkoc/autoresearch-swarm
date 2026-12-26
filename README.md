@@ -46,13 +46,11 @@ uv run --no-sync research report view --db .research/program.sqlite \
 ## Capabilities
 
 - **Focused CLI and SQLite queue**: `uv run --no-sync research --help` exposes
-  9 top-level commands across 14 executable paths (`swarm {run,worker,notify,advise}`,
-  `init`, `serve`, `mcp`, `report {plot,view}`, `campaign gc`, `budget`,
-  `events`, `artifact {upload,download}`). Legacy `reactive`, `engine` and
-  `project` stacks and compatibility shims have been removed. The campaign
-  database keeps six tables (`projects`, `campaigns`, `candidates`, `trials`,
-  `attempts`, `events`); panel studies keep two tables in their sidecar
-  database; optional notifications live in `<campaign-db>.notifications.sqlite`.
+  8 top-level commands across 12 executable paths (`swarm {run,worker,advise}`,
+  `init`, `serve`, `mcp`, `report {plot,view}`, `budget`,
+  `events`, `artifact {upload,download}`). The campaign database keeps six
+  tables (`projects`, `campaigns`, `candidates`, `trials`, `attempts`,
+  `events`); panel studies keep two tables in their sidecar database.
 - **Pluggable LLM and coding-agent proposers**: `options.search` and
   `research swarm advise` support `ollama` (local or remote `host`/`OLLAMA_HOST`),
   `openai` (OpenAI or any OpenAI-compatible server), `anthropic`, and `agent`
@@ -63,15 +61,14 @@ uv run --no-sync research report view --db .research/program.sqlite \
   emits cumulative unified diffs against the pinned base revision.
 - **Persistent warm workers and plain SSH pools**: Set `options.backend.warm: true`
   to reuse persistent JSONL worker processes across trials with zero cold-start
-  overhead, or dispatch to plain SSH hosts via `SSHPoolBackend` without AWS EC2
-  or systemd keeper requirements.
+  overhead, or dispatch to dedicated hosts over OpenSSH via `SSHPoolBackend`.
 - **Write-capable HTTP API, MCP tools and worker pools**: `research serve`
   serves campaign reads, trial listings (`GET /v1/campaigns/{id}/trials`),
   candidate submission (`POST /v1/campaigns/{id}/candidates`), and multi-worker
   HTTP pools (optional `--worker-id`). `research mcp` exposes the matching
   stdio tools, including `research_trials` and `research_submit_candidate`.
 
-[Run a campaign](docs/run-a-campaign.md) · [Operator guide](docs/operator-guide.md) · [Campaign ops](docs/campaign-ops.md) · [Design](docs/design.md)
+[Run a campaign](docs/run-a-campaign.md) · [Operator guide](docs/operator-guide.md) · [Design](docs/design.md)
 
 ## Benchmarks
 
@@ -97,8 +94,7 @@ or an external `agent` CLI.
 | Write a campaign and interpret selection | [Run a campaign](docs/run-a-campaign.md) |
 | Inspect attempts, budgets and panel exposures | [Operator guide](docs/operator-guide.md) |
 | Extend a proposer, backend or evaluator | [Swarm design](docs/design.md) |
-| Upload and retrieve local campaign artifacts | [Artifact storage](docs/r2.md) |
-| Read/write HTTP API, MCP tools and worker pools | [HTTP API & MCP](docs/api.md) · [Qualification history](docs/implementation.md) |
+| Read/write HTTP API, MCP tools and worker pools | [HTTP API & MCP](docs/api.md) |
 | Publish a release | [Release guide](docs/releasing.md) |
 
 ## Explore recorded experiments

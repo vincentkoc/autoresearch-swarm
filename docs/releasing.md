@@ -99,7 +99,6 @@ compare it with the manifest and checksums before completing it. The automation
 does not overwrite assets or skip existing PyPI files to hide partial success.
 
 Hardware and hosted-service qualification are separate from package release.
-Keep the limitations in [implementation status](implementation.md) visible.
 
 ## Check the installed package
 

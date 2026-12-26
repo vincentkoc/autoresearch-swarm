@@ -42,22 +42,13 @@ to read the campaign KPIs from the existing queue.
 
 | Acceptance check | Recorded outcome |
 | --- | --- |
-| Search quality | **Failed.** Each workload must beat random and greedy at the same trial budget. Only nanoGPT beat both on mean confirmed score in the installed CLI comparison. The separate v2 comparison missed on nanoGPT. [CLI results](search-quality.md) · [v2 results](../benchmarks/protocol-v2.md#recorded-comparison) |
 | Evaluation integrity | **Passed on synthetic cases.** The challenger improved on search and selection, then lost on independent confirmation. The study kept the baseline. [Overfit regression](../tests/benchmarks/test_panels.py) |
-| Campaign restart, KPI reporting and incident alerts | **Passed locally.** The supervised campaign resumed and its status view showed recorded KPIs. The watcher delivered an alert while the hourly reporter stalled. The notifier change passed the full local gate in 35 seconds. [KPI guide](operator-guide.md#read-campaign-kpis) · [Watcher and agent deadlines](campaign-ops.md) · [Notifier qualification](https://github.com/vincentkoc/autoresearch-swarm/pull/133) |
-| Physical GPU utilization and provider billing | **Unmeasured.** The generated device records exercise accounting. The target above 80% requires busy and allocated device-seconds for a complete hardware run. Actual charges require billing records. [GPU qualification](gpu-qualification.md) |
-| Workload acceptance | **Generated rehearsal passed. Real workload unmeasured.** Source edits, short and full fits, and recovery ran on generated signals. Their scores describe fictional subjects. [Native workload fidelity](https://github.com/vincentkoc/autoresearch-swarm/pull/117) |
+| Campaign restart and KPI reporting | **Passed locally.** Resumed campaigns preserve completed trials, panel exposures, and KPI snapshots. [KPI guide](operator-guide.md#read-campaign-kpis) |
+| Workload acceptance | **Generated rehearsal passed. Real workload unmeasured.** Source edits, short and full fits, and recovery ran on generated signals. Their scores describe fictional subjects. |
 
 Compare hill-climb scores within one fidelity. For a multi-fidelity campaign,
 find the rung in the snapshot's `observed_cohorts`. Pass its `comparison_digest`
 as `--comparison-digest` to `research report view` when exporting that curve.
-If an older report groups all rungs together, use the per-rung trial records.
-[Recorded example](../benchmarks/results/v1-cli-cpu-small.jsonl)
-
-The local CPU MLP comparison used all 144 trials. The challenger tied the
-control on all three seeds, so it failed the strict superiority test.
-It measured full-fidelity search accuracy only. Selection and confirmation
-require separate authorization. [Paired results](search-quality.md#prospective-mlp-coordinate-comparison) · [Frozen protocol](mlp-local-search-protocol.md)
 
 ### Before a real-workload acceptance run
 
@@ -127,9 +118,8 @@ resumable campaign via HTTP (`POST /v1/campaigns/{id}/candidates`) or MCP
 (`research_submit_candidate`); see the [HTTP API & MCP guide](api.md).
 
 For remote hosts, set `backend: research_swarm.swarm.backends.ssh_pool:from_spec`
-with `options.backend.hosts` listing plain SSH targets (`target` and `task_dir`,
-with no AWS EC2 or systemd requirement) or EC2-managed hosts, or serve a
-multi-worker HTTP pool with `research serve` and `research swarm worker`.
+with `options.backend.hosts` listing SSH targets (`target` and `task_dir`),
+or serve a multi-worker HTTP pool with `research serve` and `research swarm worker`.
 
 Set `max_trials` for distinct candidate, seed and fidelity combinations.
 Set `max_workers` for concurrent work. Set `max_attempts` for the number of

@@ -389,19 +389,12 @@ A local command can train on CPU, MPS or CUDA when its environment supports
 the requested device. The command owns framework-specific device setup.
 
 An SSH pool (`SSHPoolBackend`) assigns work to configured hosts over OpenSSH.
-Plain SSH hosts require only `target`, `task_dir` and SSH access (`instance_id`,
-`region` and `require_keeper` are optional). When EC2 `instance_id` and `region`
-are configured, the controller manages start/stop protection and defaults
-`require_keeper=True` for the optional systemd idle keeper. Preparation and
-hydration allow several trials to reuse the same data on a host.
+Each host requires only `target`, `task_dir` and SSH access (plus optional
+`python` and `device`).
 
-A managed-job backend hands an attempt to a provider and observes its
-terminal state. A recoverable placement failure or preemption can yield a
-lost observation. The queue's retry allowance bounds subsequent attempts.
-
-A data stage prepares a snapshot per location and records its digest.
-Hydration copies that snapshot to local storage and verifies the copy.
-A read-only mount can protect a shared input tree during training.
+A managed-job backend (`SkyPilotBackend`) hands an attempt to SkyPilot and
+observes its terminal state. A recoverable placement failure or preemption can
+yield a lost observation. The queue's retry allowance bounds subsequent attempts.
 
 Keep provider lifecycle decisions separate from task execution failures.
 A failed attempt consumes one try. Removing a shared data volume or host

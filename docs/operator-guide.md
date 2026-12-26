@@ -3,7 +3,7 @@
 Run a campaign from the checkout that contains its task and plugin factories.
 Keep its YAML spec, queue database and panel study together for resumption.
 
-[Run a campaign](run-a-campaign.md) · [Watch and diagnose a campaign](campaign-ops.md) · [Design](design.md)
+[Run a campaign](run-a-campaign.md) · [Design](design.md)
 
 ## Inspect the summary
 
@@ -53,7 +53,6 @@ PYTHON
 | --- | --- |
 | `time_to_first_trial` | Seconds from campaign creation to the first acknowledged workload start. Queues without a launch record report `null`. For a cold-start qualification, also time preparation and provisioning before campaign creation. |
 | `trials_per_hour` | Distinct trials that reached a terminal outcome in the 60 minutes ending at capture. A failed attempt that was retried does not add another completed trial. |
-| `gpu_utilization` | Sum measured busy device-seconds across the campaign’s dedicated allocations, including measured idle time in the denominator. Divide by total allocated device-seconds and multiply by 100. Inspect coverage and open allocations before using the value. |
 | `cost_per_0_01_improvement` | Multiply fully priced campaign cost by 0.01 and divide by the positive gain in the objective direction. Check the first and current selected scores at the same fidelity. Older reports can mix screening and full-fidelity selections. Missing comparable scores, no net gain or missing prices for consumed resources leave cost per comparable gain unmeasured. Pending estimates are excluded. Invoiced dollars require billing evidence. |
 | `failed_attempts_by_class` | Percentages use finished attempts as the denominator. Retries are separate attempts. An unclassified failed or lost observation has no recorded cause. |
 | `proposer_acceptance_rate` | Percentage of candidate entries returned by the controller’s proposer that created a new trial. Duplicate and invalid entries count as rejections. A timeout returning no entries adds none. Direct submissions and worker retries are outside this count. |
@@ -68,12 +67,11 @@ with `sqlite3 -readonly .research/program.sqlite`, then run
 `.parameter set :campaign program-normalization`.
 
 ~~~sql
-SELECT id, kind, proposed_count, accepted_count, panel_evidence, gpu_time
+SELECT id, kind, proposed_count, accepted_count, panel_evidence
 FROM swarm_events
 WHERE campaign_id = :campaign
   AND kind IN ('created', 'proposal_batch', 'proposal_timeout',
-               'panel_calibration', 'panel_decision',
-               'gpu_allocation_started', 'gpu_device_interval', 'gpu_allocation_finished')
+               'panel_calibration', 'panel_decision')
 ORDER BY id;
 ~~~
 
@@ -94,20 +92,8 @@ ORDER BY id;
   stored in the queue. The `seed_noise` field is the square root of the mean
   within-variant target variance across seeds. A smoke run has no calibration.
   Opening the report requires no new panel evaluation.
-- **GPU time.** If one allocated second contains 0.5 busy seconds and the next 1.5
-  seconds are measured idle, the result is 20% over 2.5 device-seconds. An entirely
-  measured idle allocation gives 0%. A CPU run, missing samples or an unfinished
-  allocation leave the percentage unavailable. Inspect `coverage`,
-  `busy_device_seconds`, `covered_device_seconds`, `allocated_device_seconds` and
-  `open_allocations` in the snapshot.
 
-For `resource: gpu` on a dedicated local CUDA device, set `options.backend.device` to its full GPU UUID
-and `options.backend.sample_gpu_time` to `true`. The sampler reads device utilization
-from first dispatch through drain, including idle, staging and retries during the
-allocation.
-
-These generated numbers demonstrate how to reconcile a report. A hardware
-utilization claim requires measurements from the actual allocation. A private
+These generated numbers demonstrate how to reconcile a report. A private
 campaign result requires its own held-out confirmation evidence.
 
 ## Inspect a running queue
@@ -146,13 +132,6 @@ Several attempts can belong to one trial. Active attempts have empty
 observation fields.
 The heartbeat and accrued cost fields give the latest recorded progress.
 
-Match a `repeated_failure` or `score_target` alert's `event_id` to `swarm_events.id`
-in the same campaign. The queue stores the event time in `swarm_events.at` as Unix
-seconds. In the notification journal and on stdout, `at` gives the time of the
-watcher's poll. A `score_target` alert also gives the original selection time in
-`selected_at`. Both notification timestamps include the offset for `--timezone`,
-which defaults to UTC.
-
 ## Diagnose failures
 
 | Symptom | Action |
@@ -171,8 +150,7 @@ configured retry rule when another execution is needed.
 
 For `research swarm advise`, inspect the status of each reply. A hard
 `--timeout` (default 10 seconds) returns `timed_out`. A provider can return
-`failed` before that deadline. Either outcome gives exit status 3. For an
-abandoned job, inspect `outcome.json` beside its heartbeat. [Advisory diagnostics](campaign-ops.md#get-bounded-advice)
+`failed` before that deadline. Either outcome gives exit status 3.
 
 ## Stop and resume a local run
 
@@ -276,25 +254,19 @@ training seed with every throughput measurement.
 
 ## Operate a backend
 
-Local workers execute the task in a process group. On timeout the backend
-closes the group and captures recent output. Stage a shared dataset before
-dispatch and pass its path through the backend's data configuration.
+Local workers execute the task in a process group (`LocalBackend`) or in a
+pool of persistent JSONL worker processes (`WarmBackend`). On timeout the
+backend closes the process group and captures recent output.
 
-An SSH pool uses explicitly configured hosts. Its keeper can stop an idle
-host. Managed jobs can retry placement through the provider integration.
-Check the campaign inventory and job identity before changing remote state.
-
-`research campaign gc CAMPAIGN_ID` lists resource inventory by default.
-It can query a provider for recorded managed jobs. Use `--volume` to include
-a prepared data volume. Cleanup requires `--apply`. Use `--keep ID` to
-preserve a listed resource. For a local interruption, follow the
+An SSH pool (`SSHPoolBackend`) dispatches trials to explicitly configured
+hosts over OpenSSH. Managed jobs (`SkyPilotBackend`) can retry placement
+through SkyPilot. For a local interruption, follow the
 [stop and resume instructions](#stop-and-resume-a-local-run).
 
-Local tests verify staged-input integrity, retry under the same trial ID,
-duplicate-report handling and capacity return. The SSH and managed-job tests
-use local simulations. Cold provisioning, real spot recovery, utilization
-across allocated devices and provider lifecycle events require measurements
-on the target infrastructure. [GPU qualification checklist](gpu-qualification.md)
+Local tests verify retry under the same trial ID, duplicate-report handling
+and capacity return. The SSH and managed-job tests use local simulations.
+Cold provisioning, real spot recovery and provider lifecycle events require
+measurements on the target infrastructure.
 
 ## Read earlier records
 

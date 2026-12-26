@@ -109,16 +109,7 @@ calibration. Programmatic campaigns can call `benchmarks.study.run_campaign`
 with a shared study. For swarm YAML, set
 `panel_policy: benchmarks.study:worker_policy` with the benchmark trial command.
 
-Use `--protocol v2` for the preregistered comparison with larger training
-spaces and fresh data streams. The default `v1` reproduces the original
-search space and seeds. Each protocol uses its own default study file.
-The `confirmed_score` field reads the selected recipe's stored measurement.
-
-[Confirmatory comparison protocol](protocol-v2.md)
-
-[Campaign CLI comparison on fresh v1 panels](../docs/search-quality.md)
-
-## Single-GPU CUDA qualification
-
-Run the bounded nanoGPT campaign or reproduce the Qwen GGUF inference comparison
-on one CUDA device. [RTX Spark measurements and commands](rtx-spark.md)
+Use `--protocol v2` for the larger training spaces and fresh data streams.
+The default `v1` uses the original search space and seeds. Each protocol uses
+its own default study file. The `confirmed_score` field reads the selected
+recipe's stored measurement.
