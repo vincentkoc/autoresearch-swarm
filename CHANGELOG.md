@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Multi-parent code crossover and LLM token accounting**: Added `CodeCrossover`
+  (`llm-code-crossover`) to synthesize complementary unified diffs from two top
+  parents into one patch (auto-enabled alongside `llm-code-diff`), added thread-safe
+  `UsageTotals` tracking across `Ollama`, `OpenAICompatible`, `Anthropic`, and
+  `SubprocessAgent` surfaced on `RunSummary.proposer_usage`, and removed the unused
+  `BanditProposer` duplicate.
+
 - **Campaign scaffolder, live terminal watch, and interactive Web UI controls**:
   Added `research new <path>` (`scaffold_campaign_yaml`) supporting `code`,
   `script`, and `params` templates with overwrite protection (`--force`),
