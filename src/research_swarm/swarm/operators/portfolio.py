@@ -356,6 +356,7 @@ class SearchPortfolio:
                 name
                 for name in eligible
                 if name not in {"crossover", "ensemble-add", "llm-code-crossover"}
+                and not isinstance(self.operators[name], CodeCrossover)
             ]
         failure = None
         if any(

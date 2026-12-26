@@ -11,16 +11,20 @@ from pathlib import Path
 import pytest
 
 from research_swarm.swarm import agents
-from research_swarm.swarm.interfaces import CampaignSpec
+from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators import (
+    Anthropic,
     ClaudeCLI,
+    CodeCrossover,
     CodeDiff,
     CodexCLI,
+    Ollama,
+    OpenAICompatible,
     ProviderError,
     TextRewrite,
     build_provider,
 )
-from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.config import ModelConfig, SearchOptions
 from research_swarm.swarm.operators.llm import ClaudeCLI as LlmClaudeCLI
 from research_swarm.swarm.operators.llm import CodexCLI as LlmCodexCLI
 from research_swarm.swarm.operators.providers import PROVIDER_NAMES
@@ -328,3 +332,243 @@ print(json.dumps(ev))
         timeout=5.0,
     )
     assert reply_codex == {"role": "reporter", "status": "ok", "advice": {"summary": "codex-ok"}}
+
+
+def test_ensemble_string_shorthand_and_structured_configs(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("X = 1\n", encoding="utf-8")
+    shorthand_opts = SearchOptions.model_validate(
+        {
+            "models": [
+                "openai:gpt-4o-mini",
+                "anthropic:claude-sonnet-4-6",
+                "gemini:gemini-2.5-flash",
+                "claude-cli",
+                "codex-cli:gpt-5.3-codex",
+                "ollama:qwen2.5-coder:14b",
+            ],
+            "path": "app.py",
+            "repo_dir": str(tmp_path),
+            "objective": "speed up app",
+        }
+    )
+    assert shorthand_opts.operators == ["llm-code-diff", "llm-code-crossover"]
+    portfolio = shorthand_opts.build(SPEC)
+    expected_labels = [
+        "openai:gpt-4o-mini",
+        "anthropic:claude-sonnet-4-6",
+        "gemini:gemini-2.5-flash",
+        "claude-cli",
+        "codex-cli:gpt-5.3-codex",
+        "ollama:qwen2.5-coder:14b",
+    ]
+    for label in expected_labels:
+        diff_op = portfolio.operators[f"llm-code-diff@{label}"]
+        cross_op = portfolio.operators[f"llm-code-crossover@{label}"]
+        assert isinstance(diff_op, CodeDiff)
+        assert isinstance(cross_op, CodeCrossover)
+        assert diff_op.generate is cross_op.generate
+
+    openai_op = portfolio.operators["llm-code-diff@openai:gpt-4o-mini"]
+    assert isinstance(openai_op, CodeDiff)
+    assert isinstance(openai_op.generate, OpenAICompatible)
+    anth_op = portfolio.operators["llm-code-diff@anthropic:claude-sonnet-4-6"]
+    assert isinstance(anth_op, CodeDiff)
+    assert isinstance(anth_op.generate, Anthropic)
+    gem_op = portfolio.operators["llm-code-diff@gemini:gemini-2.5-flash"]
+    assert isinstance(gem_op, CodeDiff)
+    assert isinstance(gem_op.generate, OpenAICompatible)
+    assert gem_op.generate.api_key_env == "GEMINI_API_KEY"
+    claude_op = portfolio.operators["llm-code-diff@claude-cli"]
+    assert isinstance(claude_op, CodeDiff)
+    assert isinstance(claude_op.generate, ClaudeCLI)
+    assert claude_op.generate.model is None
+    codex_op = portfolio.operators["llm-code-diff@codex-cli:gpt-5.3-codex"]
+    assert isinstance(codex_op, CodeDiff)
+    assert isinstance(codex_op.generate, CodexCLI)
+    assert codex_op.generate.model == "gpt-5.3-codex"
+    ollama_op = portfolio.operators["llm-code-diff@ollama:qwen2.5-coder:14b"]
+    assert isinstance(ollama_op, CodeDiff)
+    assert isinstance(ollama_op.generate, Ollama)
+    assert ollama_op.generate.model == "qwen2.5-coder:14b"
+
+    mixed_opts = SearchOptions.model_validate(
+        {
+            "models": [
+                {
+                    "name": "fast",
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "base_url": "http://127.0.0.1:8001/v1",
+                    "api_key_env": "FAST_KEY",
+                    "operators": ["llm-code-diff"],
+                },
+                ModelConfig(
+                    name="frontier",
+                    provider="anthropic",
+                    model="claude-sonnet-4-6",
+                    operators=["llm-code-diff", "llm-code-crossover"],
+                ),
+            ],
+            "path": "app.py",
+            "repo_dir": str(tmp_path),
+            "objective": "speed up app",
+        }
+    )
+    mixed_portfolio = mixed_opts.build(SPEC)
+    assert set(mixed_portfolio.operators) == {
+        "llm-code-diff@fast",
+        "llm-code-diff@frontier",
+        "llm-code-crossover@frontier",
+    }
+    fast_op = mixed_portfolio.operators["llm-code-diff@fast"]
+    assert isinstance(fast_op, CodeDiff)
+    assert isinstance(fast_op.generate, OpenAICompatible)
+    assert fast_op.generate.base_url == "http://127.0.0.1:8001/v1"
+    assert fast_op.generate.api_key_env == "FAST_KEY"
+
+    with pytest.raises(ValueError, match="at least one"):
+        SearchOptions.model_validate({"models": [], "objective": "x"})
+    with pytest.raises(ValueError, match="Unsupported provider"):
+        SearchOptions.model_validate({"models": ["nope:m"], "objective": "x"})
+    with pytest.raises(ValueError, match="provider:model"):
+        SearchOptions.model_validate({"models": ["openai"], "objective": "x"})
+    with pytest.raises(ValueError, match="Duplicate model entry name"):
+        SearchOptions.model_validate(
+            {
+                "models": [
+                    {"name": "dup", "provider": "claude-cli"},
+                    {"name": "dup", "provider": "codex-cli"},
+                ],
+                "objective": "x",
+            }
+        )
+    with pytest.raises(ValueError, match="LLM operators"):
+        ModelConfig(
+            name="bad",
+            provider="claude-cli",
+            operators=["param-mutate"],
+        )
+
+
+def _result(candidate: Candidate, score: float, *, cost: float = 1.0, idx: int = 1) -> Result:
+    trial = Trial(
+        trial_id=f"t-{idx}-{candidate.candidate_id}",
+        campaign_id=SPEC.campaign_id,
+        candidate=candidate,
+        seed=SPEC.seed,
+        fidelity=SPEC.fidelity,
+    )
+    attempt = Attempt(
+        attempt_id=f"a-{idx}-{candidate.candidate_id}",
+        trial=trial,
+        worker_id="w1",
+        started_at=0.0,
+        number=1,
+    )
+    return Result(attempt=attempt, status="ok", metrics={SPEC.metric: score}, cost=cost)
+
+
+async def test_ensemble_crossover_gating_bandit_routing_and_usage_aggregation(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "target.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    claude_stub = _make_python_stub(
+        tmp_path,
+        "ensemble_claude",
+        r"""import json, sys
+prompt = sys.argv[-1]
+ctx = json.loads(prompt.split("\n\nSeed:", 1)[0])
+src = ctx["source"].get("current_file") or ctx["source"].get("parent_a_file", "VALUE = 1\n")
+before = src.strip()
+is_cross = "parent_b_file" in ctx["source"] or "parent_b" in ctx
+after = "VALUE = 30" if is_cross else "VALUE = 10"
+inner = {"before": before, "after": after, "rationale": "claude edit"}
+print(json.dumps({
+    "result": json.dumps(inner),
+    "usage": {"input_tokens": 200, "output_tokens": 50},
+}))
+""",
+    )
+    codex_stub = _make_python_stub(
+        tmp_path,
+        "ensemble_codex",
+        r"""import json, sys
+prompt = sys.argv[-1]
+ctx = json.loads(prompt.split("\n\nSeed:", 1)[0])
+src = ctx["source"].get("current_file") or ctx["source"].get("parent_a_file", "VALUE = 1\n")
+before = src.strip()
+is_cross = "parent_b_file" in ctx["source"] or "parent_b" in ctx
+after = "VALUE = 40" if is_cross else "VALUE = 20"
+inner = {"before": before, "after": after, "rationale": "codex edit"}
+msg = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(inner)}}
+print(json.dumps(msg))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 30}}))
+""",
+    )
+
+    opts = SearchOptions.model_validate(
+        {
+            "models": [
+                {
+                    "name": "claude",
+                    "provider": "claude-cli",
+                    "binary": str(claude_stub),
+                    "operators": ["llm-code-diff", "llm-code-crossover"],
+                },
+                {
+                    "name": "codex",
+                    "provider": "codex-cli",
+                    "binary": str(codex_stub),
+                    "operators": ["llm-code-diff", "llm-code-crossover"],
+                },
+            ],
+            "path": "target.py",
+            "repo_dir": str(tmp_path),
+            "objective": "maximize VALUE",
+            "replicate": False,
+        }
+    )
+    portfolio = opts.build(SPEC)
+
+    # With only 1 parent in archive, llm-code-crossover@* arms MUST be gated out.
+    root = Candidate(candidate_id="root", family="base")
+    r_root = _result(root, 1.0, cost=1.0, idx=0)
+    batch1 = await portfolio.ask(SPEC, [r_root], 2)
+    assert len(batch1) == 2
+    assert {c.operator for c in batch1} == {"llm-code-diff@claude", "llm-code-diff@codex"}
+
+    # Usage aggregates BOTH providers without double-counting shared model providers.
+    assert portfolio.proposer_usage() == {
+        "requests": 2,
+        "input_tokens": 320,
+        "output_tokens": 80,
+    }
+
+    # Feed back asymmetric gain-per-cost: codex gives much higher gain per cost than claude.
+    results = []
+    for idx, cand in enumerate(batch1, start=1):
+        if cand.operator == "llm-code-diff@codex":
+            results.append(_result(cand, 10.0, cost=0.5, idx=idx))
+        else:
+            results.append(_result(cand, 2.0, cost=5.0, idx=idx))
+
+    # Now with >= 2 parents in archive, llm-code-crossover@* arms become eligible!
+    batch2 = await portfolio.ask(SPEC, results, 2)
+    assert len(batch2) == 2
+    assert {c.operator for c in batch2} == {
+        "llm-code-crossover@claude",
+        "llm-code-crossover@codex",
+    }
+
+    # Bandit recorded distinct pulls and rates per model arm.
+    codex_rate = portfolio.bandit.arms["llm-code-diff@codex"].rate
+    claude_rate = portfolio.bandit.arms["llm-code-diff@claude"].rate
+    assert codex_rate > claude_rate
+
+    # Aggregated usage reflects all 4 calls (2 claude + 2 codex).
+    assert portfolio.proposer_usage() == {
+        "requests": 4,
+        "input_tokens": 640,
+        "output_tokens": 160,
+    }
