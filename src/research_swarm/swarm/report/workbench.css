@@ -51,6 +51,73 @@ body.wb-embedded > .wb-dock { display: none !important; }
 /* No recorded operator: keep the column so rows stay aligned, but print no ink. */
 .wb-ink[data-ink=none] { visibility: hidden; }
 
+/* Inline LLM provider marks: crisp 13px monochrome ink, single or model/host pair. */
+.wb-llm-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  color: var(--op-ink);
+  vertical-align: middle;
+  line-height: 1;
+}
+.wb-llm-mark {
+  display: block;
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+.wb-llm-mark[data-role=host] { opacity: .68; }
+.wb-llm-via {
+  color: var(--op-muted);
+  font: 400 12px/1 var(--op-mono);
+}
+.wb-op-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.wb-op-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: middle;
+}
+.wb-op-cell > .wb-op-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-drawer-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wb-drawer-llm {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.wb-brain-models {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 0 2px;
+  font: 12px/1.4 var(--op-mono);
+  color: var(--op-muted);
+}
+.wb-brain-model-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--op-ink);
+}
+
 /* Controls: Press sets every button in small mono caps. */
 .op .op-button {
   min-height: 30px;
@@ -380,6 +447,7 @@ body.wb-embedded > .wb-dock { display: none !important; }
   align-items: center;
   gap: 6px;
 }
+.wb-chart-key .wb-llm-marks { gap: 2px; }
 .wb-chart-key [data-key]::before {
   content: "";
   width: 20px;
@@ -701,6 +769,7 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-trials-table td code { font: 500 13px var(--op-mono); }
 .wb-trials-table td .op-badge { margin-left: 8px; }
 .wb-trials-table td .wb-ink { margin-right: 8px; }
+.wb-trials-table td .wb-op-cell .wb-ink { margin-right: 0; }
 .wb-trials-table td.op-number { font-family: var(--op-mono); }
 .wb-chevron { color: var(--op-muted); text-align: right; }
 .wb-trials-table tbody tr:hover .wb-chevron { color: var(--op-action); }
@@ -749,7 +818,14 @@ body.wb-embedded > .wb-dock { display: none !important; }
   height: 8px;
   background: var(--wb-spot, transparent);
 }
-.op .wb-lineage .op-node b { font: 600 13px/1.35 var(--op-mono); letter-spacing: 0; }
+.op .wb-lineage .op-node b {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font: 600 13px/1.35 var(--op-mono);
+  letter-spacing: 0;
+}
 .op .wb-lineage .op-node small { font: 12px/1.35 var(--op-mono); }
 .op .wb-lineage .op-node[data-unscored=true] { border-style: dashed; }
 .op .wb-lineage .op-node[data-on-path=true] { border-color: var(--op-ink); }
@@ -759,6 +835,10 @@ body.wb-embedded > .wb-dock { display: none !important; }
   border-color: var(--op-selected);
   color: var(--op-on-selected);
   box-shadow: none;
+}
+.op .wb-lineage .op-node[aria-pressed=true] .wb-llm-marks,
+.op .wb-lineage .op-node[aria-pressed=true] .wb-llm-via {
+  color: var(--op-on-selected);
 }
 .wb-rail-list {
   list-style: none;
@@ -786,6 +866,10 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-rail-btn strong { font: 600 13px/1.4 var(--op-mono); text-align: right; }
 .wb-rail-meta {
   grid-column: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
   font: 12px/1.4 var(--op-mono);
   color: var(--op-muted);
   overflow: hidden;
@@ -880,7 +964,20 @@ body.wb-embedded > .wb-dock { display: none !important; }
   border-bottom: var(--wb-hairline);
   font: 12px/1.4 var(--op-mono);
 }
-.wb-op-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-op-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-op-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .wb-op-row .op-track { grid-column: auto; height: 4px; }
 .wb-op-row .op-track b { background: var(--op-ink); }
 .wb-op-row strong { text-align: right; font-weight: 600; }

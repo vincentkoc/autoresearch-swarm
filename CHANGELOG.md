@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add first-class `mistral`, `deepseek`, and `xai` OpenAI-compatible provider presets
+  (supporting hosted cross-brand specs like `mistral:deepseek-v4-1-flash-1017`), automatic
+  `json_schema` to `json_object` fallback on HTTP 400/422 rejections, and monochrome
+  inline Overprint SVG LLM provider marks across Overview, Trials, Lineage, Candidate
+  Drawer, and Brain views (including dual marks for hosted cross-brand models).
+
 - Add opt-in multi-project shared campaign service mode (`research serve --service-config`)
   while preserving standalone local execution, campaign SQLite schema v1, and existing
   `/v1/*` / `/v1/worker/*` routes unchanged. Includes a separate `service.sqlite`
