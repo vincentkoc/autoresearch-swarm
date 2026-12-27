@@ -214,6 +214,60 @@ def test_ten_thousand_campaigns_are_paged(tmp_path: Path) -> None:
 def test_browser_search_does_not_require_sandbox_forms() -> None:
     from research_swarm.swarm.report.view import _SCRIPT, _trial_browser
 
-    assert "<form" not in _trial_browser()
-    assert "data-browse-search" in _trial_browser()
+    browser_html = _trial_browser()
+    assert "<form" not in browser_html
+    assert "data-browse-search" in browser_html
+    assert "aliases" in browser_html
     assert "event.key === 'Enter'" in _SCRIPT
+
+
+def test_paginated_trials_search_matches_campaign_aliases_before_limit(tmp_path: Path) -> None:
+    from research_swarm.swarm.names import candidate_aliases
+
+    path = tmp_path / "aliases.db"
+    fixture(path, 12)
+    # Add hex candidates beyond page 1 so alias search must match before LIMIT.
+    hex_a = "test-candidate-111111111111"
+    hex_b = "test-candidate-222222222222"
+    with sqlite3.connect(path) as db:
+        for idx, cid in enumerate((hex_a, hex_b), start=100):
+            payload = json.dumps(
+                {
+                    "candidate_id": cid,
+                    "recipe": {},
+                    "parents": [],
+                    "origin": "llm-code-diff",
+                    "fidelity": 1.0,
+                    "seed": 0,
+                    "metadata": {},
+                }
+            )
+            db.execute(
+                "INSERT INTO swarm_candidates (campaign_id,candidate_id,payload) VALUES (?,?,?)",
+                ("test", cid, payload),
+            )
+            db.execute(
+                "INSERT INTO swarm_trials "
+                "(trial_id,campaign_id,candidate_id,seed,fidelity,status,attempt_count) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (f"trial-hex-{idx}", "test", cid, 0, 1.0, "completed", 1),
+            )
+        all_cids = [
+            str(row[0])
+            for row in db.execute(
+                "SELECT candidate_id FROM swarm_candidates WHERE campaign_id=?", ("test",)
+            )
+        ]
+    aliases = candidate_aliases(all_cids)
+    alias_a = aliases[hex_a]
+    assert alias_a != hex_a
+    reader = CampaignReader(path)
+    page = reader.trials("test", limit=1, q=alias_a.upper())
+    assert page["total"] == 1
+    assert len(page["trials"]) == 1
+    assert page["trials"][0]["candidate_id"] == hex_a
+    assert page["trials"][0]["candidate_alias"] == alias_a
+    # Substring matching multiple aliases returns every matching trial across pages.
+    hyphen_page = reader.trials("test", limit=1, q="-")
+    assert hyphen_page["total"] >= 2
+    assert hyphen_page["next_cursor"] is not None

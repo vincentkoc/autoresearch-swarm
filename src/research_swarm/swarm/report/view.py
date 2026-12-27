@@ -1754,7 +1754,8 @@ def _trial_browser() -> str:
     return (
         "<section class='wb-panel wb-trials' data-trial-browser>"
         "<div class=wb-panel-head><h2 class=wb-panel-title>Browse trials</h2></div>"
-        "<div class=op-row role=search><label class=op-field>Search exact IDs, aliases, or substrings "
+        "<div class=op-row role=search>"
+        "<label class=op-field>Search exact IDs, aliases, or substrings "
         "<input class=op-input data-browse-query maxlength=200 type=search></label>"
         "<button type=button class=op-button data-browse-search>"
         "Search / first page</button></div>"
