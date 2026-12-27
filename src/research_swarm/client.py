@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import ssl
 from collections.abc import Mapping
 from pathlib import Path
@@ -15,7 +17,12 @@ import httpx
 from research_swarm.api.campaign import submit_candidate as submit_local_candidate
 from research_swarm.swarm.canonical import strict_json_loads
 from research_swarm.swarm.endpoints import controller_url
-from research_swarm.swarm.private_files import campaign_database, default_state_directory
+from research_swarm.swarm.private_files import (
+    campaign_database,
+    default_state_directory,
+    replace_private,
+)
+from research_swarm.swarm.records import new_id
 from research_swarm.swarm.report import CampaignReader
 
 
@@ -81,9 +88,39 @@ class ResearchClient:
 
     @classmethod
     def _post(
-        cls, http: httpx.Client, path: str, *, json_body: Mapping[str, Any]
+        cls,
+        http: httpx.Client,
+        path: str,
+        *,
+        json_body: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        return cls._request(http, "POST", path, json_body=json_body)
+        kwargs: dict[str, Any] = {}
+        if json_body is not None:
+            kwargs["json"] = dict(json_body)
+        if headers is not None:
+            kwargs["headers"] = dict(headers)
+        with http.stream("POST", path, **kwargs) as response:
+            response.raise_for_status()
+            content = bytearray()
+            for chunk in response.iter_bytes(64 * 1024):
+                if len(content) + len(chunk) > 32 * 1024 * 1024:
+                    raise ValueError("Campaign response exceeds its size limit")
+                content.extend(chunk)
+        payload = strict_json_loads(bytes(content))
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a campaign response object")
+        return payload
+
+    def _http(self) -> httpx.Client:
+        if not isinstance(self.reader, httpx.Client):
+            raise ValueError("Shared service operations require an HTTP controller client")
+        return self.reader
+
+    @staticmethod
+    def _project_campaign_path(project_id: str, campaign_id: str, suffix: str = "") -> str:
+        base = f"v1/projects/{quote(project_id, safe='')}/campaigns/{quote(campaign_id, safe='')}"
+        return f"{base}/{suffix}" if suffix else base
 
     def campaigns(self, cursor: str | None = None, limit: int = 100) -> dict[str, Any]:
         if isinstance(self.reader, CampaignReader):
@@ -122,6 +159,169 @@ class ResearchClient:
         return self._get(
             self.reader, "v1/events", after=after, limit=limit, campaign_id=campaign_id
         )
+
+    def project_info(self, project_id: str) -> dict[str, Any]:
+        return self._get(self._http(), f"v1/projects/{quote(project_id, safe='')}")
+
+    def create_campaign(
+        self,
+        project_id: str,
+        request: Mapping[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self._post(
+            self._http(),
+            f"v1/projects/{quote(project_id, safe='')}/campaigns",
+            json_body=request,
+            headers=headers,
+        )
+
+    def project_campaigns(
+        self, project_id: str, *, cursor: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        return self._get(
+            self._http(),
+            f"v1/projects/{quote(project_id, safe='')}/campaigns",
+            cursor=cursor,
+            limit=limit,
+        )
+
+    def campaign_status(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._get(self._http(), self._project_campaign_path(project_id, campaign_id))
+
+    def start_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._post(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "start")
+        )
+
+    def pause_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._post(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "pause")
+        )
+
+    def resume_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._post(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "resume")
+        )
+
+    def cancel_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._post(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "cancel")
+        )
+
+    def project_snapshot(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._get(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "snapshot")
+        )
+
+    def project_budget(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._get(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "budget")
+        )
+
+    def project_trials(
+        self,
+        project_id: str,
+        campaign_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        return self._get(
+            self._http(),
+            self._project_campaign_path(project_id, campaign_id, "trials"),
+            cursor=cursor,
+            limit=limit,
+        )
+
+    def project_events(
+        self,
+        project_id: str,
+        campaign_id: str,
+        *,
+        after: int = 0,
+        campaign_after: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return self._get(
+            self._http(),
+            self._project_campaign_path(project_id, campaign_id, "events"),
+            after=after,
+            campaign_after=campaign_after,
+            limit=limit,
+        )
+
+    def submit_project_candidate(
+        self, project_id: str, campaign_id: str, candidate: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return self._post(
+            self._http(),
+            self._project_campaign_path(project_id, campaign_id, "candidates"),
+            json_body=candidate,
+        )
+
+    def campaign_result(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._get(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "result")
+        )
+
+    def campaign_artifacts(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return self._get(
+            self._http(), self._project_campaign_path(project_id, campaign_id, "artifacts")
+        )
+
+    def download_campaign_artifact(
+        self,
+        project_id: str,
+        campaign_id: str,
+        artifact_id: str,
+        destination: Path,
+        *,
+        max_bytes: int = 32 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        target = destination.expanduser().absolute()
+        if target.exists():
+            raise FileExistsError(target)
+        path = self._project_campaign_path(
+            project_id, campaign_id, f"artifacts/{quote(artifact_id, safe='')}"
+        )
+        staged = target.with_name(f"{target.name}.{new_id()}.pending")
+        digest = hashlib.sha256()
+        size = 0
+        expected_sha: str | None = None
+        media_type: str | None = None
+        try:
+            with self._http().stream("GET", path) as response:
+                response.raise_for_status()
+                expected_sha = response.headers.get("X-Artifact-SHA256")
+                media_type = response.headers.get("content-type")
+                fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    for chunk in response.iter_bytes(64 * 1024):
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise ValueError("Downloaded artifact exceeds its size limit")
+                        digest.update(chunk)
+                        stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            raw_sha = digest.hexdigest()
+            canonical_sha = f"sha256:{raw_sha}"
+            if expected_sha is None or expected_sha != canonical_sha:
+                raise ValueError("Downloaded artifact SHA-256 does not match response header")
+            replace_private(staged, target)
+            return {
+                "artifact_id": artifact_id,
+                "sha256": raw_sha,
+                "digest": canonical_sha,
+                "size_bytes": size,
+                "media_type": media_type,
+                "destination": str(target),
+            }
+        finally:
+            staged.unlink(missing_ok=True)
 
     def close(self) -> None:
         if isinstance(self.reader, httpx.Client):
@@ -175,6 +375,59 @@ class AsyncResearchClient:
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.client.events, after=after, limit=limit, campaign_id=campaign_id
+        )
+
+    async def project_info(self, project_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.project_info, project_id)
+
+    async def create_campaign(
+        self,
+        project_id: str,
+        request: Mapping[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.create_campaign, project_id, request, idempotency_key=idempotency_key
+        )
+
+    async def project_campaigns(
+        self, project_id: str, *, cursor: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.project_campaigns, project_id, cursor=cursor, limit=limit
+        )
+
+    async def campaign_status(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.campaign_status, project_id, campaign_id)
+
+    async def start_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.start_campaign, project_id, campaign_id)
+
+    async def pause_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.pause_campaign, project_id, campaign_id)
+
+    async def resume_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.resume_campaign, project_id, campaign_id)
+
+    async def cancel_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.cancel_campaign, project_id, campaign_id)
+
+    async def campaign_result(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.campaign_result, project_id, campaign_id)
+
+    async def campaign_artifacts(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.campaign_artifacts, project_id, campaign_id)
+
+    async def download_campaign_artifact(
+        self, project_id: str, campaign_id: str, artifact_id: str, destination: Path
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.download_campaign_artifact,
+            project_id,
+            campaign_id,
+            artifact_id,
+            destination,
         )
 
     async def __aenter__(self) -> AsyncResearchClient:
