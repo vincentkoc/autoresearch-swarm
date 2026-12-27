@@ -57,6 +57,17 @@ def _check_archived_seeds(database: Path, campaign_id: str) -> None:
                 validate_seed(row[0])
 
 
+def _incremental_archive_index(spec: CampaignSpec) -> bool:
+    raw_opt_search = spec.options.get("search")
+    if raw_opt_search is not None and not isinstance(raw_opt_search, dict):
+        raise ValueError("options.search must be a mapping")
+    merged = {**spec.search, **(raw_opt_search or {})}
+    value = merged.get("incremental_archive_index", True)
+    if not isinstance(value, bool):
+        raise ValueError("search.incremental_archive_index must be a boolean")
+    return value
+
+
 def run_spec(
     spec: CampaignSpec,
     database: str | Path,
@@ -98,6 +109,7 @@ def run_spec(
         verifier=verifier,
         on_result=on_result,
         options=store_options,
+        incremental_index=_incremental_archive_index(spec),
     )
 
     async def _run() -> Any:

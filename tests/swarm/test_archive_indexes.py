@@ -3,9 +3,11 @@
 import random
 from collections.abc import Iterator
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
+from research_swarm.swarm.command import _incremental_archive_index
 from research_swarm.swarm.interfaces import (
     Attempt,
     CampaignSpec,
@@ -15,7 +17,11 @@ from research_swarm.swarm.interfaces import (
     Result,
     Trial,
 )
+from research_swarm.swarm.loop import SwarmLoop, candidate_key
+from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.llm import TextRewrite
 from research_swarm.swarm.operators.novelty import Fingerprint, NoveltyFilter, _jaccard
+from research_swarm.swarm.operators.portfolio import SearchPortfolio
 from research_swarm.swarm.population import Population
 
 
@@ -297,3 +303,77 @@ def test_baseline_floor_does_not_fall_back_to_lower_fidelity() -> None:
         assert pop.top(require_baseline_floor=True) == []
         assert list(pop.iter_ranked(require_baseline_floor=True)) == []
         assert pop.ranked(require_baseline_floor=True) == []
+
+
+def test_swarm_loop_nominate_uses_iter_ranked_and_respects_toggle(monkeypatch: Any) -> None:
+    dummy: Any = object()
+    loop = SwarmLoop(spec(), dummy, dummy, dummy, incremental_index=True)
+    assert loop.population.incremental_index is True
+    best = replace(
+        result("best", family="a", score=10.0),
+        attempt=replace(
+            result("best", family="a", score=10.0).attempt,
+            trial=replace(
+                result("best", family="a", score=10.0).attempt.trial,
+                candidate=Candidate(candidate_id="best", family="a", params={"x": 1}),
+            ),
+        ),
+    )
+    second = replace(
+        result("second", family="b", score=8.0),
+        attempt=replace(
+            result("second", family="b", score=8.0).attempt,
+            trial=replace(
+                result("second", family="b", score=8.0).attempt.trial,
+                candidate=Candidate(candidate_id="second", family="b", params={"x": 2}),
+            ),
+        ),
+    )
+    loop.population.add(best)
+    loop.population.add(second)
+    loop._rejected.add(candidate_key(best.attempt.trial.candidate))
+
+    def fail_ranked(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("SwarmLoop._nominate should stream via iter_ranked")
+
+    monkeypatch.setattr(loop.population, "ranked", fail_ranked)
+    nominated = loop._nominate()
+    assert nominated is not None
+    assert nominated.result.attempt.trial.candidate.candidate_id == "second"
+
+    disabled = SwarmLoop(spec(), dummy, dummy, dummy, incremental_index=False)
+    assert disabled.population.incremental_index is False
+
+
+def test_search_options_propagate_index_toggles() -> None:
+    campaign = replace(spec(), search={"incremental_archive_index": False})
+    assert _incremental_archive_index(campaign) is False
+    override = replace(campaign, options={"search": {"incremental_archive_index": True}})
+    assert _incremental_archive_index(override) is True
+    bad = replace(spec(), search={"incremental_archive_index": "no"})
+    with pytest.raises(ValueError, match="boolean"):
+        _incremental_archive_index(bad)
+
+    opts = SearchOptions.model_validate(
+        {
+            "novelty_threshold": 0.7,
+            "novelty_inverted_index": False,
+            "incremental_archive_index": False,
+        }
+    )
+    assert opts.novelty_inverted_index is False
+    assert opts.incremental_archive_index is False
+
+    class StubLLM:
+        def complete(self, *_args: Any, **_kwargs: Any) -> str:
+            return "candidate text"
+
+    op = TextRewrite(StubLLM(), objective="improve score")
+    portfolio = SearchPortfolio(
+        spec(),
+        {"rewrite": op},
+        novelty_threshold=0.7,
+        novelty_inverted_index=False,
+    )
+    assert portfolio._managed_novelty_filters
+    assert all(not flt.inverted_index for flt in portfolio._managed_novelty_filters)

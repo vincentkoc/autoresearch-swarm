@@ -197,6 +197,7 @@ class SwarmLoop:
         verifier: CandidateVerifier | None = None,
         on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
         options: StoreOptions | None = None,
+        incremental_index: bool = True,
     ) -> None:
         self.spec = spec
         self.store = store
@@ -218,7 +219,9 @@ class SwarmLoop:
         self._checkpoint_proposer: Proposer | None = None
         self._panel_binding: str | None = None
         effective_replicates = max(spec.min_replicates, spec.confirmation_replicates)
-        self.population = Population(spec, min_replicates=effective_replicates)
+        self.population = Population(
+            spec, min_replicates=effective_replicates, incremental_index=incremental_index
+        )
         self.incumbent: Ranked | None = None
         self._rejected: set[str] = set()
         self._audit_rejected: set[str] = set()
@@ -323,7 +326,7 @@ class SwarmLoop:
             return next(
                 (
                     r
-                    for r in self.population.ranked(
+                    for r in self.population.iter_ranked(
                         require_baseline_floor=self.spec.baseline_floor is not None
                     )
                     if self._eligible(r.result)
