@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Correct browser qualification of non-scaling chart dots to probe the painted stroke
+  in screen pixels, with stretched/undersized negative controls, instead of measuring
+  zero-length SVG geometry bounds. Publish the subprocess test PID atomically so
+  cancellation/timeout qualification never reads a newly created empty PID file.
+  Align the browser fixture with snapshot counters and explicit campaign pagination,
+  verifying that initial loading stays bounded before requesting the next page.
+
 - Default campaign LLM arms to seed-only blind context, with explicit per-model/operator
   own/shared-history opt-ins, bounded lineage-citation retrieval, generic novelty
   rejections and coordinator-only overlap leases. `SwarmLoop` synchronizes verifier
