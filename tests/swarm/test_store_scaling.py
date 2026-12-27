@@ -7,7 +7,7 @@ import math
 import random
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +23,7 @@ from research_swarm.swarm import store_backend
 from research_swarm.swarm.command import run_spec
 from research_swarm.swarm.db import SCHEMA_VERSION, connection, retry_busy
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result
+from research_swarm.swarm.loop import SwarmLoop
 from research_swarm.swarm.store import SQLiteStore
 from research_swarm.swarm.store_backend import (
     CampaignStoreBackend,
@@ -383,3 +384,207 @@ async def test_tiny_worker_lease_is_not_debounced_past_renewal(tmp_path: Path) -
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert [result.status for result in store.results("test")] == ["ok"]
+
+
+class BurstProposer:
+    def __init__(self) -> None:
+        self.count = 0
+        self.asks = 0
+
+    async def ask(
+        self, spec: CampaignSpec, archive: Sequence[Result], k: int
+    ) -> Sequence[Candidate]:
+        self.asks += 1
+        return [Candidate(candidate_id=f"candidate-{i}") for i in range(k)]
+
+    def tell(self, result: Result) -> None:
+        self.count += 1
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        return {"result_count": self.count, "asks": self.asks}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        self.count, self.asks = state["result_count"], state["asks"]
+
+
+class FailedBackend(SyntheticBackend):
+    async def execute(self, spec: CampaignSpec, attempt: Attempt) -> Result:
+        return Result(attempt=attempt, status="failed")
+
+
+def _prefixes(path: Path) -> list[int]:
+    with connection(path) as db:
+        return [
+            row[0]
+            for row in db.execute(
+                "SELECT json_extract(payload,'$.result_count') FROM swarm_events "
+                "WHERE kind='search_checkpoint' ORDER BY id"
+            )
+        ]
+
+
+@pytest.mark.parametrize("cadenced", [True, False])
+async def test_checkpoint_cadence_completion_and_resume(tmp_path: Path, cadenced: bool) -> None:
+    options = StoreOptions(cadenced_checkpoints=cadenced, checkpoint_min_interval_seconds=3600)
+    store = SQLiteStore(tmp_path / "memory.sqlite", options=options)
+    campaign = spec(max_trials=12, max_workers=12, max_attempts=1)
+    proposer, backend = BurstProposer(), FailedBackend()
+    summary = await SwarmLoop(
+        campaign, store, backend, WorkerLoop(store, backend, "worker"), proposer=proposer
+    ).run()
+    assert summary.attempts == 12
+    assert store.search_checkpoint("test") == proposer.checkpoint_state()
+    expected = [0, 5, 10, 12] if cadenced else list(range(13))
+    assert _prefixes(store.path) == expected
+    resumed = BurstProposer()
+    reopened = SQLiteStore(store.path, options=options)
+    await SwarmLoop(
+        campaign, reopened, backend, WorkerLoop(reopened, backend, "resumed"), proposer=resumed
+    ).run()
+    assert resumed.checkpoint_state() == proposer.checkpoint_state()
+    assert _prefixes(store.path) == expected
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+async def test_checkpoint_flush_on_callback_failure_replays_durable_tail(
+    tmp_path: Path, error_type: type[BaseException]
+) -> None:
+    options = StoreOptions(checkpoint_every_n_results=100, checkpoint_min_interval_seconds=3600)
+    store = SQLiteStore(tmp_path / "interrupted.sqlite", options=options)
+    campaign = spec(max_trials=12, max_workers=12, max_attempts=1)
+    proposer, backend = BurstProposer(), FailedBackend()
+
+    def interrupted(result: Result, best: Any, observed: int, total: int) -> None:
+        if observed == 3:
+            raise error_type("pause")
+
+    loop = SwarmLoop(
+        campaign,
+        store,
+        backend,
+        WorkerLoop(store, backend, "worker"),
+        proposer=proposer,
+        on_result=interrupted,
+    )
+    with pytest.raises(error_type, match="pause"):
+        await loop.run()
+    assert store.search_checkpoint("test") == {"result_count": 3, "asks": 1}
+    resumed = BurstProposer()
+    await SwarmLoop(
+        campaign, store, backend, WorkerLoop(store, backend, "resumed"), proposer=resumed
+    ).run()
+    assert resumed.count == 12
+    assert store.search_checkpoint("test") == resumed.checkpoint_state()
+
+
+async def test_selection_and_explicit_flush_bypass_cadence(tmp_path: Path) -> None:
+    options = StoreOptions(checkpoint_every_n_results=100, checkpoint_min_interval_seconds=3600)
+
+    class SelectionStore(SQLiteStore):
+        def select(
+            self,
+            campaign_id: str,
+            trial_id: str,
+            *,
+            score: float | None = None,
+            replicates: int = 1,
+        ) -> None:
+            checkpoint = self.search_checkpoint(campaign_id)
+            assert checkpoint and checkpoint["result_count"] >= 1
+            super().select(campaign_id, trial_id, score=score, replicates=replicates)
+
+    store = SelectionStore(tmp_path / "selection.sqlite", options=options)
+    campaign, proposer, backend = spec(max_trials=2), BurstProposer(), SyntheticBackend()
+    loop = SwarmLoop(
+        campaign, store, backend, WorkerLoop(store, backend, "worker"), proposer=proposer
+    )
+    await loop.run()
+    assert 1 in _prefixes(store.path)
+    proposer.asks += 1
+    loop.flush_search_checkpoint()
+    assert store.search_checkpoint("test") == proposer.checkpoint_state()
+
+
+def test_checkpoint_interval_is_an_independent_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from research_swarm.swarm import loop as loop_module
+
+    now = 0.0
+    monkeypatch.setattr(loop_module, "monotonic", lambda: now)
+    store = SQLiteStore(tmp_path / "interval.sqlite")
+    campaign, proposer, backend = spec(), BurstProposer(), SyntheticBackend()
+    store.create_campaign(campaign)
+    loop = SwarmLoop(
+        campaign, store, backend, WorkerLoop(store, backend, "worker"), proposer=proposer
+    )
+    loop._checkpoint_search(proposer)
+    assert store.search_checkpoint("test") is None
+    now = 5.0
+    loop._checkpoint_search(proposer)
+    assert store.search_checkpoint("test") == proposer.checkpoint_state()
+
+
+@pytest.mark.parametrize("stage", ["restore_state", "restore_trials", "tell"])
+async def test_partial_plugin_state_never_replaces_valid_checkpoint(
+    tmp_path: Path, stage: str
+) -> None:
+    store = SQLiteStore(tmp_path / "restore.sqlite")
+    campaign = spec(max_trials=2, max_workers=1, max_attempts=1)
+    store.create_campaign(campaign)
+    store.submit(trial(20))
+    first = store.claim("test", "worker")
+    assert first and store.report(Result(attempt=first, status="failed"))
+    saved = {"result_count": 1, "asks": 1}
+    store.record_search_checkpoint("test", saved)
+
+    class Broken(BurstProposer):
+        def restore_state(self, state: dict[str, Any]) -> None:
+            super().restore_state(state)
+            if stage == "restore_state":
+                self.count = 999
+                raise ValueError("partial plugin update")
+
+        def restore_trials(self, trials: Any) -> None:
+            if stage == "restore_trials":
+                self.count = 999
+                raise ValueError("partial plugin update")
+
+        def tell(self, result: Result) -> None:
+            super().tell(result)
+            if stage == "tell" and self.count == 2:
+                self.count = 999
+                raise ValueError("partial plugin update")
+
+    backend = FailedBackend()
+    with pytest.raises(ValueError, match="partial plugin update"):
+        await SwarmLoop(
+            campaign, store, backend, WorkerLoop(store, backend, "worker"), proposer=Broken()
+        ).run()
+    checkpoint = store.search_checkpoint("test")
+    assert checkpoint and checkpoint["result_count"] == 1
+    assert len(store.results("test")) == (2 if stage == "tell" else 1)
+
+
+async def test_resumed_selection_has_a_durable_checkpoint(tmp_path: Path) -> None:
+    class SelectionStore(SQLiteStore):
+        def select(
+            self,
+            campaign_id: str,
+            trial_id: str,
+            *,
+            score: float | None = None,
+            replicates: int = 1,
+        ) -> None:
+            assert self.search_checkpoint(campaign_id) == {"result_count": 1, "asks": 0}
+            super().select(campaign_id, trial_id, score=score, replicates=replicates)
+
+    store, campaign = SelectionStore(tmp_path / "resumed.sqlite"), spec(max_trials=1)
+    store.create_campaign(campaign)
+    store.submit(trial(0))
+    attempt = store.claim("test", "prior")
+    assert attempt and store.report(Result(attempt=attempt, status="ok", metrics={"loss": 1.0}))
+    backend = SyntheticBackend()
+    await SwarmLoop(
+        campaign, store, backend, WorkerLoop(store, backend, "worker"), proposer=BurstProposer()
+    ).run()

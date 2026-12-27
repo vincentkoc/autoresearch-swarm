@@ -97,6 +97,7 @@ def run_spec(
         panels=_factory(spec.panel_policy)(spec) if spec.panel_policy else None,
         verifier=verifier,
         on_result=on_result,
+        options=store_options,
     )
 
     async def _run() -> Any:
