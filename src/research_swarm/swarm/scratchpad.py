@@ -12,6 +12,13 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from research_swarm.swarm.interfaces import Direction
+from research_swarm.swarm.kb import (
+    KBEntry,
+    NegativeMemoryLedger,
+    PersistentKB,
+    PivotDirective,
+    RooflinePivotDetector,
+)
 
 if TYPE_CHECKING:
     from research_swarm.swarm.operators.providers import Generate
@@ -76,6 +83,9 @@ class Scratchpad(BaseModel):
     confirmed_insights: list[str] = Field(default_factory=list)
     dead_ends: list[str] = Field(default_factory=list)
     next_directions: list[str] = Field(default_factory=list)
+    killed_hypotheses: list[str] = Field(default_factory=list)
+    pivot_directives: list[str] = Field(default_factory=list)
+    prior_kb_notes: list[str] = Field(default_factory=list)
 
     def as_prompt_dict(
         self,
@@ -84,7 +94,7 @@ class Scratchpad(BaseModel):
         max_item_chars: int = 240,
     ) -> dict[str, list[str]]:
         """Return a cleanly bounded dictionary suitable for LLM proposer prompts."""
-        return {
+        payload: dict[str, list[str]] = {
             "working_hypotheses": _clean_items(
                 self.working_hypotheses,
                 max_items=max_items,
@@ -106,6 +116,107 @@ class Scratchpad(BaseModel):
                 max_item_chars=max_item_chars,
             ),
         }
+        for field_name, raw_items in (
+            ("killed_hypotheses", self.killed_hypotheses),
+            ("pivot_directives", self.pivot_directives),
+            ("prior_kb_notes", self.prior_kb_notes),
+        ):
+            cleaned = _clean_items(
+                raw_items,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+            if cleaned:
+                payload[field_name] = cleaned
+        return payload
+
+    def with_memory(
+        self,
+        *,
+        ledger: NegativeMemoryLedger | Sequence[str] | None = None,
+        pivots: RooflinePivotDetector | Sequence[PivotDirective | str] | None = None,
+        kb_notes: PersistentKB | Sequence[KBEntry | str] | None = None,
+        max_items: int = 8,
+        max_item_chars: int = 240,
+    ) -> Scratchpad:
+        """Return a copy merging deterministic ledger, pivot, and KB memory."""
+        if ledger is None:
+            killed = _clean_items(
+                self.killed_hypotheses,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+        elif isinstance(ledger, NegativeMemoryLedger):
+            killed = ledger.format_entries(
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+        elif isinstance(ledger, str):
+            raise TypeError("ledger must be a NegativeMemoryLedger or sequence of strings")
+        else:
+            killed = _clean_items(
+                ledger,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+
+        if pivots is None:
+            pivot_lines = _clean_items(
+                self.pivot_directives,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+        elif isinstance(pivots, RooflinePivotDetector):
+            pivot_lines = pivots.format_entries(
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+        elif isinstance(pivots, str):
+            raise TypeError("pivots must be a RooflinePivotDetector or sequence")
+        else:
+            raw_pivots = [
+                item.format_line(max_chars=max_item_chars)
+                if isinstance(item, PivotDirective)
+                else item
+                for item in pivots
+            ]
+            pivot_lines = _clean_items(
+                raw_pivots,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+
+        if kb_notes is None:
+            kb_lines = _clean_items(
+                self.prior_kb_notes,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+        elif isinstance(kb_notes, PersistentKB):
+            kb_lines = kb_notes.format_entries(
+                limit=max_items,
+                max_item_chars=max_item_chars,
+            )
+        elif isinstance(kb_notes, str):
+            raise TypeError("kb_notes must be a PersistentKB or sequence")
+        else:
+            raw_notes = [
+                item.format_line(max_chars=max_item_chars) if isinstance(item, KBEntry) else item
+                for item in kb_notes
+            ]
+            kb_lines = _clean_items(
+                raw_notes,
+                max_items=max_items,
+                max_item_chars=max_item_chars,
+            )
+
+        return self.model_copy(
+            update={
+                "killed_hypotheses": killed,
+                "pivot_directives": pivot_lines,
+                "prior_kb_notes": kb_lines,
+            }
+        )
 
 
 class ProgramRevision(BaseModel):
@@ -169,6 +280,14 @@ async def distill_scratchpad(
     }
     raw = await generate(json.dumps(prompt), Scratchpad.model_json_schema(), seed)
     parsed = Scratchpad.model_validate_json(raw)
+    if previous is not None:
+        parsed = parsed.model_copy(
+            update={
+                "killed_hypotheses": [*previous.killed_hypotheses, *parsed.killed_hypotheses],
+                "pivot_directives": [*previous.pivot_directives, *parsed.pivot_directives],
+                "prior_kb_notes": [*previous.prior_kb_notes, *parsed.prior_kb_notes],
+            }
+        )
     return Scratchpad(**parsed.as_prompt_dict())
 
 
