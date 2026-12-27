@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Index in-memory population eligibility by fidelity/family, cache exact replicate
+  measurements, and expose fixed-length archive views without copying history.
+  Lazy exact ranking and bounded stale heaps accelerate top-parent queries and
+  default loop nomination; the original scan remains available with
+  `incremental_index=False` / `search.incremental_archive_index: false`.
+- Use exact shingle postings for novelty matching by default, retaining exact
+  Jaccard maxima and registration-order ties across overwrites and empty inputs.
+  `inverted_index=False` / `search.novelty_inverted_index: false` retains the
+  exhaustive size-pruned path; no approximate duplicate rejection or new
+  dependency is introduced.
 - Bound campaign reports with historical selection/baseline/best anchors, sampled
   history and capped ancestry; show omitted evidence explicitly. Add scoped keyset
   trial pagination/search (matching exact IDs and campaign-wide three-word aliases

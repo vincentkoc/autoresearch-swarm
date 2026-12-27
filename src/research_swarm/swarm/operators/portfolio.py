@@ -251,6 +251,7 @@ class SearchPortfolio:
         islands: int = 1,
         migration_interval: int = 10,
         novelty_threshold: float | None = None,
+        novelty_inverted_index: bool = True,
         scratchpad_interval: int | None = None,
         program_file: str | None = None,
         program: str | None = None,
@@ -303,6 +304,7 @@ class SearchPortfolio:
         self.contrastive_pairs_k = contrastive_pairs_k
         self.lineage_trajectories_k = lineage_trajectories_k
         self.novelty_threshold = float(novelty_threshold) if novelty_threshold is not None else None
+        self.novelty_inverted_index = bool(novelty_inverted_index)
         self.scratchpad_interval = scratchpad_interval
         self.scratchpad: Scratchpad | None = None
         self.program_evolver: ProgramEvolver | None = (
@@ -394,7 +396,9 @@ class SearchPortfolio:
         self._handled_failures: set[str] = set()
         self._managed_novelty_filters: list[NoveltyFilter] = []
         if self.novelty_threshold is not None:
-            shared_text_filter = NoveltyFilter(self.novelty_threshold)
+            shared_text_filter = NoveltyFilter(
+                self.novelty_threshold, inverted_index=self.novelty_inverted_index
+            )
             shared_used = False
             code_filters: dict[tuple[tuple[str, str], ...], NoveltyFilter] = {}
             for op in self.operators.values():
@@ -404,7 +408,11 @@ class SearchPortfolio:
                     key = tuple(sorted(op.base_files.items()))
                     flt = code_filters.get(key)
                     if flt is None:
-                        flt = NoveltyFilter(self.novelty_threshold, base_files=op.base_files)
+                        flt = NoveltyFilter(
+                            self.novelty_threshold,
+                            base_files=op.base_files,
+                            inverted_index=self.novelty_inverted_index,
+                        )
                         code_filters[key] = flt
                         self._managed_novelty_filters.append(flt)
                     op.novelty_filter = flt

@@ -305,6 +305,56 @@ candidate A at fidelity 1.00, seed 23
 Only the last two observations contribute to A's full-fidelity mean.
 Repeating the first observation cannot supply a second full-fidelity seed.
 
+### In-memory archive indexes
+
+`Population(spec, incremental_index=True)` is the default. It indexes eligible
+candidate groups by fidelity and current family, caches each group's exact `fmean`,
+and exposes an append-only archive through a fixed-length read-only `Sequence`.
+Creating an archive view and reading its length do not copy earlier observations;
+retained views do not grow when observations arrive. Slices produce tuples. Views
+retain the backing archive, so keeping an old view also keeps newer observations
+alive. They are sequences, not tuples or serialized snapshots.
+
+`ranked()` still returns a new list at the highest eligible fidelity and costs
+O(M log M) after invalidation for M eligible groups on that frontier, plus O(F)
+to select among F eligible fidelities. Cached calls still copy M references.
+`iter_ranked()` yields the same order lazily, and `top()` uses it. Consume the
+iterator before the next `add()`; it is not a concurrent snapshot. The first query
+builds a heap in O(M), then changed groups push versioned entries in O(log M).
+Stale entries are skipped and periodically compacted with an O(M) rebuild; this
+is not a worst-case constant-time update/query guarantee. Full traversal remains
+output-sized, and many stale entries or rejected nominations can require a long
+scan. Group recomputation reads that group's distinct seeds (O(R)), preserving
+`fmean` and representative-trial semantics rather than changing floating-point
+aggregation. A family replacement touches that candidate's eligible fidelities,
+including replacement metadata carried by failed observations. Constraints remain
+permanently disqualifying at the affected fidelity. Indexes rebuild from ordinary
+observation replay; nothing new is persisted.
+
+`NoveltyFilter(inverted_index=True)` is also the default. Exact fingerprint lookup
+handles identical structures; shingle postings then compute exact intersection
+counts for every positive-Jaccard match. Candidates with no shared shingles have
+similarity zero; the earliest registration wins all ties, including zero and empty
+fingerprints. Overwriting an ID removes its old postings without changing its
+registration order. Threshold zero/one and atomic check-and-register keep the same
+contracts. This is **not approximate LSH** and does not report a false maximum of
+zero or admit a duplicate due to a probabilistic miss.
+
+Novelty query work is proportional to query shingles plus their posting lengths
+and matching candidates, with additional memory proportional to registered shingle
+memberships. Exact duplicate buckets preserve registration ordering; overwriting an
+ID can still scan/sort its old/new duplicate buckets. Unchanged registrations are
+no-ops. Dense/common shingles can still touch the entire archive and may be
+slower than the exhaustive size-pruned scan. Set `inverted_index=False` to use that
+scan, or `incremental_index=False` to use the original population scan and tuple
+snapshots. These constructor flags are fixed for the instance lifetime; they are
+not live switches. Campaign/YAML wiring is separate from these APIs.
+
+Local synthetic tests in `tests/swarm/test_archive_indexes.py` compare both paths,
+including replay, seed overwrites, constraints, family changes and serial/parallel
+ties. They count touched work instead of asserting wall-clock timings; they do not
+qualify a native/provider workload or guarantee sublinear behavior for every archive.
+
 Operators produce children by changing parameters, rewriting an artifact,
 editing code, combining parents or drawing a new seed. An operator name in
 the candidate record lets the campaign measure which changes paid off.

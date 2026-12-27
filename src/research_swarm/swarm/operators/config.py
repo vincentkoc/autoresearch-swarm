@@ -170,6 +170,8 @@ class SearchOptions(BaseModel):
     islands: int = Field(default=1, ge=1)
     migration_interval: int = Field(default=10, ge=1)
     novelty_threshold: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    novelty_inverted_index: bool = True
+    incremental_archive_index: bool = True
     scratchpad_interval: int | None = Field(default=None, ge=1)
     program_file: str | None = None
     evolve_program: bool = False
@@ -411,6 +413,7 @@ class SearchOptions(BaseModel):
             islands=self.islands,
             migration_interval=self.migration_interval,
             novelty_threshold=self.novelty_threshold,
+            novelty_inverted_index=self.novelty_inverted_index,
             scratchpad_interval=self.scratchpad_interval,
             program_file=resolved_program_file,
             evolve_program=self.evolve_program,

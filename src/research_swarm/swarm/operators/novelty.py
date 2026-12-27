@@ -234,10 +234,13 @@ class NoveltyFilter:
         threshold: float = 0.95,
         *,
         base_files: Mapping[str, str] | None = None,
+        inverted_index: bool = True,
     ) -> None:
         if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError("threshold must be finite and between 0 and 1")
         self.threshold = float(threshold)
+        self.inverted_index = inverted_index
+        self._postings: dict[Shingle, set[str]] = {}
         self._base_files: dict[str, str] | None = (
             dict(base_files) if base_files is not None else None
         )
@@ -314,7 +317,9 @@ class NoveltyFilter:
 
     def _store_locked(self, cid: str, fp: Fingerprint) -> None:
         previous = self._fingerprints.get(cid)
-        if previous is not None and previous != fp:
+        if previous == fp:
+            return
+        if previous is not None:
             bucket = self._exact.get(previous)
             if bucket is not None:
                 with_removed = [item for item in bucket if item != cid]
@@ -322,14 +327,21 @@ class NoveltyFilter:
                     self._exact[previous] = with_removed
                 else:
                     del self._exact[previous]
+        if self.inverted_index and previous != fp:
+            for shingle in previous or ():
+                posting = self._postings[shingle]
+                posting.remove(cid)
+                if not posting:
+                    del self._postings[shingle]
+            for shingle in fp:
+                self._postings.setdefault(shingle, set()).add(cid)
         self._registration_order.setdefault(cid, len(self._registration_order))
         self._fingerprints[cid] = fp
         bucket = self._exact.setdefault(fp, [])
-        if cid not in bucket:
-            bucket.append(cid)
-            if previous is not None:
-                # Overwriting a dict key retains its original scan position.
-                bucket.sort(key=self._registration_order.__getitem__)
+        bucket.append(cid)
+        if previous is not None:
+            # Overwriting a dict key retains its original scan position.
+            bucket.sort(key=self._registration_order.__getitem__)
 
     def _max_similarity_locked(
         self, fp: Fingerprint, *, exclude_id: str | None = None
@@ -339,9 +351,28 @@ class NoveltyFilter:
             for cid in exact_hits:
                 if exclude_id is None or cid != exclude_id:
                     return 1.0, cid
+        if self.inverted_index:
+            # All positive Jaccard matches share a shingle. Count exact
+            # intersections; zero matches retain the first registration.
+            intersections: dict[str, int] = {}
+            for shingle in fp:
+                for cid in self._postings.get(shingle, ()):
+                    if cid != exclude_id:
+                        intersections[cid] = intersections.get(cid, 0) + 1
+            closest_id = next((cid for cid in self._fingerprints if cid != exclude_id), None)
+            best_sim = 0.0
+            for cid, overlap in intersections.items():
+                sim = overlap / (len(fp) + len(self._fingerprints[cid]) - overlap)
+                if sim > best_sim or (
+                    sim == best_sim
+                    and closest_id is not None
+                    and self._registration_order[cid] < self._registration_order[closest_id]
+                ):
+                    best_sim, closest_id = sim, cid
+            return best_sim, closest_id
         len_fp = len(fp)
         best_sim = 0.0
-        closest_id: str | None = None
+        closest_id = None
         for cid, existing in self._fingerprints.items():
             if exclude_id is not None and cid == exclude_id:
                 continue
