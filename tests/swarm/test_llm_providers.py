@@ -1242,3 +1242,65 @@ async def test_openai_compatible_fallback_skips_unrelated_422_and_never_leaks_ke
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_mistral_preset_uses_random_seed_and_openai_falls_back_to_max_completion_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-mistral-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-secret")
+
+    mistral = build_provider("mistral", model="deepseek-v4-1-flash-1017", max_tokens=256)
+    assert isinstance(mistral, OpenAICompatible)
+    assert mistral.seed_param == "random_seed"
+    body = mistral._build_body("hi", {"type": "object"}, 7)
+    assert body["random_seed"] == 7
+    assert "seed" not in body
+
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen.append(payload)
+        if "max_tokens" in payload:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": (
+                            "Unsupported parameter: 'max_tokens' is not supported. "
+                            "Use 'max_completion_tokens' instead."
+                        ),
+                        "param": "max_tokens",
+                    }
+                },
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            },
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+
+    def patched_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched_client)
+    openai = build_provider("openai", model="gpt-5.4-mini", max_tokens=256)
+    assert isinstance(openai, OpenAICompatible)
+    out1 = asyncio.run(openai("hi", {"type": "object"}, 1))
+    out2 = asyncio.run(openai("hi", {"type": "object"}, 2))
+    assert out1 == '{"ok": true}'
+    assert out2 == '{"ok": true}'
+    assert openai.max_tokens_param == "max_completion_tokens"
+    assert len(seen) == 3
+    assert "max_tokens" in seen[0]
+    assert "max_completion_tokens" in seen[1] and "max_tokens" not in seen[1]
+    assert "max_completion_tokens" in seen[2] and "max_tokens" not in seen[2]
