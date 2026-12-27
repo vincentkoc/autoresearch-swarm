@@ -12,13 +12,15 @@ import pytest
 from pydantic import ValidationError
 
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
-from research_swarm.swarm.loop import candidate_key
+from research_swarm.swarm.loop import SwarmLoop, candidate_key
 from research_swarm.swarm.operators.config import ModelConfig, SearchOptions
 from research_swarm.swarm.operators.coordination import ContextPolicy, ReservationBook, retrieve
 from research_swarm.swarm.operators.llm import CodeCrossover, TextRewrite
 from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 from research_swarm.swarm.scratchpad import Scratchpad
+from research_swarm.swarm.store import SQLiteStore
+from research_swarm.swarm.verifier import StaticCandidateVerifier, VerificationResult
 
 ROOT = Candidate(candidate_id="root", text="user seed")
 SPEC = CampaignSpec(
@@ -336,3 +338,80 @@ async def test_blind_replay_preserves_exact_novelty_without_prompt_history() -> 
     assert len(prompts) == 2
     assert "PRIVATE_ARCHIVED_ID" not in "".join(prompts)
     assert not op._recent
+
+
+async def test_swarm_loop_syncs_exclusions_on_resume_and_discards_unsubmitted(
+    tmp_path: Any,
+) -> None:
+    store = SQLiteStore(tmp_path / "blind-loop.sqlite")
+    excluded_candidate = Candidate(candidate_id="bad", text="bad recipe")
+    static_bad = Candidate(candidate_id="static-bad", text="forbidden")
+    over_budget = Candidate(candidate_id="over-budget", text="too expensive", fidelity=1.0)
+    spec = CampaignSpec(
+        campaign_id="blind-loop",
+        metric="loss",
+        direction="minimize",
+        command=("unused",),
+        candidates=(),
+        max_trials=5,
+        max_workers=1,
+        max_attempts=1,
+        max_search_work=1,
+        full_fidelity_work=2,
+        verify={"module": "dummy"},
+    )
+    store.create_campaign(spec)
+    store.record_verifier_rejection(
+        spec.campaign_id,
+        "audit",
+        {
+            "candidate_id": excluded_candidate.candidate_id,
+            "candidate_key": candidate_key(excluded_candidate),
+            "reason": "failed verifier",
+            "flags": ["rejected"],
+        },
+    )
+
+    class RejectStatic(StaticCandidateVerifier):
+        def verify_candidate(self, candidate: Candidate) -> VerificationResult:
+            if candidate.candidate_id == "static-bad":
+                return VerificationResult(approved=False, reason="blocked", flags=("static",))
+            return VerificationResult(approved=True, reason="ok")
+
+    class RecordingProposer:
+        def __init__(self) -> None:
+            self.exclusions_log: list[tuple[str, ...]] = []
+            self.discarded: list[str] = []
+            self.asked = 0
+
+        def set_context_exclusions(self, recipe_keys: Any) -> None:
+            self.exclusions_log.append(tuple(recipe_keys))
+
+        def discard(self, candidate: Candidate) -> None:
+            self.discarded.append(candidate.candidate_id)
+
+        async def ask(self, _spec: CampaignSpec, _archive: Any, _room: int) -> list[Candidate]:
+            self.asked += 1
+            if self.asked == 1:
+                return [static_bad]
+            if self.asked == 2:
+                return [over_budget]
+            return []
+
+        def tell(self, _result: Result) -> None:
+            return
+
+    class DummyBackend:
+        def free_slots(self, _spec: CampaignSpec) -> int:
+            return 1
+
+    proposer = RecordingProposer()
+    backend: Any = DummyBackend()
+    worker: Any = object()
+    loop = SwarmLoop(spec, store, backend, worker, proposer=proposer, verifier=RejectStatic())
+    await loop.run()
+    expected_persisted = candidate_key(excluded_candidate)
+    assert proposer.exclusions_log
+    assert expected_persisted in proposer.exclusions_log[0]
+    assert candidate_key(static_bad) in proposer.exclusions_log[-1]
+    assert proposer.discarded == ["static-bad", "over-budget"]
