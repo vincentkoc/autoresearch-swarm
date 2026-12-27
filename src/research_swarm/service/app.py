@@ -258,17 +258,23 @@ def _build_campaign_spec(
         candidates.append(cand)
 
     options = dict(runner.options)
-    if runner.search:
+    search_cfg = dict(runner.search)
+    if search_cfg:
+        if resolved_revision and "revision" not in search_cfg:
+            search_cfg["revision"] = resolved_revision
         raw_opt_search = options.get("search")
         if raw_opt_search is None:
-            options["search"] = dict(runner.search)
+            options["search"] = dict(search_cfg)
         elif isinstance(raw_opt_search, dict):
-            options["search"] = {**runner.search, **raw_opt_search}
+            merged_search = {**search_cfg, **raw_opt_search}
+            if resolved_revision and "revision" not in merged_search:
+                merged_search["revision"] = resolved_revision
+            options["search"] = merged_search
         else:
             raise ValueError("runner options.search must be a mapping")
     proposer = (
         "research_swarm.swarm.operators.config:from_spec"
-        if runner.search and runner.proposer is None
+        if search_cfg and runner.proposer is None
         else runner.proposer
     )
 
@@ -289,7 +295,7 @@ def _build_campaign_spec(
         apply_diff=runner.apply_diff,
         metric_regex=runner.metric_regex,
         options=options,
-        search=dict(runner.search),
+        search=search_cfg,
         verify=dict(runner.verify),
         candidates=tuple(candidates),
         search_space={key: list(values) for key, values in body.search_space.items()},

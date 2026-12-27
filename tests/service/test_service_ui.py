@@ -246,3 +246,62 @@ def test_service_campaign_report_auth_before_and_after_trials(
 
             # Wrong-project token is still rejected after completion.
             assert httpx.get(report_url, headers=beta_headers).status_code == 403
+
+
+def test_service_spec_propagates_resolved_revision_to_code_search(tmp_path: Path) -> None:
+    from research_swarm.service.app import CampaignCreateRequest, _build_campaign_spec
+    from research_swarm.service.config import ProjectProfile, RunnerProfile, ServiceConfig
+    from research_swarm.swarm.operators.code import CodeDiff
+    from research_swarm.swarm.operators.config import from_spec
+
+    workspace = tmp_path / "staged-workspace"
+    workspace.mkdir()
+    (workspace / "target.py").write_text("def score():\n    return 1\n", encoding="utf-8")
+    token_file = tmp_path / "proj.token"
+    token_file.write_text("secret-token\n", encoding="utf-8")
+    token_file.chmod(0o600)
+
+    runner = RunnerProfile(
+        runner_id="code-cpu",
+        command=("python3", "eval.py"),
+        apply_diff=True,
+        search={
+            "path": "target.py",
+            "objective": "Improve score",
+            "operators": ["llm-code-diff"],
+            "models": ["openai:gpt-5.4-mini"],
+        },
+    )
+    project = ProjectProfile(
+        project_id="demo",
+        workspace=workspace,
+        token_file=token_file,
+        allowed_runners=("code-cpu",),
+        default_runner="code-cpu",
+        default_metric="score",
+        default_direction="maximize",
+    )
+    body = CampaignCreateRequest(
+        campaign_id="rev-match-1",
+        revision="a" * 40,
+        candidates=({"candidate_id": "baseline", "diff": ""},),
+    )
+    cfg = ServiceConfig(
+        state_dir=tmp_path / "state",
+        runners={"code-cpu": runner},
+        projects={"demo": project},
+    )
+    spec, _ = _build_campaign_spec(
+        project,
+        body,
+        config=cfg,
+        workspace_dir=workspace,
+        resolved_revision="a" * 40,
+    )
+    assert spec.search["revision"] == "a" * 40
+    assert spec.options["search"]["revision"] == "a" * 40
+    assert spec.candidates[0].source_revision == "a" * 40
+    portfolio = from_spec(spec)
+    code_op = next(iter(portfolio.operators.values()))
+    assert isinstance(code_op, CodeDiff)
+    assert code_op.revision == "a" * 40
