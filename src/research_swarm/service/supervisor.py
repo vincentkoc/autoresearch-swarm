@@ -139,16 +139,25 @@ class CampaignSupervisor:
         )
         key = (project_id, campaign_id)
         self._wakeup.set()
-        while key in self._active and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            if key not in self._active:
+                try:
+                    record = self.registry.get(project_id, campaign_id)
+                except Exception:
+                    return
+                if record["runtime_state"] != "stopping" or record["owner_id"] != self.owner_id:
+                    return
             await asyncio.sleep(0.05)
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wakeup.clear()
             try:
                 await self._reconcile_once()
             except Exception:
                 _LOGGER.exception("Supervisor reconciliation tick failed")
-            self._wakeup.clear()
+            if self._stop_event.is_set():
+                break
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._wakeup.wait(), timeout=self.config.poll_interval_seconds
@@ -408,16 +417,20 @@ class CampaignSupervisor:
             entry = self._active[key]
             exit_code = self._poll_exit_code(entry)
             if exit_code is not None:
-                self._active.pop(key, None)
-                await self._finalize_exited(entry, exit_code)
+                try:
+                    await self._finalize_exited(entry, exit_code)
+                finally:
+                    self._active.pop(key, None)
                 continue
             if entry.stopping:
                 if (
                     entry.stop_started is not None
                     and now - entry.stop_started >= self.config.shutdown_grace_seconds
                 ):
-                    self._active.pop(key, None)
-                    await self._finish_stop(entry, force_after=True)
+                    try:
+                        await self._finish_stop(entry, force_after=True)
+                    finally:
+                        self._active.pop(key, None)
                 continue
             if now - entry.last_renewed >= renew_interval:
                 renewed = self.registry.renew_lease(
