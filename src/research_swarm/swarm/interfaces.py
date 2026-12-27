@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 Direction = Literal["minimize", "maximize"]
+ConstraintOp = Literal["<=", "<", ">=", ">", "=="]
 Resource = Literal["cpu", "gpu", "llm"]
 Outcome = Literal["ok", "failed", "lost"]
 FailureClass = Literal[
@@ -21,6 +22,63 @@ FailureClass = Literal[
     "cancelled",
     "heartbeat_expired",
 ]
+
+_CONSTRAINT_OPS = frozenset({"<=", "<", ">=", ">", "=="})
+
+
+def _finite_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class MetricConstraint:
+    """Hard or advisory metric constraint evaluated on candidate observations."""
+
+    metric: str
+    op: ConstraintOp
+    threshold: float
+    required: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metric, str) or not self.metric.strip():
+            raise ValueError("MetricConstraint metric must be a non-empty string")
+        if self.op not in _CONSTRAINT_OPS:
+            raise ValueError(f"Unsupported MetricConstraint op: {self.op!r}")
+        object.__setattr__(self, "threshold", _finite_number(self.threshold, "threshold"))
+        if not isinstance(self.required, bool):
+            raise ValueError("MetricConstraint required must be a boolean")
+
+
+@dataclass(frozen=True)
+class ReferenceBaseline:
+    """Named reference baseline score and optional auxiliary metrics."""
+
+    name: str
+    score: float
+    metrics: dict[str, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("ReferenceBaseline name must be a non-empty string")
+        object.__setattr__(self, "score", _finite_number(self.score, "score"))
+        if not isinstance(self.metrics, dict):
+            raise ValueError("ReferenceBaseline metrics must be a mapping")
+        normalized: dict[str, float] = {}
+        for key, raw in self.metrics.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("ReferenceBaseline metric names must be non-empty strings")
+            normalized[key] = _finite_number(raw, f"metrics[{key!r}]")
+        object.__setattr__(self, "metrics", normalized)
+
+
+def _coerce_constraint(item: Any) -> MetricConstraint:
+    return item if isinstance(item, MetricConstraint) else MetricConstraint(**item)
+
+
+def _coerce_baseline(item: Any) -> ReferenceBaseline:
+    return item if isinstance(item, ReferenceBaseline) else ReferenceBaseline(**item)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,6 +132,12 @@ class CampaignSpec:
     top_k: int = 1
     min_replicates: int = 1
     min_delta: float = 0.0
+    constraints: tuple[MetricConstraint, ...] = ()
+    reference_baselines: tuple[ReferenceBaseline, ...] = ()
+    baseline_floor: str | None = None
+    confirmation_replicates: int = 1
+    min_improvement_margin: float = 0.0
+    require_confirmation_for_parents: bool = False
     target: float | None = None
     max_attempts: int = 2
     trial_timeout_seconds: float = 300.0
@@ -105,6 +169,37 @@ class CampaignSpec:
             or self.poll_interval_seconds <= 0
         ):
             raise ValueError("poll_interval_seconds must be finite and positive")
+        if type(self.confirmation_replicates) is not int or self.confirmation_replicates < 1:
+            raise ValueError("confirmation_replicates must be a positive integer")
+        margin = _finite_number(self.min_improvement_margin, "min_improvement_margin")
+        if margin < 0:
+            raise ValueError("min_improvement_margin must be non-negative")
+        object.__setattr__(self, "min_improvement_margin", margin)
+        if not isinstance(self.require_confirmation_for_parents, bool):
+            raise ValueError("require_confirmation_for_parents must be a boolean")
+        if self.constraints:
+            object.__setattr__(
+                self,
+                "constraints",
+                tuple(_coerce_constraint(item) for item in self.constraints),
+            )
+        if self.reference_baselines:
+            baselines = tuple(_coerce_baseline(item) for item in self.reference_baselines)
+            seen_names: set[str] = set()
+            for baseline in baselines:
+                if baseline.name in seen_names:
+                    raise ValueError(f"Duplicate reference baseline: {baseline.name!r}")
+                seen_names.add(baseline.name)
+            object.__setattr__(self, "reference_baselines", baselines)
+        if self.baseline_floor is not None:
+            if not isinstance(self.baseline_floor, str) or not self.baseline_floor.strip():
+                raise ValueError("baseline_floor must be a non-empty baseline name")
+            baseline_names = {b.name for b in self.reference_baselines}
+            if self.baseline_floor not in baseline_names:
+                raise ValueError(
+                    f"Unknown baseline_floor {self.baseline_floor!r}; "
+                    "declare it in reference_baselines"
+                )
         if self.full_fidelity_work is None and self.max_search_work is None:
             return
         if any(

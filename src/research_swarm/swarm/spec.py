@@ -12,8 +12,23 @@ import yaml
 from pydantic import TypeAdapter
 
 from research_swarm.swarm.canonical import MAX_SAFE_INTEGER
-from research_swarm.swarm.interfaces import CampaignSpec, Candidate
+from research_swarm.swarm.interfaces import (
+    CampaignSpec,
+    Candidate,
+    ConstraintOp,
+    MetricConstraint,
+    ReferenceBaseline,
+)
 from research_swarm.swarm.resources import price_rates
+
+__all__ = [
+    "ConstraintOp",
+    "MetricConstraint",
+    "ReferenceBaseline",
+    "load_spec",
+    "search_work",
+    "validate_seed",
+]
 
 
 def search_work(fidelity: float, full_fidelity_work: int) -> int:
@@ -35,7 +50,10 @@ def validate_seed(seed: int | None) -> None:
         )
 
 
-def _check_fields(value: Any, record: type[CampaignSpec] | type[Candidate]) -> None:
+def _check_fields(
+    value: Any,
+    record: type[CampaignSpec] | type[Candidate] | type[MetricConstraint] | type[ReferenceBaseline],
+) -> None:
     if not isinstance(value, dict):
         raise ValueError(f"Expected a YAML mapping for {record.__name__}")
     unknown = set(value).difference(f.name for f in fields(record))
@@ -52,6 +70,12 @@ def load_spec(path: Path) -> CampaignSpec:
     if isinstance(data.get("candidates"), list):
         for candidate in data["candidates"]:
             _check_fields(candidate, Candidate)
+    if isinstance(data.get("constraints"), list):
+        for constraint in data["constraints"]:
+            _check_fields(constraint, MetricConstraint)
+    if isinstance(data.get("reference_baselines"), list):
+        for baseline in data["reference_baselines"]:
+            _check_fields(baseline, ReferenceBaseline)
     try:
         encoded = json.dumps(data, allow_nan=False)
     except (ValueError, TypeError) as exc:
@@ -74,6 +98,7 @@ def load_spec(path: Path) -> CampaignSpec:
             spec.max_attempts,
             spec.top_k,
             spec.min_replicates,
+            spec.confirmation_replicates,
             spec.fidelity,
             spec.trial_timeout_seconds,
             spec.proposal_timeout_seconds,
@@ -85,6 +110,7 @@ def load_spec(path: Path) -> CampaignSpec:
     if (
         min(
             spec.min_delta,
+            spec.min_improvement_margin,
             *price_rates(spec),
             spec.estimated_input_tokens,
             spec.estimated_output_tokens,
@@ -125,7 +151,9 @@ def load_spec(path: Path) -> CampaignSpec:
 
         validated = dict(merged_search)
         validated.setdefault("space", spec.search_space)
-        validated.setdefault("min_replicates", max(2, spec.min_replicates))
+        validated.setdefault(
+            "min_replicates", max(2, spec.min_replicates, spec.confirmation_replicates)
+        )
         SearchOptions.model_validate(validated)
     if spec.verify:
         from research_swarm.swarm.verifier import VerifierConfig
