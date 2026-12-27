@@ -18,6 +18,8 @@ from research_swarm.swarm.report.plot import (
     _draw_time_chart,
     _validate_labels,
     cohort_selection,
+    format_duration_hours,
+    nice_axis_bounds,
     project_hill_climb,
 )
 
@@ -108,7 +110,45 @@ grid-template-rows:300px 350px}.graph-note{font-size:9px}.header-meta{max-width:
 _STYLE = overprint.STYLE + _STYLE + PANEL_STYLE + overprint.BRIDGE_STYLE
 
 _SCRIPT = """
+if (parent !== window) {
+  document.querySelector('header')?.classList.add('embedded-header');
+  document.querySelector('main')?.setAttribute('data-embedded', 'true');
+}
 const tabs = [...document.querySelectorAll('[data-tab]')];
+const selHeadline = document.querySelector('.graph-selection');
+const inspBody = document.querySelector('[data-inspector-body]');
+const inspMeta = document.querySelector('[data-inspector-meta]');
+const inspSummary = document.querySelector('[data-inspector-summary]');
+const inspMetrics = document.querySelector('[data-inspector-metrics]');
+const inspDiffWrap = document.querySelector('[data-inspector-diff-wrap]');
+const inspDiff = document.querySelector('[data-inspector-diff]');
+function clearInspector() {
+  selHeadline.textContent = 'Select a trial, dot, or leaderboard row to inspect details.';
+  if (inspBody) inspBody.hidden = true;
+}
+function populateInspector(node) {
+  const headline = node.dataset.detailTitle || node.getAttribute('aria-label') || '';
+  selHeadline.textContent = headline;
+  if (!inspBody) return;
+  const meta = node.dataset.detailMeta || '';
+  const summary = node.dataset.detailSummary || '';
+  const metrics = node.dataset.detailMetrics || '';
+  const diff = node.dataset.detailDiff || '';
+  const hasDetails = Boolean(meta || summary || metrics || diff);
+  inspBody.hidden = !hasDetails;
+  if (!hasDetails) return;
+  inspMeta.textContent = meta;
+  inspMeta.hidden = !meta;
+  inspSummary.textContent = summary;
+  inspSummary.hidden = !summary;
+  inspMetrics.textContent = metrics;
+  inspMetrics.hidden = !metrics;
+  inspDiff.textContent = diff;
+  inspDiffWrap.hidden = !diff;
+  if (!diff) inspDiffWrap.open = false;
+}
+const closeBtn = document.querySelector('[data-inspector-close]');
+if (closeBtn) closeBtn.addEventListener('click', clearInspector);
 function showPanel(tab) {
   tabs.forEach(button => {
     const active = button === tab;
@@ -118,8 +158,7 @@ function showPanel(tab) {
   document.querySelectorAll('[data-panel]').forEach(panel => {
     panel.hidden = panel.dataset.panel !== tab.dataset.tab;
   });
-  document.querySelector('.graph-selection').textContent =
-    'Select a point to inspect its candidate and observed score.';
+  clearInspector();
 }
 tabs.forEach((tab, index) => {
   tab.addEventListener('click', () => showPanel(tab));
@@ -134,10 +173,14 @@ tabs.forEach((tab, index) => {
     }
   });
 });
-function highlightLineage(node) {
-  const graph = node.closest('.lineage');
-  if (!graph || graph.querySelector('[data-cyclic=true]')) return;
-  const ancestors = new Set([node.dataset.candidate]);
+function highlightLineageById(candidateId, sourceNode) {
+  const graph = sourceNode?.closest('.lineage') ||
+    document.querySelector('[data-panel=lineage] [data-run]:not([hidden]) .lineage');
+  if (!graph || !candidateId || graph.querySelector('[data-cyclic=true]')) return;
+  const target = [...graph.querySelectorAll('[data-candidate]')]
+    .find(el => el.dataset.candidate === candidateId);
+  if (!target) return;
+  const ancestors = new Set([candidateId]);
   const edges = [...graph.querySelectorAll('[data-parent]')];
   for (let i = 0; i < graph.querySelectorAll('[data-candidate]').length; i++) {
     edges.forEach(edge => {
@@ -157,23 +200,38 @@ function highlightLineage(node) {
     circle.setAttribute('fill', active ? '#348a92' : '#b9c4c3');
     circle.setAttribute('fill-opacity', active ? '1' : '.4');
     circle.setAttribute('r', active ? '5' : '3.5');
-    point.setAttribute('aria-pressed', String(point === node));
+    point.setAttribute('aria-pressed', String(point === target));
   });
-  graph.parentElement.querySelector('[data-lineage-claim]').textContent =
-    'Inspected candidate ancestry · not a promotion or winner claim';
+  const claim = graph.parentElement.querySelector('[data-lineage-claim]');
+  if (claim) claim.textContent = 'Inspected candidate ancestry · not a promotion or winner claim';
+}
+function highlightLeader(candidateId) {
+  if (!candidateId) return;
+  document.querySelectorAll('.leader[data-select-candidate]').forEach(row => {
+    row.classList.toggle('active-inspect', row.dataset.selectCandidate === candidateId);
+  });
 }
 const runSelector = document.querySelector('[data-run-selector]');
 if (runSelector) runSelector.addEventListener('change', () => {
   document.querySelectorAll('[data-run]').forEach(run => {
     run.hidden = run.dataset.run !== runSelector.value;
   });
-  document.querySelector('.graph-selection').textContent =
-    'Select a point to inspect its candidate and observed score.';
+  document.querySelectorAll('[data-kpi-run]').forEach(strip => {
+    strip.hidden = strip.dataset.kpiRun !== runSelector.value;
+  });
+  clearInspector();
 });
-document.querySelectorAll('[data-candidate], [data-observation]').forEach(node => {
+document.querySelectorAll(
+  '[data-candidate], [data-observation], [data-select-candidate]'
+).forEach(node => {
   const select = () => {
-    document.querySelector('.graph-selection').textContent = node.getAttribute('aria-label');
-    highlightLineage(node);
+    populateInspector(node);
+    const cid = node.dataset.selectCandidate || node.dataset.candidate
+      || node.dataset.detailCandidate;
+    if (cid) {
+      highlightLineageById(cid, node);
+      highlightLeader(cid);
+    }
   };
   node.addEventListener('click', select);
   node.addEventListener('keydown', event => {
@@ -189,6 +247,32 @@ _SCRIPT = overprint.SCRIPT + PANEL_SCRIPT + _SCRIPT
 
 def _e(value: object) -> str:
     return escape(str(value), quote=True)
+
+
+def _fmt_unit(unit: str) -> str:
+    cleaned = unit.strip()
+    return "" if not cleaned or cleaned.lower() == "unspecified" else cleaned
+
+
+def _short_candidate(identifier: str) -> str:
+    raw = identifier.split("-candidate-")[-1]
+    if re.fullmatch(r"[0-9a-f]{24,}", raw):
+        return raw[:8]
+    return raw
+
+
+def _delta_label(value: float, reference: float | None, direction: str) -> str:
+    if reference is None or not (math.isfinite(value) and math.isfinite(reference)):
+        return ""
+    gain = (reference - value) if direction == "minimize" else (value - reference)
+    if abs(gain) < 1e-12:
+        return "base"
+    sign = "+" if gain > 0 else ""
+    if abs(reference) > 1e-12:
+        pct = (gain / abs(reference)) * 100.0
+        if math.isfinite(pct) and abs(pct) < 10000:
+            return f"{sign}{gain:.4g} ({sign}{pct:.1f}%)"
+    return f"{sign}{gain:.4g}"
 
 
 def _campaign_kpis(snapshot: JsonObject) -> str:
@@ -287,6 +371,9 @@ def _lineage(
     values: dict[str, float],
     selected: set[str],
     claim: str,
+    *,
+    first_seq: dict[str, int] | None = None,
+    detail_map: dict[str, dict[str, str]] | None = None,
 ) -> str:
     rows, scope = _page(research, "candidates")
     by_id: dict[str, JsonObject] = {}
@@ -330,18 +417,36 @@ def _lineage(
         highlighted.clear()
         claim = "Cyclic captured lineage; selection path unavailable"
         depth.update(dict.fromkeys(pending, 0))
-    # The horizontal axis is captured candidate order, not invented execution time.
-    # A separate rail keeps unscored/failed branches visible without assigning a score.
+    # Order left-to-right by lineage depth and earliest commit sequence so parent -> child
+    # flows naturally left-to-right while preserving already-ordered captured fixtures.
+    if not pending and rows:
+        seq_map = first_seq or {}
+        ordered_rows = [
+            row
+            for _, row in sorted(
+                enumerate(rows),
+                key=lambda item: (
+                    depth.get(item[1]["id"], 0),
+                    seq_map.get(item[1]["id"], 10**12),
+                    item[0],
+                ),
+            )
+        ]
+    else:
+        ordered_rows = list(rows)
+    has_unscored = any(row["id"] not in values for row in ordered_rows)
     # Normalize before subtraction: opposite finite extremes must not yield NaN positions.
     scale = max((abs(value) for value in values.values()), default=1.0) or 1.0
     normalized = [value / scale for value in values.values()]
     low, high = min(normalized, default=0.0), max(normalized, default=1.0)
     span = high - low or 0.1
-    low, high = low - span * 0.12, high + span * 0.12
+    low, high, y_ticks = nice_axis_bounds(
+        low - span * 0.12, high + span * 0.12, scale, target_ticks=5
+    )
     positions: dict[str, tuple[float, float]] = {}
-    for index, row in enumerate(rows):
+    for index, row in enumerate(ordered_rows):
         identifier = row["id"]
-        x = 64 + index * 626 / max(1, len(rows) - 1)
+        x = 64 + index * 626 / max(1, len(ordered_rows) - 1)
         value = values.get(identifier)
         if value is None:
             y = 586.0
@@ -353,7 +458,7 @@ def _lineage(
         "svg",
         {
             "xmlns": "http://www.w3.org/2000/svg",
-            "viewBox": "0 0 740 640",
+            "viewBox": "0 0 740 640" if has_unscored else "0 0 740 595",
             "role": "img",
             "aria-label": "Captured candidate parent relationships positioned by observed score",
             "data-cyclic": str(bool(pending)).lower(),
@@ -373,10 +478,10 @@ def _lineage(
         },
     )
     SubElement(marker, "path", {"d": "M 0 0 L 10 5 L 0 10 z", "fill": "context-stroke"})
-    for tick in range(7):
-        fraction = tick / 6
-        y = 42 + fraction * 478
-        value = low + (fraction if metric.direction == "minimize" else 1 - fraction) * (high - low)
+    for norm_val in y_ticks:
+        fraction = (norm_val - low) / (high - low)
+        y = 42 + (fraction if metric.direction == "minimize" else 1 - fraction) * 478
+        tick_val = norm_val * scale
         SubElement(
             svg,
             "line",
@@ -399,10 +504,10 @@ def _lineage(
                 "font-size": "10",
                 "fill": "#909799",
             },
-        ).text = f"{value * scale:.4g}" if math.isfinite(value * scale) else ""
-    for tick in range(min(len(rows), 8)):
-        index = round(tick * max(0, len(rows) - 1) / max(1, min(len(rows), 8) - 1))
-        x = 64 + index * 626 / max(1, len(rows) - 1)
+        ).text = f"{tick_val:.4g}" if math.isfinite(tick_val) else ""
+    for tick in range(min(len(ordered_rows), 8)):
+        index = round(tick * max(0, len(ordered_rows) - 1) / max(1, min(len(ordered_rows), 8) - 1))
+        x = 64 + index * 626 / max(1, len(ordered_rows) - 1)
         SubElement(
             svg,
             "text",
@@ -419,6 +524,7 @@ def _lineage(
         "text",
         {"x": "375", "y": "572", "text-anchor": "middle", "font-size": "10", "fill": "#909799"},
     ).text = "Experiment · captured candidate order"
+    unit_clean = _fmt_unit(metric.unit)
     SubElement(
         svg,
         "text",
@@ -430,10 +536,11 @@ def _lineage(
             "font-size": "10",
             "fill": "#909799",
         },
-    ).text = f"{metric.name} [{metric.unit}]"
-    SubElement(
-        svg, "text", {"x": "64", "y": "613", "font-size": "10", "fill": "#909799"}
-    ).text = "Unscored / failed · no score inferred"
+    ).text = f"{metric.name} [{unit_clean}]" if unit_clean else metric.name
+    if has_unscored:
+        SubElement(
+            svg, "text", {"x": "64", "y": "613", "font-size": "10", "fill": "#909799"}
+        ).text = "Unscored / failed · no score inferred"
     latest_generation = max(depth.values(), default=0)
     for parent, child in known:
         age = latest_generation - depth[child] if not pending else 0
@@ -467,23 +574,32 @@ def _lineage(
             if not pending
             else f"Parent {parent} → child {child}; cyclic lineage; age unavailable"
         )
-    for identifier, row in by_id.items():
+    for row in ordered_rows:
+        identifier = row["id"]
         x, y = positions[identifier]
         value = values.get(identifier)
-        description = f"{identifier} · {row.get('state', 'unknown')} · " + (
-            f"{metric.name}={value:.6g} {metric.unit}" if value is not None else "unscored"
+        unit_suffix = f" {unit_clean}" if unit_clean else ""
+        description = f"{identifier} · {row.get('state', 'recorded')} · " + (
+            f"{metric.name}={value:.6g}{unit_suffix}" if value is not None else "unscored"
         )
-        node = SubElement(
-            svg,
-            "g",
-            {
-                "class": "chart-node",
-                "data-candidate": identifier,
-                "aria-label": description,
-                "role": "button",
-                "tabindex": "0",
-            },
-        )
+        detail = (detail_map or {}).get(identifier, {})
+        node_attrs = {
+            "class": "chart-node",
+            "data-candidate": identifier,
+            "aria-label": description,
+            "role": "button",
+            "tabindex": "0",
+        }
+        for key, attr in (
+            ("title", "data-detail-title"),
+            ("meta", "data-detail-meta"),
+            ("summary", "data-detail-summary"),
+            ("metrics", "data-detail-metrics"),
+            ("diff", "data-detail-diff"),
+        ):
+            if detail.get(key):
+                node_attrs[attr] = detail[key]
+        node = SubElement(svg, "g", node_attrs)
         SubElement(node, "title").text = description
         SubElement(
             node,
@@ -505,11 +621,13 @@ def _lineage(
     )
     return (
         f"<div class=graph-note><p class=accent data-lineage-claim>{_e(claim)}</p>"
+        f"<details class=audit-drawer><summary>Lineage provenance · {len(rows)} candidates · "
+        f"{len(known)} edges</summary>"
         f"<p class=muted>{_e(scope)}. All {len(rows)} captured candidates shown; "
         f"{len(known)} captured parent edges, {len(missing)} missing-parent references; "
         f"{omitted} truncated parent lists.</p>"
         "<p>Arrows: explicit parent → child only. Older generations fade; "
-        "highlighted ancestry stays visible.</p></div><div class=lineage>"
+        "highlighted ancestry stays visible.</p></details></div><div class=lineage>"
         + tostring(svg, encoding="unicode")
         + "</div>"
         + (
@@ -527,35 +645,58 @@ def _xml_lines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _hill_climb(run: PlotRun, metric: MetricDefinition) -> str:
+def _hill_climb(
+    run: PlotRun,
+    metric: MetricDefinition,
+    *,
+    obs_details: dict[str, dict[str, str]] | None = None,
+    crop_idle_tail: bool = False,
+) -> str:
     """Reuse the bounded chronological projection, keeping each run's best independent."""
     svg = Element(
         "svg",
         {
             "viewBox": "0 0 740 440",
             "role": "img",
-            "aria-label": "Trial scores and best observed over elapsed wall hours",
+            "aria-label": "Trial scores and best observed over elapsed time",
             "xmlns": "http://www.w3.org/2000/svg",
         },
     )
     group = SubElement(svg, "g", {"fill": "#627280"})
-    _draw_time_chart(group, [run], metric, bounds=(90.0, 715.0, 20.0, 370.0))
+    _draw_time_chart(
+        group, [run], metric, bounds=(90.0, 715.0, 20.0, 370.0), crop_idle_tail=crop_idle_tail
+    )
     for dot in svg.iter("circle"):
         label = dot.findtext("title") or "Observation"
-        dot.set("data-observation", dot.attrib["data-evaluation"])
+        eval_id = dot.attrib["data-evaluation"]
+        dot.set("data-observation", eval_id)
         dot.set("tabindex", "0")
         dot.set("role", "button")
         dot.set("aria-label", _xml_lines(label))
+        detail = (obs_details or {}).get(eval_id, {})
+        for key, attr in (
+            ("candidate", "data-detail-candidate"),
+            ("meta", "data-detail-meta"),
+            ("summary", "data-detail-summary"),
+            ("metrics", "data-detail-metrics"),
+            ("diff", "data-detail-diff"),
+        ):
+            if detail.get(key):
+                dot.set(attr, _xml_lines(detail[key]))
     chart = _xml_lines(tostring(svg, encoding="unicode"))
     status = "complete" if run.history_complete else "INCOMPLETE"
+    unit_clean = _fmt_unit(metric.unit)
+    unit_suffix = f" {unit_clean}" if unit_clean else ""
     baseline = (
-        f"Original baseline: {run.baseline.value:.6g} {metric.unit} (dashed)."
+        f"Original baseline: {run.baseline.value:.6g}{unit_suffix} (dashed)."
         if run.baseline
         else "Original baseline unavailable for this cohort/time window."
     )
     return (
         f"<div class='score time-plot'>{chart}</div>"
         "<div class=time-evidence>"
+        f"<details class=audit-drawer><summary>Audit &amp; provenance · {status}: "
+        f"{run.included}/{run.total} receipts · rev {run.revision}</summary>"
         "<p>Dots: chronological evaluation receipts. Steps: running best observed for this "
         "campaign only, not a confirmed winner or parent relationship.</p>"
         + (
@@ -568,7 +709,7 @@ def _hill_climb(run: PlotRun, metric: MetricDefinition) -> str:
         f"{len(run.points)} plotted. Excluded: {run.ineligible} ineligible, "
         f"{run.nonmatching} other cohort/metric, {run.untimed} missing/invalid timing.</p>"
         f"<p>Origin: {_e(run.origin or 'unavailable')}; captured {_e(run.captured_at)}; "
-        f"revision {run.revision}; event {run.evidence_through}.</p></div>"
+        f"revision {run.revision}; event {run.evidence_through}.</p></details></div>"
     )
 
 
@@ -580,6 +721,7 @@ def render_report_html(
     title: str = "Swarm · campaign evidence",
     labels: Sequence[str] | None = None,
     project_repository: str | None = None,
+    embedded: bool = False,
 ) -> str:
     """Render captured evidence with local layout controls and optional project attribution."""
     project_link = ""
@@ -600,9 +742,10 @@ def render_report_html(
         )
     runs = project_hill_climb(snapshots, comparison_digest=comparison_digest, metric=metric)
     _validate_labels(labels, len(runs))
-    about, lineage, hill_climb, leaderboard, activity = [], [], [], [], []
+    about, lineage, hill_climb, leaderboard, activity, kpi_strips = [], [], [], [], [], []
     all_workers: set[str] = set()
     trial_count = 0
+    unit_clean = _fmt_unit(metric.unit)
     for index, (snapshot, run) in enumerate(zip(snapshots, runs, strict=True)):
         label = labels[index] if labels is not None else str(snapshot["campaign_id"])
         research = snapshot["research"]
@@ -659,15 +802,163 @@ def render_report_html(
         cost_unit = (
             f" (costs in {_e(meter.get('cost_unit', 'campaign currency'))})" if meter else ""
         )
+        cand_rows, _ = _page(research, "candidates")
+        cand_by_id = {row["id"]: row for row in cand_rows if isinstance(row.get("id"), str)}
+        first_seq: dict[str, int] = {}
+        trial_ordinal: dict[str, int] = {}
+        obs_by_eval: dict[str, JsonObject] = {}
+        latest_obs_by_cand: dict[str, JsonObject] = {}
+        for eval_item in snapshot.get("recent_evaluations") or []:
+            if not isinstance(eval_item, dict):
+                continue
+            eval_id = eval_item.get("id")
+            if isinstance(eval_id, str):
+                obs_by_eval[eval_id] = eval_item
+            data = eval_item.get("data") or {}
+            cid = data.get("candidate_id")
+            seq = (eval_item.get("commit_event") or {}).get("sequence")
+            if isinstance(cid, str):
+                if isinstance(seq, int):
+                    first_seq[cid] = min(first_seq.get(cid, seq), seq)
+                latest_obs_by_cand[cid] = eval_item
+        for pos, point in enumerate(run.points, 1):
+            trial_ordinal.setdefault(point.candidate_id, pos)
+        reference_score = (
+            run.baseline.value
+            if run.baseline is not None
+            else (run.points[0].value if run.points else None)
+        )
+        reference_kind = "baseline" if run.baseline is not None else "first"
+        detail_map: dict[str, dict[str, str]] = {}
+        for cid, crow in cand_by_id.items():
+            obs = latest_obs_by_cand.get(cid) or {}
+            odata = obs.get("data") or {}
+            score_val = candidates.get(cid)
+            parents = [p for p in crow.get("parent_ids") or [] if isinstance(p, str)]
+            meta_parts = [f"id {cid}"]
+            if cid in trial_ordinal:
+                meta_parts.append(f"trial #{trial_ordinal[cid]}")
+            if isinstance(crow.get("operator"), str):
+                meta_parts.append(f"op {crow['operator']}")
+            if not parents:
+                meta_parts.append("root")
+            else:
+                meta_parts.append(f"{len(parents)} {'parent' if len(parents) == 1 else 'parents'}")
+            if isinstance(odata.get("elapsed_seconds"), (int, float)):
+                meta_parts.append(f"exec {odata['elapsed_seconds']:.2f}s")
+            delta_str = (
+                _delta_label(score_val, reference_score, metric.direction)
+                if score_val is not None
+                else ""
+            )
+            unit_suffix = f" {unit_clean}" if unit_clean else ""
+            score_str = (
+                f"{metric.name}={score_val:.6g}{unit_suffix}"
+                if score_val is not None
+                else "unscored"
+            )
+            title_parts = [cid, score_str]
+            if delta_str and delta_str != "base":
+                title_parts.append(f"{delta_str} vs {reference_kind}")
+            metrics_str = ""
+            if isinstance(odata.get("metrics"), dict):
+                metrics_str = " · ".join(
+                    f"{k}={v:.4g}"
+                    for k, v in odata["metrics"].items()
+                    if isinstance(v, (int, float))
+                )
+            diff_parts = []
+            if isinstance(crow.get("params"), dict) and crow["params"]:
+                diff_parts.append(
+                    "params: " + ", ".join(f"{k}={v}" for k, v in list(crow["params"].items())[:8])
+                )
+            if isinstance(crow.get("diff_preview"), str) and crow["diff_preview"].strip():
+                diff_parts.append(crow["diff_preview"].strip())
+            detail_map[cid] = {
+                "candidate": cid,
+                "title": " · ".join(title_parts),
+                "meta": " · ".join(meta_parts),
+                "summary": str(odata.get("summary") or ""),
+                "metrics": metrics_str,
+                "diff": "\n\n".join(diff_parts),
+            }
+        obs_details: dict[str, dict[str, str]] = {}
+        for point in run.points:
+            base_detail = dict(
+                detail_map.get(point.candidate_id, {"candidate": point.candidate_id})
+            )
+            obs = obs_by_eval.get(point.evaluation_id) or {}
+            odata = obs.get("data") or {}
+            if isinstance(odata.get("summary"), str) and odata["summary"]:
+                base_detail["summary"] = odata["summary"]
+            if isinstance(odata.get("metrics"), dict):
+                base_detail["metrics"] = " · ".join(
+                    f"{k}={v:.4g}"
+                    for k, v in odata["metrics"].items()
+                    if isinstance(v, (int, float))
+                )
+            obs_details[point.evaluation_id] = base_detail
+        campaign_state = str(snapshot.get("campaign_state") or "recorded")
+        metric_line = (
+            f"{metric.name} [{unit_clean}] · {metric.direction}"
+            if unit_clean
+            else f"{metric.name} · {metric.direction}"
+        )
+        best_val_str = f"{ordered[0][1]:.6g}" if ordered else "—"
+        best_delta_full = (
+            _delta_label(ordered[0][1], reference_score, metric.direction) if ordered else ""
+        )
+        best_delta_compact = best_delta_full
+        if "(" in best_delta_full and best_delta_full.endswith(")"):
+            best_delta_compact = best_delta_full.split("(", 1)[1][:-1]
+        kpi_data = snapshot.get("kpis") or {}
+        tph = (kpi_data.get("trials_per_hour") or {}).get("value")
+        ttft = (kpi_data.get("time_to_first_trial") or {}).get("value")
+        run_span_hours = max((point.hours for point in run.points), default=0.0)
+        if campaign_state == "completed" and (not tph) and run_span_hours > 0:
+            rate_label = "Duration"
+            rate_str = format_duration_hours(run_span_hours)
+        else:
+            rate_label = "Throughput"
+            rate_str = f"{tph:.3g}/h" if isinstance(tph, (int, float)) else "—"
+        ttft_str = f"{ttft:.3g}s" if isinstance(ttft, (int, float)) else "—"
+        kpi_strips.append(
+            f"<div class=kpi-strip data-kpi-run='{index}'"
+            + (" hidden>" if index else ">")
+            + f"<div class=kpi-cell><span class=kpi-label>Best {_e(metric.name)}</span>"
+            f"<strong class='kpi-value accent number'>{_e(best_val_str)}</strong></div>"
+            + (
+                f"<div class=kpi-cell title='{_e(best_delta_full)}'>"
+                f"<span class=kpi-label>Vs {_e(reference_kind)}</span>"
+                f"<strong class='kpi-value number'>{_e(best_delta_compact or '—')}</strong></div>"
+                if ordered
+                else ""
+            )
+            + f"<div class=kpi-cell><span class=kpi-label>Receipts</span>"
+            f"<strong class='kpi-value number'>{run.included}/{run.total}</strong></div>"
+            f"<div class=kpi-cell><span class=kpi-label>{rate_label}</span>"
+            f"<strong class='kpi-value number'>{_e(rate_str)}</strong></div>"
+            f"<div class=kpi-cell><span class=kpi-label>First trial</span>"
+            f"<strong class='kpi-value number'>{_e(ttft_str)}</strong></div>"
+            f"<div class=kpi-cell><span class=kpi-label>State</span>"
+            f"<strong class=kpi-value>{_e(campaign_state)}</strong></div></div>"
+        )
+        objective_name = str(objective.get("name") or "").strip()
+        objective_html = (
+            f"<p class=muted>{_e(objective_name)}</p>"
+            if objective_name and objective_name != metric.name
+            else ""
+        )
+        campaign_id_code = "" if label == run.campaign_id else f"<code>{_e(run.campaign_id)}</code>"
         about.append(
             f"<div class=run data-run='{index}'"
             + (" hidden>" if index else ">")
             + f"<h3>{_e(label)}</h3>"
-            f"<p>{_e(objective.get('name', 'Objective unavailable'))}</p>"
-            f"<code>{_e(run.campaign_id)}</code>"
-            f"<p>State: {_e(snapshot.get('campaign_state', 'unknown'))}</p>"
-            f"<p class=number>{_e(metric.name)} [{_e(metric.unit)}] · {_e(metric.direction)}</p>"
-            f"<p class=badge>{_e(claim)}</p><p>Captured workers: "
+            + objective_html
+            + campaign_id_code
+            + f"<p class=state-line><span class=state-pill>{_e(campaign_state)}</span> "
+            f"<span class=number>{_e(metric_line)}</span></p>"
+            f"<p class=badge>{_e(claim)}</p><p class=muted>Captured workers: "
             f"{len(workers) if workers else 'unavailable'} distinct historical IDs; "
             "not live concurrency.</p>"
             f"{_campaign_kpis(snapshot)}"
@@ -680,45 +971,94 @@ def render_report_html(
         lineage.append(
             f"<div data-run='{index}'"
             + (" hidden>" if index else ">")
-            + _lineage(research, metric, index, candidates, selected, claim)
+            + _lineage(
+                research,
+                metric,
+                index,
+                candidates,
+                selected,
+                claim,
+                first_seq=first_seq,
+                detail_map=detail_map,
+            )
             + "</div>"
         )
         hill_climb.append(
             f"<div data-run='{index}'"
             + (" hidden>" if index else ">")
-            + _hill_climb(run, metric)
+            + _hill_climb(
+                run,
+                metric,
+                obs_details=obs_details,
+                crop_idle_tail=(campaign_state == "completed"),
+            )
             + "</div>"
         )
-        rows = "".join(
-            f"<div class='leader{' selected' if identifier in selected else ''}'>"
-            f"<span class='rank number'>{rank:02d}</span><span class=avatar>{index + 1:02d}</span>"
-            f"<div><div class=leader-name title='{_e(identifier)}'>"
-            f"Experiment {_e(identifier.split('-candidate-')[-1])}"
-            "</div>"
-            f"<div class=leader-detail>{_e(label)} · best observed receipt"
-            f"{' · highlighted path' if identifier in selected else ''}</div></div>"
-            f"<span class='leader-score number'>{value:.6g}</span></div>"
-            for rank, (identifier, value) in enumerate(ordered, 1)
-        )
+        leader_items = []
+        for rank, (identifier, value) in enumerate(ordered, 1):
+            short_name = _short_candidate(identifier)
+            delta = _delta_label(value, reference_score, metric.direction)
+            detail = detail_map.get(identifier, {})
+            summary_snip = detail.get("summary", "")
+            if len(runs) > 1:
+                avatar_text = f"{index + 1:02d}"
+            elif identifier in selected:
+                avatar_text = "★"
+            elif identifier == "baseline":
+                avatar_text = "B"
+            elif identifier in trial_ordinal:
+                avatar_text = f"T{trial_ordinal[identifier]}"
+            else:
+                avatar_text = f"{rank:02d}"
+            detail_parts = []
+            if len(runs) > 1:
+                detail_parts.append(label)
+            if delta:
+                detail_parts.append(delta)
+            if summary_snip:
+                detail_parts.append(summary_snip)
+            elif not detail_parts:
+                detail_parts.append("best observed receipt")
+            leader_items.append(
+                f"<div class='leader{' selected' if identifier in selected else ''}' "
+                f"role=button tabindex=0 data-select-candidate='{_e(identifier)}' "
+                f"data-detail-title='{_e(detail.get('title', short_name))}' "
+                f"data-detail-meta='{_e(detail.get('meta', ''))}' "
+                f"data-detail-summary='{_e(summary_snip)}' "
+                f"data-detail-metrics='{_e(detail.get('metrics', ''))}' "
+                f"data-detail-diff='{_e(detail.get('diff', ''))}'>"
+                f"<span class='rank number'>{rank:02d}</span>"
+                f"<span class='avatar{' avatar-star' if identifier in selected else ''}'>"
+                f"{_e(avatar_text)}</span>"
+                f"<div><div class=leader-name title='{_e(identifier)}'>"
+                f"{_e(short_name)}</div>"
+                f"<div class=leader-detail title='{_e(' · '.join(detail_parts))}'>"
+                f"{_e(' · '.join(detail_parts))}</div></div>"
+                f"<span class='leader-score number'>{value:.6g}</span></div>"
+            )
+        rows = "".join(leader_items)
         baseline = run.baseline.value if run.baseline else None
         change = ""
         if ordered and baseline is not None:
-            delta = (
+            delta_val = (
                 baseline - ordered[0][1]
                 if metric.direction == "minimize"
                 else ordered[0][1] - baseline
             )
-            difference = f"{delta:.6g}" if math.isfinite(delta) else "outside finite numeric range"
+            difference = (
+                f"{delta_val:.6g}" if math.isfinite(delta_val) else "outside finite numeric range"
+            )
+            unit_suffix = f" {unit_clean}" if unit_clean else ""
             change = (
                 "<p>Observed improvement vs original baseline: "
-                f"<span class=number>{difference} {_e(metric.unit)}</span> "
+                f"<span class=number>{difference}{_e(unit_suffix)}</span> "
                 "(absolute, not a statistical win).</p>"
             )
         leaderboard.append(
             f"<div data-run='{index}'"
             + (" hidden>" if index else ">")
-            + f"<div class=scope>{_e(label)} · {run.included}/{run.total} receipts captured. "
-            "Observed scores, not confirmed rankings.</div>"
+            + f"<div class=scope>{run.included}/{run.total} receipts · "
+            "click a row to inspect diff &amp; metrics</div>"
             + rows
             + ("<p class=scope>No eligible timed scores.</p>" if not rows else "")
             + (
@@ -736,16 +1076,31 @@ def render_report_html(
             f"<td>{_e(row.get('evaluation_status', 'unknown'))}</td></tr>"
             for row in trials
         )
-        observations = "".join(
-            f"<div class=activity-item><span class=activity-icon>↗</span><div>"
-            f"<div class=activity-title>Experiment "
-            f"{_e(point.candidate_id.split('-candidate-')[-1])} evaluated</div>"
-            f"<div class=activity-meta>{_e(label)} · {point.hours:.3g}h · "
-            f"event {point.event_sequence}"
-            "</div></div>"
-            f"<span class=number>{point.value:.6g}</span></div>"
-            for point in reversed(run.points)
-        )
+        obs_items = []
+        for point in reversed(run.points):
+            short_name = _short_candidate(point.candidate_id)
+            dur_str = format_duration_hours(point.hours)
+            detail = obs_details.get(point.evaluation_id, detail_map.get(point.candidate_id, {}))
+            summary_snip = detail.get("summary", "")
+            meta_line = f"{dur_str} · event {point.event_sequence}"
+            if len(runs) > 1:
+                meta_line = f"{label} · {meta_line}"
+            obs_items.append(
+                f"<div class=activity-item role=button tabindex=0 "
+                f"data-select-candidate='{_e(point.candidate_id)}' "
+                f"data-detail-title='{_e(detail.get('title', short_name))}' "
+                f"data-detail-meta='{_e(detail.get('meta', ''))}' "
+                f"data-detail-summary='{_e(summary_snip)}' "
+                f"data-detail-metrics='{_e(detail.get('metrics', ''))}' "
+                f"data-detail-diff='{_e(detail.get('diff', ''))}'>"
+                f"<span class=activity-icon>↗</span><div>"
+                f"<div class=activity-title title='{_e(point.candidate_id)}'>"
+                f"{_e(short_name)}</div>"
+                + (f"<div class=activity-summary>{_e(summary_snip)}</div>" if summary_snip else "")
+                + f"<div class=activity-meta>{_e(meta_line)}</div></div>"
+                f"<span class=number>{point.value:.6g}</span></div>"
+            )
+        observations = "".join(obs_items)
         proposal_details = ""
         activity_title = "All captured trials"
         if "proposals" in research:
@@ -784,7 +1139,8 @@ def render_report_html(
         f"script-src 'sha256-{script_hash}'; "
         "base-uri 'none'; form-action 'none'\">"
         f"<title>{_e(title)}</title><style>{_STYLE}</style></head>{overprint.BODY}"
-        f"<header><div class=header-title><h1>{_e(title)}</h1>"
+        f"<header{' class=embedded-header' if embedded else ''}>"
+        f"<div class=header-title><h1>{_e(title)}</h1>"
         "<a class=repo-link href='https://github.com/vincentkoc/autoresearch-swarm' "
         "target=_blank rel='noopener noreferrer'>vincentkoc/autoresearch-swarm ↗</a></div>"
         "<div class=header-actions>"
@@ -793,9 +1149,10 @@ def render_report_html(
         "aria-expanded=true aria-controls=about-rail>About</button>"
         "<button class=rail-toggle data-toggle=right aria-expanded=true "
         "aria-controls=activity-rail>Leaderboard / activity</button><span class=header-meta>"
-        f"{len(all_workers)} captured worker IDs · {trial_count} captured trials"
-        " · read-only capture</span></div></header>"
-        "<main><aside class=sidebar id=about-rail><div class=sidebar-section><h2>About</h2>"
+        f"{len(all_workers)} {'worker' if len(all_workers) == 1 else 'workers'} · "
+        f"{trial_count} {'trial' if trial_count == 1 else 'trials'}</span></div></header>"
+        f"<main{' data-embedded=true' if embedded else ''}><aside class=sidebar id=about-rail>"
+        "<div class=sidebar-section><h2>About</h2>"
         + project_link
         + "".join(about)
         + "</div><div class=sidebar-section><h2>Evidence</h2>"
@@ -817,13 +1174,23 @@ def render_report_html(
             if len(runs) > 1
             else ""
         )
-        + "</div><div class=graph-body>"
+        + "</div>"
+        + "".join(kpi_strips)
+        + "<div class=graph-body>"
         "<div data-panel=score id=hill-panel role=tabpanel aria-labelledby=hill-tab>"
         + "".join(hill_climb)
         + "</div><div data-panel=lineage id=graph-panel role=tabpanel "
         "aria-labelledby=graph-tab hidden>" + "".join(lineage) + "</div></div>"
-        "<div class=graph-selection>Select a point to inspect "
-        "its candidate and observed score.</div>"
+        "<div class=inspector-bar><div class=graph-selection>Select a trial, dot, or "
+        "leaderboard row to inspect details.</div>"
+        "<div class=inspector-body data-inspector-body hidden>"
+        "<div class=inspector-head><div class='inspector-meta number' data-inspector-meta></div>"
+        "<button type=button class=inspector-close data-inspector-close>Close</button></div>"
+        "<div class=inspector-summary data-inspector-summary></div>"
+        "<div class='inspector-metrics number' data-inspector-metrics></div>"
+        "<details class=inspector-diff-wrap data-inspector-diff-wrap hidden>"
+        "<summary>Diff / parameters</summary>"
+        "<pre class=inspector-diff data-inspector-diff></pre></details></div></div>"
         "</section><div class=splitter role=separator tabindex=0 data-resize=right "
         "aria-orientation=vertical aria-label='Resize leaderboard and activity panel' "
         "aria-controls=activity-rail aria-valuemin=0></div>"

@@ -150,7 +150,11 @@ def campaign_app(
     @app.get(
         "/v1/campaigns/{campaign_id:path}/view", dependencies=protected, response_class=HTMLResponse
     )
-    def view(campaign_id: str, comparison_digest: str | None = None) -> HTMLResponse:
+    def view(
+        campaign_id: str,
+        comparison_digest: str | None = None,
+        embed: bool = False,
+    ) -> HTMLResponse:
         result = reader.snapshot(campaign_id)
         if comparison_digest is None and len(result["observed_cohorts"]) > 1:
             raise ValueError("Select a comparison_digest from the campaign snapshot")
@@ -160,7 +164,11 @@ def campaign_app(
         metric = MetricDefinition.model_validate(result["research"]["objective"]["primary_metric"])
         return HTMLResponse(
             render_report_html(
-                [result], comparison_digest=cohort, metric=metric, title=campaign_id
+                [result],
+                comparison_digest=cohort,
+                metric=metric,
+                title=campaign_id,
+                embedded=embed,
             ),
             headers={"Cache-Control": "no-store"},
         )

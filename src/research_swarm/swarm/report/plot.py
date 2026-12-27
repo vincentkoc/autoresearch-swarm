@@ -277,18 +277,103 @@ RUN_COLORS = (
 )
 
 
+def nice_axis_bounds(
+    low_norm: float, high_norm: float, scale: float, *, target_ticks: int = 5
+) -> tuple[float, float, list[float]]:
+    """Return clean axis bounds and tick positions in normalized coordinates."""
+    if not (math.isfinite(scale) and scale > 0 and scale < 1e200):
+        ticks_norm = [
+            low_norm + i / target_ticks * (high_norm - low_norm) for i in range(target_ticks + 1)
+        ]
+        return low_norm, high_norm, ticks_norm
+    raw_low = low_norm * scale
+    raw_high = high_norm * scale
+    span = raw_high - raw_low
+    if not math.isfinite(span) or span <= 0:
+        span = abs(raw_high) * 0.2 or 1.0
+        raw_low -= span / 2
+        raw_high += span / 2
+    rough = span / max(2, target_ticks)
+    exponent = math.floor(math.log10(rough))
+    mag = 10.0**exponent
+    norm_step = rough / mag
+    step_mult = (
+        1.0
+        if norm_step <= 1.2
+        else 2.0
+        if norm_step <= 2.4
+        else 2.5
+        if norm_step <= 3.2
+        else 5.0
+        if norm_step <= 7.0
+        else 10.0
+    )
+    step = step_mult * mag
+    nice_low = math.floor(raw_low / step) * step
+    nice_high = math.ceil(raw_high / step) * step
+    if nice_high <= nice_low:
+        nice_high = nice_low + step
+    count = int(round((nice_high - nice_low) / step))
+    if count > 10 or count < 1:
+        ticks_norm = [
+            low_norm + i / target_ticks * (high_norm - low_norm) for i in range(target_ticks + 1)
+        ]
+        return low_norm, high_norm, ticks_norm
+    ticks_norm = [
+        0.0 if abs(nice_low + i * step) < step * 1e-9 else (nice_low + i * step) / scale
+        for i in range(count + 1)
+    ]
+    return nice_low / scale, nice_high / scale, ticks_norm
+
+
+def format_duration_hours(hours: float) -> str:
+    """Format elapsed wall hours into a compact human-readable duration."""
+    if not math.isfinite(hours) or hours < 0:
+        return "0s"
+    seconds = hours * 3600.0
+    if seconds < 60.0:
+        return f"{seconds:.1f}s" if seconds < 10.0 and seconds > 0 else f"{seconds:.0f}s"
+    if seconds < 7200.0:
+        mins, rem = divmod(round(seconds), 60)
+        return f"{mins}m {rem:02d}s" if rem else f"{mins}m"
+    return f"{hours:.2g}h"
+
+
+def _time_axis_scale(xmax_hours: float) -> tuple[float, str, str]:
+    """Select clean X-axis unit (seconds, minutes, or hours) for the campaign span."""
+    if xmax_hours < 2.0 / 60.0:
+        return 3600.0, "s", "Elapsed seconds since campaign creation (evaluation commit time)"
+    if xmax_hours < 2.0:
+        return 60.0, "m", "Elapsed minutes since campaign creation (evaluation commit time)"
+    return 1.0, "h", "Elapsed wall hours since each campaign's creation (evaluation commit time)"
+
+
 def _draw_time_chart(
     group: Element,
     runs: Sequence[PlotRun],
     metric: MetricDefinition,
     *,
     bounds: tuple[float, float, float, float],
+    crop_idle_tail: bool = False,
 ) -> None:
     """Draw only axes and captured series; the caller owns legend and evidence text."""
     left, right, top, bottom = bounds
     points = [point for run in runs for point in run.points]
+    last_obs = max((point.hours for point in points), default=0.0)
+
+    def plotted_tail(run: PlotRun) -> float | None:
+        if run.capture_hours is None:
+            return None
+        if (
+            crop_idle_tail
+            and last_obs > 0
+            and run.capture_hours > max(last_obs * 4.0, last_obs + 0.5)
+        ):
+            return last_obs * 1.05
+        return run.capture_hours
+
     xmax = (
-        max([point.hours for point in points] + [run.capture_hours or 0.0 for run in runs]) or 1.0
+        max([point.hours for point in points] + [plotted_tail(run) or 0.0 for run in runs]) or 1.0
     )
     # Normalize before subtraction to avoid overflow for finite extreme floats.
     scores = [point.value for point in points] + [
@@ -298,34 +383,42 @@ def _draw_time_chart(
     values = [value / scale for value in scores]
     low, high = min(values, default=0.0), max(values, default=1.0)
     padding = (high - low) * 0.08 or 0.08
-    low, high = low - padding, high + padding
+    low, high, y_ticks_norm = nice_axis_bounds(low - padding, high + padding, scale, target_ticks=5)
+    time_mult, time_unit, time_axis_label = _time_axis_scale(xmax)
 
     def x(hours: float) -> float:
         return left + hours / xmax * (right - left)
 
-    def y(value: float) -> float:
-        return bottom - (value / scale - low) / (high - low) * (bottom - top)
+    def y_norm(norm_value: float) -> float:
+        return bottom - (norm_value - low) / (high - low) * (bottom - top)
 
-    for index in range(6):
-        fraction = index / 5
-        px, py = left + fraction * (right - left), bottom - fraction * (bottom - top)
+    def y(value: float) -> float:
+        return y_norm(value / scale)
+
+    for tick_norm in y_ticks_norm:
+        py = y_norm(tick_norm)
+        tick_val = tick_norm * scale
         _element(group, "line", x1=left, x2=right, y1=py, y2=py, stroke="#e4e9ee")
-        tick = (low + fraction * (high - low)) * scale
         _text(
             group,
             left - 12,
             py + 4,
-            f"{tick:.4g}" if math.isfinite(tick) else "",
+            f"{tick_val:.4g}" if math.isfinite(tick_val) else "",
             font_size=12,
             font_family="ui-monospace, DejaVu Sans Mono, monospace",
             text_anchor="end",
             fill="#627280",
         )
+    for index in range(6):
+        fraction = index / 5
+        px = left + fraction * (right - left)
+        x_val = fraction * xmax * time_mult
+        x_label = "0" if abs(x_val) < 1e-9 else f"{x_val:.3g}{time_unit}"
         _text(
             group,
             px,
             bottom + 23,
-            f"{fraction * xmax:.3g}",
+            x_label,
             font_size=12,
             font_family="ui-monospace, DejaVu Sans Mono, monospace",
             text_anchor="middle",
@@ -335,7 +428,7 @@ def _draw_time_chart(
         group,
         (left + right) / 2,
         bottom + 50,
-        "Elapsed wall hours since each campaign's creation (evaluation commit time)",
+        time_axis_label,
         font_size=13,
         text_anchor="middle",
     )
@@ -365,8 +458,9 @@ def _draw_time_chart(
                 elif score is not None:
                     commands.append(f"M {x(hours):.3f} {y(score):.3f}")
                 measured = score is not None
-            if measured and run.capture_hours is not None:
-                commands.append(f"H {x(run.capture_hours):.3f}")
+            tail = plotted_tail(run)
+            if measured and tail is not None:
+                commands.append(f"H {x(tail):.3f}")
             selected_line = _element(
                 line,
                 "path",
@@ -389,8 +483,9 @@ def _draw_time_chart(
                 )
                 path += f" H {x(point.hours):.3f} V {y(new_best):.3f}"
                 best = new_best
-            if run.capture_hours is not None:
-                path += f" H {x(run.capture_hours):.3f}"
+            tail = plotted_tail(run)
+            if tail is not None:
+                path += f" H {x(tail):.3f}"
             _element(
                 line,
                 "path",
