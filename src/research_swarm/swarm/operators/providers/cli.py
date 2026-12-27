@@ -279,6 +279,12 @@ class _CLIProvider:
         )
 
 
+_CLAUDE_SYSTEM_PROMPT = (
+    "You are a precise code and research proposal generator. "
+    "Return only a single valid JSON object matching the requested schema."
+)
+
+
 class ClaudeCLI(_CLIProvider):
     """Native provider invoking Claude Code CLI directly via claude -p --output-format json."""
 
@@ -291,6 +297,8 @@ class ClaudeCLI(_CLIProvider):
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         timeout: float = 300.0,
+        lightweight: bool = True,
+        effort: str | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -300,11 +308,27 @@ class ClaudeCLI(_CLIProvider):
             env=env,
             timeout=timeout,
         )
+        self.lightweight = lightweight
+        self.effort = effort.strip() if effort is not None and effort.strip() else None
 
     def _build_argv(self, prompt_with_schema: str) -> list[str]:
         argv: list[str] = [self.binary, "-p", "--output-format", "json"]
+        if self.lightweight:
+            argv.extend(
+                [
+                    "--tools",
+                    "",
+                    "--no-session-persistence",
+                    "--disable-slash-commands",
+                    "--strict-mcp-config",
+                    "--system-prompt",
+                    _CLAUDE_SYSTEM_PROMPT,
+                ]
+            )
         if self.model is not None:
             argv.extend(["--model", self.model])
+        if self.effort is not None:
+            argv.extend(["--effort", self.effort])
         argv.extend(self.extra_args)
         argv.append(prompt_with_schema)
         return argv
