@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Give mobile report content and bottom navigation separate layout rows, so both
+  offline reports and live campaign frames scroll without the dock covering results.
+  Align lineage filter/actions on desktop, stack touch-sized controls on mobile,
+  and label trial browsing without claiming that a complete capture omitted nodes.
+
 - Correct browser qualification of non-scaling chart dots to probe the painted stroke
   in screen pixels, with stretched/undersized negative controls, instead of measuring
   zero-length SVG geometry bounds. Publish the subprocess test PID atomically so

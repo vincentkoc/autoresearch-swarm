@@ -111,6 +111,62 @@ async function settle(cdp) {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))`);
 }
 
+async function assertMobileLayout(cdp) {
+  const state = await cdp.evaluate(`(() => {
+    const content = document.querySelector('body > .wb-main, body > .wb-shell-frame');
+    const dock = document.querySelector('body > .wb-dock');
+    return {
+      content: content.getBoundingClientRect().toJSON(),
+      dock: dock.getBoundingClientRect().toJSON(),
+      header: document.querySelector('header').getBoundingClientRect().toJSON(),
+      documentHeight: document.documentElement.scrollHeight,
+      viewportHeight: innerHeight,
+    };
+  })()`);
+  assert.ok(state.content.top >= state.header.bottom - 1, 'Content starts below the header');
+  assert.ok(state.content.bottom <= state.dock.top + 1,
+    `Mobile navigation has a separate row, not a content overlay: ${JSON.stringify(state)}`);
+  assert.ok(state.dock.bottom <= state.viewportHeight + 1, 'Dock stays inside the viewport');
+  assert.ok(state.documentHeight <= state.viewportHeight + 1, 'Only the report content scrolls');
+}
+
+async function assertReachableRanks(cdp) {
+  const reachable = await cdp.evaluate(`(() => {
+    const main = document.querySelector('body > .wb-main');
+    const rows = [...document.querySelectorAll('[data-panel=overview] .wb-rank-row')];
+    const samples = [rows[0], rows[Math.floor(rows.length / 2)], rows.at(-1)];
+    const result = samples.every(row => {
+      row.scrollIntoView({block: 'center'});
+      const box = row.getBoundingClientRect(), viewport = main.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return box.top >= viewport.top && box.bottom <= viewport.bottom && row.contains(hit);
+    });
+    main.scrollTop = 0;
+    return result;
+  })()`);
+  assert.equal(reachable, true, 'First, middle and last result rows remain visible and hittable');
+}
+
+async function assertLineageToolbar(cdp, width) {
+  const state = await cdp.evaluate(`(() => {
+    const view = document.querySelector('[data-panel=lineage] .wb-view:not([hidden])');
+    return {
+      input: view.querySelector('[data-lineage-filter]').getBoundingClientRect().toJSON(),
+      button: view.querySelector('[data-browse-all]').getBoundingClientRect().toJSON(),
+      label: view.querySelector('[data-browse-all]').textContent,
+    };
+  })()`);
+  assert.equal(state.label, 'Browse trials', 'Browsing does not claim omitted candidates');
+  const size = width < 760 ? 44 : 40;
+  assert.ok(state.input.height >= size && state.button.height >= size, 'Usable control heights');
+  if (width < 760) {
+    assert.ok(state.button.top >= state.input.bottom + 8, 'Mobile controls stack with separation');
+    assert.ok(Math.abs(state.input.width - state.button.width) < 1, 'Mobile controls share a width');
+  } else {
+    assert.ok(Math.abs(state.input.bottom - state.button.bottom) < 1, 'Desktop controls align');
+  }
+}
+
 async function assertPanel(cdp, panel, width) {
   const state = await cdp.evaluate(`(() => {
     const visible = element => !element.hidden && getComputedStyle(element).display !== 'none'
@@ -156,7 +212,10 @@ async function assertPanel(cdp, panel, width) {
   } else {
     assert.equal(state.menuOpen, false, 'Secondary actions fold into the overflow menu on mobile');
     assert.equal(state.dock, 'grid', 'Mobile dock visible');
+    await assertMobileLayout(cdp);
+    if (panel === 'overview') await assertReachableRanks(cdp);
   }
+  if (panel === 'lineage') await assertLineageToolbar(cdp, width);
   assert.equal(state.svgText, 0, 'No scaled SVG text: axis and node labels are HTML type');
   assert.deepEqual(state.smallType, [], 'Nothing is set below 12px');
   assert.ok(state.primary <= 1, 'At most one primary call to action on screen');
@@ -393,10 +452,10 @@ async function main() {
       addEventListener('unhandledrejection', event => window.__smokeErrors.push(String(event.reason)));
       addEventListener('securitypolicyviolation', event => window.__smokeErrors.push(event.violatedDirective));
     ` });
-    for (const [width, height] of [[1440, 1000], [1440, 700], [390, 844]]) {
+    for (const [width, height] of [[1440, 1000], [1440, 700], [390, 844], [320, 640]]) {
       viewportWidth = width;
       await cdp.send('Emulation.setDeviceMetricsOverride', {
-        width, height, deviceScaleFactor: 1, mobile: width === 390,
+        width, height, deviceScaleFactor: 1, mobile: width < 760,
       });
       const navigation = await cdp.send('Page.navigate', { url: demo.href });
       assert.equal(navigation.errorText, undefined, 'Synthetic demo navigation');
@@ -423,7 +482,7 @@ async function main() {
       assert.equal(await cdp.evaluate("document.querySelectorAll('.score [data-series=best-observed]').length"), 1);
       assert.equal(await cdp.evaluate("document.querySelectorAll('.score [data-observation]').length"), 48);
       await screenshot(cdp, height === 700 ? 'score-short-desktop.png' :
-        width === 1440 ? 'score-desktop.png' : 'score-mobile.png');
+        width === 1440 ? 'score-desktop.png' : width === 320 ? 'score-narrow-mobile.png' : 'score-mobile.png');
       // Use the actual tab keyboard interaction on desktop or dock on mobile.
       if (width === 1440) {
         await cdp.evaluate("document.querySelector('[data-tab=overview]').focus()");
@@ -596,6 +655,24 @@ async function main() {
     assert.equal(rendered.result.value, true, 'Selected campaign graph is laid out before capture');
     await settle(cdp);
     await screenshot(cdp, 'campaign-served-desktop.png');
+    viewportWidth = 390;
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
+    });
+    await settle(cdp);
+    await assertMobileLayout(cdp);
+    await cdp.evaluate("document.querySelector('[data-shell-dock=overview]').click()");
+    const mobileFrame = await waitUntil(async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: `!document.querySelector('[data-panel=overview]').hidden &&
+          getComputedStyle(document.querySelector('.wb-dock')).display === 'none' &&
+          getComputedStyle(document.querySelector('.wb-main')).overflowY === 'visible'`,
+        returnByValue: true,
+      }, selectedSession);
+      return result.result.value;
+    }, 'Mobile shell switches views without a nested dock or scroll container');
+    assert.equal(mobileFrame, true);
+    await screenshot(cdp, 'campaign-served-mobile.png');
     await cdp.evaluate("document.querySelector('#disconnect').click()");
     assert.equal(await cdp.evaluate("document.querySelector('iframe').hasAttribute('srcdoc')"), false);
     assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), [], 'Shell CSP and page errors');

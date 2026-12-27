@@ -2460,10 +2460,11 @@ def render_report_html(
             + f"Focus: {_e(projection.get('focus_candidate') or 'selection')}. "
             + f"Known missing ancestors: {_e(projection.get('known_missing_ancestors', []))}"
             + "</p>"
-            + "<div class=op-row><label class=op-field>Filter captured nodes "
+            + "<div class=wb-lineage-toolbar><label class=wb-lineage-filter>"
+            + "<span>Filter captured nodes</span>"
             + "<input class=op-input type=search data-lineage-filter></label>"
             + "<button type=button class=op-button data-browse-all>"
-            + "Browse omitted candidates</button>"
+            + "Browse trials</button>"
             + "</div>"
             + lineage_body
             + "</div>"

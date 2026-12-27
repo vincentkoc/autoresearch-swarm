@@ -73,6 +73,19 @@ def render(value: dict[str, Any]) -> str:
     return render_report_html([value], comparison_digest="synthetic-cohort", metric=METRIC)
 
 
+@pytest.mark.parametrize("complete", [True, False])
+def test_lineage_toolbar_has_truthful_browse_action(complete: bool) -> None:
+    value = evidence()
+    candidates = value["research"]["candidates"]
+    candidates["complete"] = complete
+    candidates["total"] = len(candidates["items"]) + (not complete)
+    html = render(value)
+    assert "class=wb-lineage-toolbar" in html
+    assert "class=wb-lineage-filter" in html
+    assert "Browse trials</button>" in html
+    assert "Browse omitted candidates" not in html
+
+
 class Tags(HTMLParser):
     def __init__(self) -> None:
         super().__init__()

@@ -67,6 +67,9 @@ The live Trials page searches and pages **all database trials**, 25 per request,
 with exact trial/candidate IDs and plain-text payload inspection. Next continues
 the pinned insertion window; Search / first page restarts it. The offline browser
 pages/searches **captured candidates only**, explicitly labelled as such.
+The lineage toolbar uses the same Trials view without implying that candidates
+were omitted. On mobile, the header, scrollable report (or live frame), and dock
+occupy separate rows; result rows never scroll underneath the navigation.
 
 The parent shell alone holds the read credential in memory and makes HTTP requests.
 The sandboxed iframe requests pages/focus via source-checked messages; the shell

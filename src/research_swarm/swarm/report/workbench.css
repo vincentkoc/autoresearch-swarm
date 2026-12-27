@@ -979,6 +979,23 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-drawer-summary { max-width: 68ch; }
 
 /* Mobile dock is hidden until the narrow layout. */
+/* Keep labelled controls aligned without inheriting generic row centering. */
+.wb-lineage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: var(--wb-space);
+}
+.wb-lineage-filter {
+  display: grid;
+  gap: 6px;
+  flex: 0 1 24rem;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+.op .wb-lineage-toolbar :is(input, button) { min-height: 40px; }
 .wb-dock { display: none; }
 
 /* Live shell: sign-in sheet and the report frame. */
@@ -1021,6 +1038,14 @@ body.wb-embedded > .wb-dock { display: none !important; }
   .wb-repo-links { display: none; }
 }
 @media (max-width: 760px) {
+  /* Header, scrollable content and navigation each own a viewport row. */
+  body.op:not(.wb-embedded) { height: 100dvh; min-height: 0; overflow: hidden; }
+  body:not(.wb-embedded) > .wb-main {
+    position: relative;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior-y: contain;
+  }
   .wb-header { padding: 0 12px; gap: 8px; }
   .wb-header .wb-nav-tabs { display: none; }
   .wb-brand { flex: 1 1 auto; }
@@ -1044,8 +1069,10 @@ body.wb-embedded > .wb-dock { display: none !important; }
     border-top: 0;
   }
   .wb-more-menu .op-button { justify-content: flex-start; }
-  .wb-main { padding: 16px 12px 84px; }
-  body.wb-embedded .wb-main { padding-bottom: 24px; }
+  .wb-main { padding: 16px 12px 24px; }
+  .wb-lineage-filter { flex-basis: 100%; }
+  .op .wb-lineage-toolbar :is(input, button) { min-height: 44px; }
+  .wb-lineage-toolbar .op-button { width: 100%; }
   /* Press 2x2 hero. */
   .wb-hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wb-stat, .wb-stat:last-child { padding: 12px; }
@@ -1066,10 +1093,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
   .wb-drawer-nav { width: 100%; justify-content: space-between; }
   .op .wb-dock {
     display: grid;
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    position: static;
+    flex: none;
     z-index: 30;
     gap: 0;
     padding: 0 0 env(safe-area-inset-bottom);
