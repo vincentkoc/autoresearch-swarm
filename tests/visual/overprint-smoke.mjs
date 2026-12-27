@@ -45,7 +45,24 @@ async function theme(root, name) {
   assert.equal(await root.locator("#swarm-theme").inputValue(), name);
 }
 async function noOverflow() {
-  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "No horizontal overflow");
+  for (const frame of page.frames()) {
+    await frame.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const clipped = await frame.evaluate(() => {
+      const problems = [];
+      if (document.documentElement.scrollWidth > innerWidth) problems.push("document");
+      for (const el of document.querySelectorAll("header h1, header button, header select, .header-meta")) {
+        const box = el.getBoundingClientRect();
+        if (box.width && (box.left < 0 || box.right > innerWidth + 1)) {
+          problems.push(el.textContent.trim());
+        }
+      }
+      return problems;
+    });
+    assert.deepEqual(clipped, [], "No horizontal overflow or clipped header controls, including report frames");
+  }
 }
 try {
   for (const route of ["/", "/graph"]) {
@@ -101,16 +118,26 @@ try {
     await frame.locator("[data-tab=score]").waitFor();
     assert.equal(await page.locator("#token").inputValue(), "");
     await page.locator("#auto-refresh").check();
+    await page.waitForFunction(() => {
+      const status = document.querySelector("#status").textContent;
+      return status.startsWith("Read-only capture") && /\d+ trials?/.test(status);
+    });
     for (const name of ["pop", "night"]) {
       await theme(page, name);
       await frame.locator("body.overprint-" + name).waitFor();
+      await frame.locator("html").evaluate(() => document.fonts.ready);
+      assert.ok(await page.locator("iframe").isVisible());
+      assert.ok(await frame.locator(".header-meta").isVisible());
+      await noOverflow();
       await page.screenshot({path: resolve(output, "swarm-run-" + name + ".png")});
     }
     await frame.locator("[data-tab=lineage]").click();
     await page.screenshot({path: resolve(output, "swarm-run-lineage.png")});
     await page.setViewportSize({width: 390, height: 844});
     await noOverflow();
-    await page.screenshot({path: resolve(output, "swarm-run-mobile.png"), fullPage: true});
+    // The report scrolls inside its frame; full-page capture can resize it when
+    // Chromium hides scrollbars, cropping controls against the old capture size.
+    await page.screenshot({path: resolve(output, "swarm-run-mobile.png")});
     receipts.push({live: true, status: await page.locator("#status").textContent(),
       campaign: await page.locator("#campaign").inputValue(),
       header: await frame.locator(".header-meta").textContent()});

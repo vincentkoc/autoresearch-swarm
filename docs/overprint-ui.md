@@ -48,7 +48,8 @@ sandbox policy to make a browser test pass.
 For a real local campaign, set `SWARM_UI_URL` to its loopback `research serve`
 address and `SWARM_TOKEN_FILE` to a private file containing that server's ephemeral
 credential. The same test connects, enables auto-refresh, checks frame theme
-propagation and captures the actual run. `OVERPRINT_OUTPUT` selects the output
+propagation and waits for the first refresh before capturing the actual run.
+The mobile capture preserves the viewport and checks the report frame's header
+controls as well as the outer page. `OVERPRINT_OUTPUT` selects the output
 directory. Real-run screenshots are distinct from synthetic fixture screenshots;
 a working dashboard is not evidence of a scientific improvement.
-
