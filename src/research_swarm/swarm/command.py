@@ -68,7 +68,7 @@ def _incremental_archive_index(spec: CampaignSpec) -> bool:
     return value
 
 
-def run_spec(
+async def run_spec_async(
     spec: CampaignSpec,
     database: str | Path,
     *,
@@ -112,17 +112,15 @@ def run_spec(
         incremental_index=_incremental_archive_index(spec),
     )
 
-    async def _run() -> Any:
-        try:
-            return await loop.run(retry_exhausted=retry_exhausted)
-        finally:
-            close = getattr(backend, "close", None)
-            if callable(close):
-                closed = close()
-                if inspect.isawaitable(closed):
-                    await closed
+    try:
+        summary = await loop.run(retry_exhausted=retry_exhausted)
+    finally:
+        close = getattr(backend, "close", None)
+        if callable(close):
+            closed = close()
+            if inspect.isawaitable(closed):
+                await closed
 
-    summary = asyncio.run(_run())
     report = asdict(summary)
     read_score = getattr(loop.panels, "confirmed_score", None)
     report["confirmed_score"] = (
@@ -131,6 +129,25 @@ def run_spec(
         else None
     )
     return report, 0 if summary.selected and summary.reason != "dispatch_unavailable" else 3
+
+
+def run_spec(
+    spec: CampaignSpec,
+    database: str | Path,
+    *,
+    retry_exhausted: bool = False,
+    on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+    store_options: StoreOptions | None = None,
+) -> tuple[dict[str, Any], int]:
+    return asyncio.run(
+        run_spec_async(
+            spec,
+            database,
+            retry_exhausted=retry_exhausted,
+            on_result=on_result,
+            store_options=store_options,
+        )
+    )
 
 
 def run_campaign(
