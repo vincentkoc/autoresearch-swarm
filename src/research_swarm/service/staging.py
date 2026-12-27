@@ -20,34 +20,12 @@ from typing import Any
 from research_swarm.service.config import ProjectProfile, RunnerProfile, validate_campaign_id
 from research_swarm.swarm.diff import validate_relative_path
 from research_swarm.swarm.private_files import private_state_directory, sync_directory
+from research_swarm.swarm.workspace_files import WORKSPACE_IGNORED_NAMES as _IGNORED_NAMES
+from research_swarm.swarm.workspace_files import is_live_database_file as _is_live_db_file
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _SHA256_REV_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
-_IGNORED_NAMES = frozenset(
-    {".git", ".venv", "node_modules", ".research", "__pycache__", ".openclaw"}
-)
-_LIVE_DB_SUFFIXES = (
-    ".sqlite",
-    ".sqlite-wal",
-    ".sqlite-shm",
-    ".sqlite-journal",
-    ".sqlite3",
-    ".sqlite3-wal",
-    ".sqlite3-shm",
-    ".sqlite3-journal",
-    ".db",
-    ".db-wal",
-    ".db-shm",
-    ".db-journal",
-    ".wal",
-    ".shm",
-)
 _MAX_ARCHIVE_STREAM_BYTES = 2 * 1024 * 1024 * 1024
-
-
-def _is_live_db_file(name: str) -> bool:
-    lower = name.lower()
-    return lower.endswith(_LIVE_DB_SUFFIXES)
 
 
 def _git_env(repo: Path) -> dict[str, str]:

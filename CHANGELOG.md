@@ -5,8 +5,9 @@
 - Copy local diff-evaluation workspaces so unchanged evaluators and helper modules
   resolving `__file__` read candidate files rather than silently evaluating the
   original baseline. Covers all `apply_diff` entry points and baseline attempts;
-  preserves source files and existing workspace exclusions, at the cost of copying
-  the included task tree for each attempt.
+  preserves source files, shares service staging's database/journal exclusions,
+  and rejects patch writes through escaping directory symlinks, at the cost of
+  copying the included task tree for each attempt.
 
 - Wire the live Overprint Workbench UI onto the shared campaign service (`GET /` shell
   with project + bearer-token login in JS memory, strict CSP, and authenticated

@@ -20,6 +20,8 @@ from research_swarm.swarm.backends.capacity import Slots
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
 from research_swarm.swarm.process import run_async
 from research_swarm.swarm.resources import workload_started
+from research_swarm.swarm.workspace_files import WORKSPACE_IGNORED_NAMES as _WORKSPACE_IGNORED_NAMES
+from research_swarm.swarm.workspace_files import is_live_database_file
 
 if TYPE_CHECKING:
     from research_swarm.swarm.backends.warm import WarmBackend
@@ -100,11 +102,6 @@ def _numbers(path: Path) -> dict[str, float]:
     return {key: float(value) for key, value in values.items()}
 
 
-_WORKSPACE_IGNORED_NAMES = frozenset(
-    {".git", ".venv", "node_modules", ".research", "__pycache__", ".openclaw"}
-)
-
-
 def _parse_metric_regex(pattern: str, metric_name: str, logs: Sequence[str]) -> dict[str, float]:
     compiled = re.compile(pattern, re.MULTILINE)
     combined = "\n".join(logs)
@@ -149,7 +146,7 @@ def _build_symlink_overlay(
     with os.scandir(source_dir) as entries:
         for entry in entries:
             name = entry.name
-            if name in _WORKSPACE_IGNORED_NAMES:
+            if name in _WORKSPACE_IGNORED_NAMES or is_live_database_file(name):
                 continue
             if is_temp_parent and name == temp_name:
                 continue
@@ -196,9 +193,9 @@ def _prepare_workspace(
         for raw_path in _extract_diff_paths(diff_text):
             rel_path = _validate_relative_path(raw_path)
             parts = PurePosixPath(rel_path).parts
-            if any(part in _WORKSPACE_IGNORED_NAMES for part in parts) or (
-                source_is_temp_parent and parts[0] == temp_name
-            ):
+            if any(
+                part in _WORKSPACE_IGNORED_NAMES or is_live_database_file(part) for part in parts
+            ) or (source_is_temp_parent and parts[0] == temp_name):
                 raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
             cur = source_root
             resolved_cur = source_root
@@ -219,7 +216,11 @@ def _prepare_workspace(
     if copy_all:
 
         def _ignore(directory: str, names: list[str]) -> set[str]:
-            ignored = {name for name in names if name in _WORKSPACE_IGNORED_NAMES}
+            ignored = {
+                name
+                for name in names
+                if name in _WORKSPACE_IGNORED_NAMES or is_live_database_file(name)
+            }
             if Path(directory).resolve() == temp_parent and temp_name in names:
                 ignored.add(temp_name)
             return ignored

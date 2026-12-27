@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import sqlite3
 import sys
 import threading
 import time
@@ -370,6 +371,34 @@ async def test_copied_workspace_never_patches_source_through_symlinks(
         assert result.status == "ok", result.error
         assert result.metrics == {"score": 2.0}
     assert source_target.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("copy_all", [False, True])
+def test_workspace_excludes_open_database_and_journals(tmp_path: Path, copy_all: bool) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "target.py").write_text("VALUE = 1\n", encoding="utf-8")
+    for name in ("other.db", "other.db-journal", "state.sqlite3", "state.WAL", "state.SHM"):
+        (project / name).write_bytes(b"database-state")
+    connection = sqlite3.connect(project / "campaign.sqlite")
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE evidence (value INTEGER)")
+        connection.execute("INSERT INTO evidence VALUES (1)")
+        connection.commit()
+        assert (project / "campaign.sqlite-wal").exists()
+        workspace = _prepare_workspace(project, tmp_path / "workspace", None, copy_all=copy_all)
+        assert sorted(path.name for path in workspace.iterdir()) == ["target.py"]
+        assert connection.execute("SELECT value FROM evidence").fetchall() == [(1,)]
+        with pytest.raises(ValueError, match="does not exist in workspace"):
+            _prepare_workspace(
+                project,
+                tmp_path / "rejected",
+                _unified_diff("campaign.sqlite", "old\n", "new\n"),
+                copy_all=copy_all,
+            )
+    finally:
+        connection.close()
 
 
 async def test_apply_diff_enabled_via_backend_options(tmp_path: Path) -> None:
