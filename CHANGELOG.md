@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Add opt-in multi-project shared campaign service mode (`research serve --service-config`)
+  while preserving standalone local execution, campaign SQLite schema v1, and existing
+  `/v1/*` / `/v1/worker/*` routes unchanged. Includes a separate `service.sqlite`
+  registry with idempotency and generation-fenced leases, project-scoped bearer auth
+  without global reads or client-supplied commands/paths, safe immutable workspace
+  staging (skipping live SQLite/WAL/SHM and rejecting symlinks/hardlinks/traversal),
+  restart-safe child coordinator supervision reusing `swarm/process.py` owner-socket
+  guards, scoped verified artifact downloads, `ResearchClient`/`AsyncResearchClient`
+  and `research service` CLI commands, and example systemd/Tailscale deployment docs.
+  See [shared service mode](docs/service-mode.md).
+
 - Give mobile report content and bottom navigation separate layout rows, so both
   offline reports and live campaign frames scroll without the dock covering results.
   Align lineage filter/actions on desktop, stack touch-sized controls on mobile,

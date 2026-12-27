@@ -1,0 +1,41 @@
+# Example hardened systemd unit for opt-in shared campaign service mode.
+# Copy to /etc/systemd/system/autoresearch-swarm.service after creating the
+# dedicated user, private state directory (0700), config (0600), and token files (0600).
+# Terminate remote TLS with private HTTPS or Tailscale Serve:
+#   tailscale serve --https=443 http://127.0.0.1:8765
+#
+# NOTE: Subprocess separation is not an OS sandbox. Treat server-registered
+# runners as executing code with the privileges of this dedicated service account.
+
+[Unit]
+Description=Autoresearch Swarm Shared Campaign Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=autoresearch
+Group=autoresearch
+WorkingDirectory=/var/lib/autoresearch-swarm
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/autoresearch-swarm/venv/bin/research serve --service-config /etc/autoresearch-swarm/service.yaml
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+
+# Filesystem and privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/autoresearch-swarm/state
+ReadOnlyPaths=/etc/autoresearch-swarm /var/lib/autoresearch-swarm/repos
+UMask=0077
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
