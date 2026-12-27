@@ -28,6 +28,16 @@ THEME_CONTROL = (
     '<option value="night">Night</option><option value="ink">Ink</option>'
     "</select></label>"
 )
+
+
+def more_menu(controls: str) -> str:
+    """Wrap secondary header actions: inline on wide screens, one overflow menu on narrow."""
+    return (
+        "<details class=wb-more open><summary class=op-button aria-label='More actions'>"
+        f"More</summary><div class=wb-more-menu>{controls}</div></details>"
+    )
+
+
 SCRIPT = """
 (() => {
   const themes = ['pop', 'mono', 'night', 'ink'];
@@ -52,5 +62,19 @@ SCRIPT = """
   document.addEventListener('swarm-frame-ready', () => {
     if (picker) apply(picker.value);
   });
+  // Secondary header actions sit inline on wide screens and fold into one menu on narrow.
+  const menus = [...document.querySelectorAll('details.wb-more')];
+  if (menus.length) {
+    const narrow = matchMedia('(max-width: 760px)');
+    const sync = () => menus.forEach(menu => { menu.open = !narrow.matches; });
+    narrow.addEventListener('change', sync);
+    sync();
+    document.addEventListener('click', event => {
+      if (!narrow.matches) return;
+      menus.forEach(menu => {
+        if (menu.open && !menu.contains(event.target)) menu.open = false;
+      });
+    });
+  }
 })();
 """

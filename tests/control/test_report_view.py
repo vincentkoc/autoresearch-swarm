@@ -2,9 +2,11 @@
 
 import base64
 import hashlib
+import json
 import math
 import re
 from copy import deepcopy
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,8 @@ import pytest
 
 from research_swarm.cli import main
 from research_swarm.swarm.canonical import canonical_bytes
-from research_swarm.swarm.report.view import render_report_html
+from research_swarm.swarm.report import overprint
+from research_swarm.swarm.report.view import _SCRIPT, _operator_inks, render_report_html
 from tests.control.test_report_plot import METRIC, snapshot
 
 
@@ -121,8 +124,30 @@ def test_all_captured_branches_failure_and_workers_are_honest() -> None:
     assert table.index("candidate-1") < table.index("candidate-2") < table.index("candidate-0")
 
 
+NODE = re.compile(
+    r"<button type=button class='op-node chart-node' data-candidate='([^']+)'"
+    r"[^>]*?data-unscored=(true|false) aria-pressed=(true|false)"
+    r"[^>]*?style='left:calc\(100% \* (\d+) / (\d+)\);top:(\d+)px"
+)
+
+
+def lineage_nodes(html: str) -> dict[str, dict[str, Any]]:
+    """Each lineage chip's generation column, row offset and state."""
+    panel = html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0]
+    return {
+        cid: {
+            "unscored": unscored == "true",
+            "pressed": pressed == "true",
+            "generation": int(generation),
+            "generations": int(total),
+            "top": int(top),
+        }
+        for cid, unscored, pressed, generation, total, top in NODE.findall(panel)
+    }
+
+
 @pytest.mark.parametrize("direction", ["minimize", "maximize"])
-def test_tree_uses_real_scores_and_keeps_unscored_off_the_score_axis(direction: str) -> None:
+def test_lineage_places_generations_on_x_and_never_infers_scores(direction: str) -> None:
     value = evidence()
     metric = METRIC.model_copy(update={"direction": direction})
     for observation in value["recent_evaluations"]:
@@ -131,21 +156,36 @@ def test_tree_uses_real_scores_and_keeps_unscored_off_the_score_axis(direction: 
         {"id": "unscored", "state": "failed", "parent_ids": ["candidate-0"]}
     )
     html = render_report_html([value], comparison_digest="synthetic-cohort", metric=metric)
-    tags = Tags()
-    tags.feed(html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0])
-    circles = [attrs for tag, attrs in tags.tags if tag == "circle"]
-    assert len(circles) == 4
+    nodes = lineage_nodes(html)
+    assert set(nodes) == {"candidate-0", "candidate-1", "candidate-2", "unscored"}
+    # X is generation depth: the root is one column left of all three of its children.
+    assert nodes["candidate-0"]["generation"] == 0
+    assert {nodes[cid]["generation"] for cid in ("candidate-1", "candidate-2", "unscored")} == {1}
+    assert all(node["generations"] == 2 for node in nodes.values())
+    # Y is branch index: siblings never share a row and the traced ancestry runs along the top.
+    children = [nodes[cid]["top"] for cid in ("candidate-1", "candidate-2", "unscored")]
+    assert len(set(children)) == 3
     # Fixture scores are 4, 2, 3 in captured candidate order.
-    ys = [float(attrs["cy"]) for attrs in circles[:3]]
-    assert (ys[1] < ys[2] < ys[0]) if direction == "minimize" else (ys[0] < ys[2] < ys[1])
-    assert float(circles[-1]["cy"]) > max(ys)  # Separate unscored rail, not zero.
-    assert "Experiment · captured candidate order" in html
+    best = "candidate-1" if direction == "minimize" else "candidate-0"
+    assert [cid for cid, node in nodes.items() if node["pressed"]] == [best]
+    assert nodes[best]["top"] == nodes["candidate-0"]["top"] == min(children + [10**6])
+    # An unscored candidate is a labelled chip in its real generation, never a point on an axis.
+    assert [cid for cid, node in nodes.items() if node["unscored"]] == ["unscored"]
+    lineage = html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0]
+    assert "<small>unscored</small>" in lineage
     assert "Unscored / failed · no score inferred" in html
+    # No axis text, arrowheads or scaled SVG type remain in the lineage.
+    assert "<text" not in lineage and "<marker" not in lineage and "marker-end" not in lineage
+    # The ancestry rail lists each parent → child step of the traced candidate.
+    rail = lineage.split("data-rail-list", 1)[1]
+    steps = re.findall(r"data-select-candidate='([^']+)'", rail)
+    assert steps == (["candidate-0", "candidate-1"] if direction == "minimize" else ["candidate-0"])
+    assert "grid-template-columns: minmax(0, 1fr) 340px" in html
 
 
 @pytest.mark.parametrize("direction", ["minimize", "maximize"])
 @pytest.mark.parametrize("magnitude", [1e308, float.fromhex("0x1.fffffffffffffp+1023")])
-def test_tree_extreme_finite_scores_have_finite_ordered_geometry(
+def test_extreme_finite_scores_have_finite_ordered_geometry(
     direction: str, magnitude: float
 ) -> None:
     value = evidence()
@@ -157,18 +197,32 @@ def test_tree_extreme_finite_scores_have_finite_ordered_geometry(
         )
     html = render_report_html([value], comparison_digest="synthetic-cohort", metric=metric)
     tags = Tags()
-    tags.feed(html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0])
-    circles = [attrs for tag, attrs in tags.tags if tag == "circle"]
-    ys = [float(attrs["cy"] or "") for attrs in circles]
-    assert all(math.isfinite(y) and 42 <= y <= 520 for y in ys)
-    assert (ys[1] < ys[2] < ys[0]) if direction == "minimize" else (ys[0] < ys[2] < ys[1])
+    tags.feed(html)
+    # Chart dots keep the higher score at the top whatever the direction.
+    dots = [attrs for tag, attrs in tags.tags if tag == "g" and "data-evaluation" in attrs]
+    marks = [
+        attrs["d"] or ""
+        for tag, attrs in tags.tags
+        if tag == "path" and attrs.get("data-dot") == "mark"
+    ]
+    assert len(dots) == len(marks) == 3
+    ys = [float(mark.split()[2]) for mark in marks]
+    assert all(math.isfinite(y) and 0 <= y <= 400 for y in ys)
+    assert ys[0] < ys[2] < ys[1]
     for _, attrs in tags.tags:
-        for coordinate in ("cx", "cy", "x", "y", "x1", "x2", "y1", "y2"):
+        for coordinate in ("x1", "x2", "y1", "y2"):
             if coordinate in attrs:
                 assert math.isfinite(float(attrs[coordinate] or ""))
-        if "d" in attrs:
-            assert not re.search(r"nan|inf", attrs["d"] or "", re.IGNORECASE)
-    assert ">inf<" not in html and ">nan<" not in html
+        for text in (attrs.get("d"), attrs.get("style")):
+            assert not re.search(r"nan|inf", text or "", re.IGNORECASE)
+    # Leaderboard tracks stay inside the bar and the ranking follows the direction.
+    board = html.split(">Leaderboard</h2>", 1)[1].split("</section>", 1)[0]
+    widths = [float(width) for width in re.findall(r"width:([0-9.]+)%", board)]
+    assert len(widths) == 3 and all(0 <= width <= 100 for width in widths)
+    order = re.findall(r"data-select-candidate='([^']+)'", board)
+    expected = ["candidate-1", "candidate-2", "candidate-0"]
+    assert order == (expected if direction == "minimize" else expected[::-1])
+    assert ">inf<" not in html and ">nan<" not in html and "NaN" not in html
 
 
 def test_embedded_observation_keeps_its_id_and_normalizes_xml_title_lines() -> None:
@@ -181,7 +235,7 @@ def test_embedded_observation_keeps_its_id_and_normalizes_xml_title_lines() -> N
     [dot] = [
         attrs
         for tag, attrs in tags.tags
-        if tag == "circle" and attrs.get("data-observation") == observation["id"]
+        if tag == "g" and attrs.get("data-observation") == observation["id"]
     ]
     assert "Trial first\nsecond\nthird;" in (dot["aria-label"] or "")
 
@@ -202,7 +256,7 @@ def test_campaign_picker_scopes_both_views_and_all_panels() -> None:
     assert "data-run-selector" in html
     for index in ("0", "1"):
         scopes = [attrs for _, attrs in tags.tags if attrs.get("data-run") == index]
-        assert len(scopes) == 5  # About, hill climb, graph, leaderboard, activity.
+        assert len(scopes) == 5  # Overview, trials, lineage, brain and audit.
         assert all(("hidden" in attrs) == (index == "1") for attrs in scopes)
 
 
@@ -424,7 +478,7 @@ def test_hill_climb_chronology_best_and_comparable_run_isolation(direction: str)
     )
     tags = Tags()
     tags.feed(html.split("data-panel=overview", 1)[1].split("data-panel=trials", 1)[0])
-    dots = [attrs for tag, attrs in tags.tags if tag == "circle"]
+    dots = [attrs for tag, attrs in tags.tags if tag == "g" and "data-evaluation" in attrs]
     assert [dot["data-evaluation"] for dot in dots] == ["receipt-0", "receipt-1", "receipt-2"] * 2
     paths = [attrs["d"] for tag, attrs in tags.tags if attrs.get("data-series") == "best-observed"]
     assert len(paths) == 2
@@ -469,7 +523,12 @@ def test_graph_only_explicit_edges_decay_by_generation_not_order() -> None:
     assert float(recent["stroke-opacity"] or "") > float(old["stroke-opacity"] or "")
     selected = next(edge for edge in edges if edge["data-child"] == "candidate-1")
     assert selected["stroke-opacity"] == "0.95"
-    assert all(edge["marker-end"] == "url(#parent-arrow-0)" for edge in edges)
+    # Direction is the layout itself (parent left, child right): no detached arrowheads,
+    # and every connector is an orthogonal elbow drawn at a constant stroke width.
+    assert all("marker-end" not in edge for edge in edges)
+    assert all(re.fullmatch(r"M [\d.]+ [\d.]+( [HV] [\d.]+)+", edge["d"] or "") for edge in edges)
+    assert all(edge["vector-effect"] == "non-scaling-stroke" for edge in edges)
+    assert selected["stroke-width"] == "2.5"
 
 
 def test_hill_climb_discloses_untimed_nonmatching_and_empty_runs() -> None:
@@ -485,3 +544,455 @@ def test_hill_climb_discloses_untimed_nonmatching_and_empty_runs() -> None:
     html = render(value)
     assert "No eligible timed observations in the selected cohort" in html
     assert "INCOMPLETE: 0/3 receipts captured" in html
+
+
+def press_evidence() -> dict[str, Any]:
+    """Evidence with operators, per-case results, latency, diffs and search memory."""
+    value = evidence()
+    value["campaign_state"] = "completed"
+    cases = {
+        "candidate-0": {"test_a": 1.0, "test_b": 0.0, "test_c": 0.0, "test_d": 1.0},
+        "candidate-1": {"test_a": 1.0, "test_b": 1.0, "test_c": 1.0, "test_d": 1.0},
+        "candidate-2": {"test_a": 1.0, "test_b": 1.0, "test_c": 0.0, "test_d": 1.0},
+    }
+    latency = {"candidate-0": 9.978, "candidate-1": 0.9827, "candidate-2": 4.8165}
+    for observation in value["recent_evaluations"]:
+        cid = observation["data"]["candidate_id"]
+        passed = sum(cases[cid].values()) / len(cases[cid])
+        observation["data"].update(
+            status="ok",
+            summary=f"Passed {int(passed * 4)}/4 correctness tests (median {latency[cid]} ms).",
+            case_scores=cases[cid],
+            median_ms=latency[cid],
+            pass_rate=passed,
+            failing_tests=[name for name, score in cases[cid].items() if not score],
+            elapsed_seconds=0.15,
+            metrics={
+                "loss": observation["primary_metric"]["value"],
+                "elapsed_ms": latency[cid],
+                "pass_rate": passed,
+            },
+        )
+    diff = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 1\n+x = {}"
+    items = value["research"]["candidates"]["items"]
+    items[0].update(operator="seed")
+    items[1].update(operator="llm-code-diff", diff_preview=diff.format(2))
+    items[2].update(
+        operator="llm-code-crossover", diff_preview=diff.format(3), diff_omitted_chars=1234
+    )
+    value["research"]["brain"] = {
+        "scratchpad_rounds": 2,
+        "result_count": 3,
+        "scratchpad": {
+            "confirmed_insights": [
+                "Candidate candidate-1 is the current best and candidate-2 is statistically eq...",
+                "Indexed lookup is 10x faster than the baseline scan.",
+            ],
+            "working_hypotheses": ["Tag normalization dominates the remaining time."],
+            "next_directions": ["Start from candidate-1 and cache the index."],
+            "dead_ends": ["Partial fixes cap the score."],
+            "killed_hypotheses": [],
+            "pivot_directives": [],
+            "prior_kb_notes": [],
+        },
+        "program": {
+            "active_version": 0,
+            "best_version": 0,
+            "best_hit_rate": 2 / 3,
+            "history": [
+                {"version": 0, "hit_rate": 2 / 3, "rationale": "initial", "content": "# v0"},
+                {"version": 1, "hit_rate": 1 / 3, "rationale": "anchors", "content": "# v1"},
+            ],
+        },
+        "operators": [{"name": "llm-code-diff", "hits": 1, "trials": 2}],
+    }
+    return value
+
+
+def records(html: str) -> dict[str, dict[str, Any]]:
+    """Candidate registry records, in the order the drawer steps through them."""
+    found = re.findall(r"<i data-record='([^']*)' data-json='([^']*)'></i>", html)
+    return {unescape(cid): json.loads(unescape(payload)) for cid, payload in found}
+
+
+def panel(html: str, name: str) -> str:
+    """One view's markup, without the following views, the registry or the script."""
+    rest = html.split(f"data-panel={name}", 1)[1]
+    return re.split(r"<section data-panel=|<div class='op-sr-only graph-selection'", rest)[0]
+
+
+def test_press_composition_type_scale_and_colour_restraint() -> None:
+    html = render(press_evidence())
+    body = html.split("</style>", 1)[1]
+    overview = panel(html, "overview")
+    # A real display title, then an unboxed four-cell hero strip under an ink rule.
+    assert "<div class=wb-page-title>" in overview and "<h1>synthetic-run</h1>" in overview
+    hero = overview.split("<div class=wb-hero-grid>", 1)[1].split("<div class=wb-overview-grid>")[0]
+    assert hero.count("<div class=wb-stat>") + hero.count("<div class='wb-stat wb-stat-pick'>") == 4
+    assert [label for label in re.findall(r"<span class=wb-stat-label>([^<]+)</span>", hero)] == [
+        "Best loss",
+        "Trials",
+        "Elapsed",
+        "Best observed candidate",
+    ]
+    # Progress and run health are one cell: the trial fraction is printed exactly once.
+    assert hero.count("3/3") == 1 and "3 of 3 candidates scored" in hero
+    # One primary call to action in the whole report; everything else is quiet.
+    assert body.count("data-tone=primary") == 1
+    assert "data-tone=primary data-select-candidate='candidate-1'>Inspect diff →" in hero
+    # Only the leaderboard is a raised surface in the page; drawers carry the other shadow.
+    assert body.count("is-raised") == 1
+    assert "<section class='wb-panel is-raised op-ranks wb-ranks'>" in overview
+    css = overprint.WORKBENCH_STYLE
+    assert "grid-template-columns: 1.5fr 1fr 1fr 1.3fr;" in css
+    assert "--wb-display: clamp(28px, 3vw, 40px);" in css
+    assert "--wb-numeral: clamp(30px, 3vw, 44px);" in css
+    assert "font: 500 var(--wb-display)/1.05 var(--op-sans);" in css
+    assert "font: 510 var(--wb-numeral)/1 var(--op-sans);" in css
+    assert "font: 580 16px/1.3 var(--op-sans);" in css
+    assert "--wb-edge-print: color-mix(in srgb, var(--op-ink) 18%, transparent);" in css
+    assert css.count("box-shadow: 4px 4px 0 var(--wb-edge-print);") == 1
+    assert css.count("box-shadow: -7px 7px 0 var(--wb-edge-print);") == 1
+    # Four type steps only: 12px mono meta, 13px body, 16px heads, and the two display sizes.
+    sizes = {
+        float(size)
+        for declaration in re.findall(r"font(?:-size)?:\s*([^;{}]+)", css)
+        for size in re.findall(r"(?<![\w.-])(\d+(?:\.\d+)?)px", declaration)
+    }
+    assert sizes == {12.0, 13.0, 16.0}
+    assert not re.search(r"font-size=|<text\b", body)  # No scaled SVG type anywhere.
+    # Scores print in ink; the accent is left for interaction, selection and key markers.
+    leader = css.split(".leader-score {", 1)[1].split("}", 1)[0]
+    assert "color: var(--op-ink);" in leader and "--op-action" not in leader
+    numeral = css.split(".wb-stat-value {", 1)[1].split("}", 1)[0]
+    assert "color: var(--op-ink);" in numeral
+
+
+def test_progress_chart_is_native_plot_with_html_ticks_and_direct_labels() -> None:
+    value = press_evidence()
+    html = render(value)
+    overview = panel(html, "overview")
+    chart = overview.split("<figure class='op-chart wb-chart score time-plot'>", 1)[1]
+    chart = chart.split("</figure>", 1)[0]
+    assert "<div class='op-plot wb-plot'>" in chart
+    assert 'preserveAspectRatio="none"' in chart and 'viewBox="0 0 1000 400"' in chart
+    assert "--plot-height: clamp(180px, 22vw, 280px);" in overprint.WORKBENCH_STYLE
+    # Axis text is real HTML type positioned by percentage, never scaled SVG text.
+    y_ticks = re.findall(r"<span style='top:([0-9.]+)%'>([^<]+)</span>", chart)
+    assert [label for _, label in y_ticks] == ["1.5", "2", "2.5", "3", "3.5", "4", "4.5"]
+    x_ticks = re.findall(r"<span style='left:([0-9.]+)%'[^>]*>([^<]+)</span>", chart)
+    assert [label for _, label in x_ticks] == ["0:00", "2:00", "4:00", "6:00", "8:00"]
+    assert [float(at) for at, _ in x_ticks] == [0, 25, 50, 75, 100]
+    # Dots are zero-length round strokes, so they stay circular however the plot stretches.
+    tags = Tags()
+    tags.feed(chart)
+    dots = [attrs for tag, attrs in tags.tags if tag == "g" and "data-observation" in attrs]
+    assert [dot["data-detail-candidate"] for dot in dots] == [
+        "candidate-0",
+        "candidate-1",
+        "candidate-2",
+    ]
+    assert [dot["data-ink"] for dot in dots] == ["yellow", "blue", "orange"]
+    marks = [attrs for tag, attrs in tags.tags if tag == "path" and "data-dot" in attrs]
+    assert [mark["data-dot"] for mark in marks] == ["hit", "halo", "mark"] * 3
+    assert all(re.fullmatch(r"M [\d.]+ [\d.]+ h 0", mark["d"] or "") for mark in marks)
+    strokes = [attrs for tag, attrs in tags.tags if tag in {"path", "line"}]
+    assert all(stroke["vector-effect"] == "non-scaling-stroke" for stroke in strokes)
+    assert "stroke-width: 24; pointer-events: stroke;" in overprint.WORKBENCH_STYLE
+    # Direct labels and a key in the head replace a legend the reader has to decode.
+    assert "data-label=best" in chart and ">best 2</span>" in chart
+    assert "data-label=baseline" in chart and ">baseline 4</span>" in chart
+    key = overview.split("<div class='chart-key wb-chart-key'>", 1)[1].split("</div>", 1)[0]
+    assert "<span data-key=best>Best observed</span><span data-key=baseline>Baseline</span>" in key
+    assert "data-key=selection" not in key
+
+
+def selection(score: float | None, hour: int, sequence: int) -> dict[str, Any]:
+    return {
+        "comparison_digest": "synthetic-cohort",
+        "trial_id": f"trial-{sequence}",
+        "recorded_at": f"2026-01-01T0{hour}:30:00.000Z",
+        "event_sequence": sequence,
+        "score": score,
+        "replicates": 1,
+    }
+
+
+def test_selection_trace_is_drawn_only_when_it_diverges_from_best_observed() -> None:
+    value = press_evidence()
+    # Selections that trail the receipts they select are the same evidence, drawn once.
+    value["selection_history"] = [selection(4.0, 2, 10), selection(2.0, 3, 11)]
+    html = render(value)
+    assert 'data-series="recorded-selection"' not in html
+    assert "<span data-key=selection>" not in html
+    assert "no separate selection trace is drawn" in html
+    # A selection that scored something the best-observed line never reached is a second series.
+    value["selection_history"] = [selection(4.0, 2, 10), selection(3.0, 3, 11)]
+    html = render(value)
+    assert html.count('data-series="recorded-selection"') == 1
+    assert "<span data-key=selection>Recorded selection</span>" in html
+    assert "Dotted line: recorded selection score at each selection event." in html
+    # So is a selection whose score was not recorded.
+    value["selection_history"] = [selection(4.0, 2, 10), selection(None, 3, 11)]
+    assert 'data-series="recorded-selection"' in render(value)
+
+
+def test_leaderboard_is_ranked_with_zero_based_tracks_and_real_test_strips() -> None:
+    html = render(press_evidence())
+    board = html.split(">Leaderboard</h2>", 1)[1].split("</section>", 1)[0]
+    rows = board.split("<li class='wb-rank-row")[1:]
+    assert len(rows) == 3
+    # Clean 1..n rank numerals in score order, with one badge on the leader.
+    assert re.findall(r"<span class=wb-rank-num>([^<]+)</span>", board) == ["1", "2", "3"]
+    assert re.findall(r"data-select-candidate='([^']+)'", board) == [
+        "candidate-1",
+        "candidate-2",
+        "candidate-0",
+    ]
+    assert board.count("op-badge wb-winner") == 1 and "wb-winner'>best</span>" in rows[0]
+    assert "★" not in html
+    # Tracks start at zero, so bar length is the real score against the baseline tick.
+    assert re.findall(r"<b style='margin-left:([0-9.]+)%;width:([0-9.]+)%'>", board) == [
+        ("0.00", "50.00"),
+        ("0.00", "75.00"),
+        ("0.00", "100.00"),
+    ]
+    assert board.count("<i style='left:100.00%' title='baseline 4'></i>") == 3
+    # One square per evaluator case, filled for a pass and hollow for a failure.
+    strips = [re.findall(r"<i data-pass=(true|false)></i>", row) for row in rows]
+    assert strips == [
+        ["true", "true", "true", "true"],
+        ["true", "true", "false", "true"],
+        ["true", "false", "false", "true"],
+    ]
+    assert "3/4 tests passed; failing: test_c" in rows[1]
+    # Median latency, the gap to the leader and the elapsed offset sit in one mono line.
+    assert "<small>0.98 ms · best · t+2:00:00</small>" in rows[0]
+    assert "<small>4.82 ms · +1 vs best · t+3:00:00</small>" in rows[1]
+    assert "<small>9.98 ms · +2 vs best · t+1:00:00</small>" in rows[2]
+    assert "<strong><span class='leader-score number'>2</span></strong>" in rows[0]
+    # Operator spot inks are the same square in every view of the report.
+    assert _operator_inks(["seed", "llm-code-diff", "llm-code-crossover"]) == {
+        "llm-code-crossover": "orange",
+        "llm-code-diff": "blue",
+        "seed": "yellow",
+    }
+    assert _operator_inks(["zeta", "alpha"]) == _operator_inks(["alpha", "zeta"])
+    assert len(set(_operator_inks([f"operator-{index}" for index in range(5)]).values())) == 5
+    for cid, ink in (("candidate-1", "blue"), ("candidate-2", "orange"), ("candidate-0", "yellow")):
+        row = next(row for row in rows if f"data-select-candidate='{cid}'" in row)
+        assert f"<i class=wb-ink data-ink={ink} " in row
+        lineage = panel(html, "lineage")
+        node = lineage.split(f"data-candidate='{cid}'", 1)[1].split("</button>", 1)[0]
+        assert f"<span class=wb-ink data-ink={ink}></span>" in node
+        assert records(html)[cid]["ink"] == ink
+    brain = panel(html, "brain")
+    assert "<i class=wb-ink data-ink=blue></i><span class=wb-op-name>llm-code-diff</span>" in brain
+
+
+def test_candidate_drawer_records_navigation_and_parent_links() -> None:
+    html = render(press_evidence())
+    registry = records(html)
+    # Records are held in leaderboard order: that is the order J and K step through.
+    assert list(registry) == ["candidate-1", "candidate-2", "candidate-0"]
+    best = registry["candidate-1"]
+    assert best["title"] == "candidate-1 · 2 · -2 vs parent"
+    assert best["id"] == "candidate-1" and best["primary"] == "candidate-0"
+    assert best["parents"] == [{"id": "candidate-0", "short": "candidate-0"}]
+    assert registry["candidate-0"]["title"] == "candidate-0 · 4"
+    assert "root" in registry["candidate-0"]["chips"]
+    assert "parent not captured" not in registry["candidate-2"]["chips"]
+    # Humanized labels, one number format, and a signed change against the parent.
+    assert [(row["label"], row["text"], row["delta"], row["tone"]) for row in best["metrics"]] == [
+        ("Loss", "2 ratio", "-2 vs parent", "good"),
+        ("Median latency", "0.98 ms", "-90.2% vs parent", "good"),
+        ("Pass rate", "100% (4/4)", "+50.0 pts vs parent", "good"),
+    ]
+    worse = registry["candidate-2"]["metrics"]
+    assert worse[0]["delta"] == "-1 vs parent" and worse[1]["delta"] == "-51.7% vs parent"
+    assert best["tests"] == {
+        "passed": 4,
+        "total": 4,
+        "cases": [["test_a", True], ["test_b", True], ["test_c", True], ["test_d", True]],
+    }
+    assert best["diff"].startswith("--- a/app.py") and best["omitted"] == ""
+    assert "1,234 more characters" in registry["candidate-2"]["omitted"]
+    assert registry["candidate-0"]["nodiff"] == "No diff recorded: candidate-0 is a root candidate."
+    # Each diff is embedded once, in the registry, not once per row, dot and node.
+    # The registry record, the overview preview and the default compare pane.
+    assert html.count("+x = 2") == 3
+    drawer = html.split("id=candidate-drawer", 1)[1].split("</dialog>", 1)[0]
+    for hook in (
+        "data-drawer-title",
+        "data-drawer-id",
+        "data-copy-id",
+        "data-drawer-prev",
+        "data-drawer-next",
+        "data-drawer-pos",
+        "data-drawer-chips",
+        "data-drawer-kvs",
+        "data-drawer-tests",
+        "class='wb-diff is-drawer' data-drawer-diff",
+    ):
+        assert hook in drawer
+    css = overprint.WORKBENCH_STYLE
+    assert "width: min(94vw, 36rem);" in css
+    drawer_diff = css.split(".wb-drawer-body > .wb-diff.is-drawer {", 1)[1].split("}", 1)[0]
+    assert "flex: 1 1 12rem;" in drawer_diff and "max-height: none;" in drawer_diff
+    chip = css.split(".op .wb-chip {", 1)[1].split("}", 1)[0]
+    assert "border: 1px solid var(--op-rule);" in chip and "currentColor" not in chip
+    # J / K step through the registry, parent chips reopen the drawer on the parent.
+    assert "if (key !== 'j' && key !== 'k') return;" in _SCRIPT
+    assert "stepCandidate(key === 'j' ? 1 : -1);" in _SCRIPT
+    assert "event.target.closest('input, select, textarea')" in _SCRIPT
+    assert "chip.dataset.selectCandidate = parentRef.id;" in _SCRIPT
+
+
+def test_trials_view_compares_side_by_side_and_lists_every_candidate() -> None:
+    value = press_evidence()
+    value["research"]["candidates"]["items"].append(
+        {"id": "pending", "state": "proposed", "parent_ids": ["candidate-1"]}
+    )
+    html = render(value)
+    trials = panel(html, "trials")
+    # A ruled three-cell strip gives the direction of each change, toned by what is better.
+    strip = trials.split("data-compare-strip>", 1)[1].split("<div class=wb-compare-panes>")[0]
+    cells = re.findall(
+        r"<span class=wb-stat-label>([^<]+)</span>"
+        r"<strong class=wb-delta-value data-tone=(\w+)>([^<]+)</strong>"
+        r"<span class=wb-delta-detail>([^<]+)</span>",
+        strip,
+    )
+    assert cells == [
+        ("Loss", "good", "-50.0%", "4 ratio → 2 ratio"),
+        ("Median latency", "good", "-90.2%", "9.98 ms → 0.98 ms"),
+        ("Pass rate", "good", "+50.0 pts", "50% (2/4) → 100% (4/4)"),
+    ]
+    # A and B sit side by side; a root candidate says it has no diff instead of leaving a void.
+    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in overprint.WORKBENCH_STYLE
+    assert "data-compare-label-a>A · candidate-0 · 4</div>" in trials
+    assert "data-compare-label-b>B · candidate-1 · 2</div>" in trials
+    pane_a = trials.split("data-compare-diff-a>", 1)[1].split("</pre>", 1)[0]
+    assert "No diff recorded: candidate-0 is a root candidate." in pane_a
+    assert "+x = 2" in trials.split("data-compare-diff-b>", 1)[1].split("</pre>", 1)[0]
+    # One fixed table, Title Case heads, a quiet chevron, and unscored candidates kept in view.
+    heads = re.findall(r"<th[^>]*>([^<]*)</th>", trials)
+    assert heads == [
+        "#",
+        "Candidate",
+        "Tests",
+        "Median ms",
+        "Loss",
+        "Delta vs best",
+        "Operator",
+        "t+",
+        "",
+    ]
+    rows = trials.split("<tbody>", 1)[1].split("</tbody>", 1)[0].split("<tr ")[1:]
+    assert [re.search(r"data-select-candidate='([^']+)'", row)[1] for row in rows] == [  # type: ignore[index]
+        "candidate-1",
+        "candidate-2",
+        "candidate-0",
+        "pending",
+    ]
+    assert "<td class=op-number>best</td>" in rows[0] and "<td class=op-number>+1</td>" in rows[1]
+    assert "data-unscored=true" in rows[3] and "<strong>proposed</strong>" in rows[3]
+    assert all("<td class=wb-chevron aria-hidden=true>›</td>" in row for row in rows)
+    assert ">Inspect</button>" not in trials and "op-key" not in trials
+    table = overprint.WORKBENCH_STYLE.split(".op .wb-trials-table :is(th, td) {", 1)[1]
+    assert "height: 36px;" in table.split("}", 1)[0]
+    assert "table-layout: fixed;" in overprint.WORKBENCH_STYLE
+    assert "1 captured candidate has no eligible score and no rank." in html
+
+
+def test_brain_view_is_ruled_readable_and_links_candidates() -> None:
+    html = render(press_evidence())
+    brain = panel(html, "brain")
+    # The scratchpad leads on the left; program history, dead ends and operators sit beside it.
+    assert brain.index("Research scratchpad") < brain.index("Evolved program.md")
+    assert brain.index("Evolved program.md") < brain.index("Dead ends, kills &amp; pivots")
+    assert brain.index("Dead ends, kills &amp; pivots") < brain.index("Operator hit rates")
+    css = overprint.WORKBENCH_STYLE
+    assert "grid-template-columns: 1.5fr minmax(320px, 1fr);" in css
+    item = css.split(".wb-brain-item {", 1)[1].split("}", 1)[0]
+    assert "grid-template-columns: 8px minmax(0, 68ch);" in item
+    assert "border-top: var(--wb-hairline);" in item and "background: none;" in item
+    kicker = css.split(".wb-section-kicker {", 1)[1].split("}", 1)[0]
+    assert "font: 600 13px/1.4 var(--op-sans);" in kicker and "color: var(--op-ink);" in kicker
+    # Candidate IDs in prose open the candidate drawer; ordinary words are left alone.
+    assert (
+        "Start from <button type=button class=wb-cid data-select-candidate='candidate-1' "
+        "title='Open candidate candidate-1'>candidate-1</button> and cache the index." in brain
+    )
+    assert "data-select-candidate='baseline'" not in brain
+    # A note clipped upstream ends on a whole word and says so, never mid-word.
+    assert "statistically eq" not in brain and "..." not in brain
+    assert "is statistically <span class=wb-clipped" in brain and "… clipped at capture" in brain
+    assert "Indexed lookup is 10x faster than the baseline scan.</p>" in brain
+    # The program tab opens on the version the search is running, with one hit-rate format.
+    buttons = re.findall(r"data-prog-ver='(\d)' aria-pressed='(true|false)'[^>]*>([^<]+)<", brain)
+    assert buttons == [("0", "true", "v0 · 67% · active · best"), ("1", "false", "v1 · 33%")]
+    assert "active v0 · best v0 at 67% hit rate" in brain
+    assert "<pre class=op-log data-prog-content># v0</pre>" in brain
+    assert "<span class=number>1/2</span><strong class=number>50%</strong>" in brain
+
+
+def test_mobile_layout_header_menu_and_dock_rule() -> None:
+    html = render(press_evidence())
+    css = overprint.WORKBENCH_STYLE
+    mobile = css.split("@media (max-width: 760px) {", 1)[1]
+    # Secondary actions fold into one overflow menu so the header stays a single row.
+    header = html.split("<header class='op-shell-bar wb-header'>", 1)[1].split("</header>", 1)[0]
+    assert "<details class=wb-more open><summary class=op-button" in header
+    assert header.index("<details class=wb-more") < header.index(overprint.THEME_CONTROL)
+    assert header.index(overprint.THEME_CONTROL) < header.index("data-open-audit>Audit</button>")
+    assert ".op .wb-more > summary { display: inline-flex; }" in mobile
+    assert "const narrow = matchMedia('(max-width: 760px)');" in overprint.SCRIPT
+    assert "menu.open = !narrow.matches;" in overprint.SCRIPT
+    # Press 2x2 hero, then leaderboard, chart and diff in that order.
+    assert ".wb-hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }" in mobile
+    assert '.wb-overview-grid { grid-template-areas: "ranks" "chart" "diff"; }' in mobile
+    assert 'grid-template-areas: "chart ranks" "diff ranks";' in css
+    # The active dock tab is a crisp top rule, not a filled or outlined box.
+    current = mobile.split(".op .wb-dock button[aria-current] {", 1)[1].split("}", 1)[0]
+    assert "border-top: 2px solid var(--op-action);" in current
+    assert "background: none;" in current and "border-color: transparent;" in current
+    dock = html.split("<nav class='op-dock wb-dock'", 1)[1].split("</nav>", 1)[0]
+    assert re.findall(r"data-dock-tab=(\w+)", dock) == ["overview", "trials", "lineage", "brain"]
+
+
+def test_report_script_keeps_its_security_invariants() -> None:
+    html = render(press_evidence())
+    for forbidden in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "fetch(",
+        "localStorage",
+        "sessionStorage",
+        "document.cookie",
+        "XMLHttpRequest",
+    ):
+        assert forbidden not in html
+    tags = Tags()
+    tags.feed(html)
+    assert sum(tag == "script" for tag, _ in tags.tags) == 1
+    assert tags.scripts[0] == _SCRIPT
+    expected = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
+    assert f"script-src 'sha256-{expected}'" in html
+    # Captured text reaches the page only as escaped attributes and text nodes.
+    attack = "</script><img src=x onerror=alert(1)>"
+    value = press_evidence()
+    value["research"]["candidates"]["items"][1]["diff_preview"] = attack
+    value["research"]["candidates"]["items"][1]["operator"] = attack
+    value["recent_evaluations"][1]["data"]["summary"] = attack
+    value["research"]["brain"]["scratchpad"]["confirmed_insights"] = [attack]
+    tags = Tags()
+    hostile = render(value)
+    tags.feed(hostile)
+    assert sum(tag == "script" for tag, _ in tags.tags) == 1
+    assert not any(tag in {"img", "iframe", "link", "object"} for tag, _ in tags.tags)
+    assert not any(key.startswith("on") for _, attrs in tags.tags for key in attrs)
+    assert records(hostile)["candidate-1"]["diff"] == attack

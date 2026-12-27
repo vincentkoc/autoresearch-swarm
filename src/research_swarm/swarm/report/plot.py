@@ -522,6 +522,268 @@ def _draw_time_chart(
         )
 
 
+def format_number(value: float) -> str:
+    """Four significant digits for ordinary magnitudes, without padding zeros."""
+    if not math.isfinite(value):
+        return "—"
+    if value == 0:
+        return "0"
+    magnitude = abs(value)
+    if 1e-4 <= magnitude < 1e6:
+        decimals = max(0, 3 - math.floor(math.log10(magnitude)))
+        text = f"{value:.{decimals}f}"
+        return text.rstrip("0").rstrip(".") if "." in text else text
+    return f"{value:.4g}"
+
+
+def format_clock(seconds: float) -> str:
+    """Elapsed time as m:ss, or h:mm:ss from one hour."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "0:00"
+    whole = round(seconds)
+    if whole < 3600:
+        return f"{whole // 60}:{whole % 60:02d}"
+    return f"{whole // 3600}:{whole % 3600 // 60:02d}:{whole % 60:02d}"
+
+
+def elapsed_ticks(xmax_hours: float) -> tuple[tuple[tuple[str, float], ...], str]:
+    """Clean elapsed-time ticks as (label, fraction of the axis) plus the unit caption.
+
+    The axis always spans exactly the plotted time; ticks land on round clock
+    values inside it, so no slack is drawn past the captured evidence.
+    """
+    seconds = xmax_hours * 3600.0
+    if not math.isfinite(seconds) or seconds <= 0:
+        return (("0:00", 0.0),), "m:ss"
+    if seconds < 120.0:
+        unit, caption = 1.0, "m:ss"
+    elif seconds < 7200.0:
+        unit, caption = 60.0, "m:ss"
+    else:
+        unit, caption = 3600.0, "h:mm"
+    span = seconds / unit
+    _, _, raw_ticks = nice_axis_bounds(0.0, span, 1.0, target_ticks=4)
+    ticks: list[tuple[str, float]] = []
+    for raw in raw_ticks:
+        if raw < -1e-9 or raw > span * (1 + 1e-9):
+            continue
+        at = max(0.0, raw) * unit
+        if caption == "h:mm":
+            minutes = round(at / 60.0)
+            label = f"{minutes // 60}:{minutes % 60:02d}"
+        elif at != round(at):
+            label = f"{at:.3g}s"
+        else:
+            label = format_clock(at)
+        if not ticks or ticks[-1][0] != label:
+            ticks.append((label, min(1.0, at / seconds)))
+    return tuple(ticks) or (("0:00", 0.0),), caption
+
+
+def selection_diverges(run: PlotRun, metric: MetricDefinition) -> bool:
+    """Whether the recorded selections tell a different story from the best observed.
+
+    Selection events trail the receipts they select, so a selection that scored a
+    value the running best had already reached is the same evidence drawn late.
+    The trace is a second series only when a selection has an unknown score, scored
+    something that was never the best observed by then, or ends on a different
+    value from the final best observed.
+    """
+    if not run.selections:
+        return False
+    scale = max((abs(point.value) for point in run.points), default=1.0) or 1.0
+
+    def same(left: float, right: float) -> bool:
+        return abs(left / scale - right / scale) <= 1e-9
+
+    steps: list[tuple[float, float]] = []  # (hours, running best) at each receipt
+    best: float | None = None
+    for point in run.points:
+        if best is None:
+            best = point.value
+        elif metric.direction == "minimize":
+            best = min(best, point.value)
+        else:
+            best = max(best, point.value)
+        steps.append((point.hours, best))
+    for hours, score, _ in run.selections:
+        if score is None:
+            return True
+        reached = [value for at, value in steps if at <= hours]
+        if not any(same(score, value) for value in reached):
+            return True
+    final = run.selections[-1][1]
+    return best is None or final is None or not same(final, best)
+
+
+PLOT_WIDTH = 1000.0
+PLOT_HEIGHT = 400.0
+
+
+@dataclass(frozen=True)
+class TimePlot:
+    """A stretchable plot body with its axis text kept out of the SVG.
+
+    The SVG fills its box with ``preserveAspectRatio="none"``; every stroke is
+    non-scaling. Tick and series labels are returned as percentages so the caller
+    can set them in real HTML type instead of scaled SVG text.
+    """
+
+    svg: Element
+    y_ticks: tuple[tuple[str, float], ...]  # (label, percent from top)
+    x_ticks: tuple[tuple[str, float], ...]  # (label, percent from left)
+    x_caption: str
+    best: tuple[float, float] | None  # (final best observed, percent from top)
+    baseline: tuple[float, float] | None  # (baseline value, percent from top)
+    selection_drawn: bool
+    plotted: int
+
+
+def build_time_plot(
+    run: PlotRun, metric: MetricDefinition, *, crop_idle_tail: bool = False
+) -> TimePlot:
+    """Project one run onto a text-free SVG for the native Overprint plot layout."""
+    points = run.points
+    last_obs = max((point.hours for point in points), default=0.0)
+    tail = run.capture_hours
+    if (
+        tail is not None
+        and crop_idle_tail
+        and last_obs > 0
+        and tail > max(last_obs * 4.0, last_obs + 0.5)
+    ):
+        tail = last_obs * 1.05
+    xmax = max(last_obs, tail or 0.0) or 1.0
+    draw_selection = bool(run.selections) and selection_diverges(run, metric)
+    scores = [point.value for point in points]
+    if draw_selection:
+        scores += [value for _, value, _ in run.selections if value is not None]
+    # Normalize before subtraction to avoid overflow for finite extreme floats.
+    scale = max(map(abs, scores), default=1.0) or 1.0
+    values = [value / scale for value in scores]
+    low, high = min(values, default=0.0), max(values, default=1.0)
+    padding = (high - low) * 0.08 or 0.08
+    low, high, y_ticks_norm = nice_axis_bounds(low - padding, high + padding, scale, target_ticks=5)
+
+    def x(hours: float) -> float:
+        return hours / xmax * PLOT_WIDTH
+
+    def y(value: float) -> float:
+        return (high - value / scale) / (high - low) * PLOT_HEIGHT
+
+    svg = Element(
+        "svg",
+        {
+            "xmlns": "http://www.w3.org/2000/svg",
+            "viewBox": f"0 0 {PLOT_WIDTH:g} {PLOT_HEIGHT:g}",
+            "preserveAspectRatio": "none",
+            "role": "img",
+            "aria-label": "Trial scores and best observed over elapsed time",
+        },
+    )
+    y_ticks: list[tuple[str, float]] = []
+    for tick_norm in y_ticks_norm:
+        py = (high - tick_norm) / (high - low) * PLOT_HEIGHT
+        tick_val = tick_norm * scale
+        _element(
+            svg,
+            "line",
+            x1=0,
+            x2=f"{PLOT_WIDTH:g}",
+            y1=f"{py:.3f}",
+            y2=f"{py:.3f}",
+            data_grid="y",
+            vector_effect="non-scaling-stroke",
+        )
+        if math.isfinite(tick_val):
+            y_ticks.append((f"{tick_val:.4g}", py / PLOT_HEIGHT * 100.0))
+    x_ticks_raw, x_caption = elapsed_ticks(xmax)
+    x_ticks = tuple((label, fraction * 100.0) for label, fraction in x_ticks_raw)
+    series = _element(svg, "g", data_campaign=run.campaign_id)
+    baseline: tuple[float, float] | None = None
+    if run.baseline:
+        py = y(run.baseline.value)
+        _element(
+            series,
+            "line",
+            x1=0,
+            x2=f"{PLOT_WIDTH:g}",
+            y1=f"{py:.3f}",
+            y2=f"{py:.3f}",
+            stroke_dasharray="6 5",
+            data_series="baseline",
+            vector_effect="non-scaling-stroke",
+        )
+        baseline = (run.baseline.value, py / PLOT_HEIGHT * 100.0)
+    if draw_selection:
+        commands = []
+        measured = False
+        for hours, score, _ in run.selections:
+            if measured:
+                commands.append(f"H {x(hours):.3f}")
+                if score is not None:
+                    commands.append(f"V {y(score):.3f}")
+            elif score is not None:
+                commands.append(f"M {x(hours):.3f} {y(score):.3f}")
+            measured = score is not None
+        if measured and tail is not None:
+            commands.append(f"H {x(tail):.3f}")
+        selected_line = _element(
+            series,
+            "path",
+            d=" ".join(commands),
+            fill="none",
+            stroke_dasharray="2 4",
+            data_series="recorded-selection",
+            vector_effect="non-scaling-stroke",
+        )
+        _element(selected_line, "title").text = "Recorded selection scores at selection time"
+    best: tuple[float, float] | None = None
+    if points:
+        running = points[0].value
+        path = f"M {x(points[0].hours):.3f} {y(running):.3f}"
+        for point in points[1:]:
+            improved = (
+                min(running, point.value)
+                if metric.direction == "minimize"
+                else max(running, point.value)
+            )
+            path += f" H {x(point.hours):.3f} V {y(improved):.3f}"
+            running = improved
+        if tail is not None:
+            path += f" H {x(tail):.3f}"
+        _element(
+            series,
+            "path",
+            d=path,
+            fill="none",
+            data_series="best-observed",
+            vector_effect="non-scaling-stroke",
+        )
+        best = (running, y(running) / PLOT_HEIGHT * 100.0)
+    for point in points:
+        # A zero-length round-capped stroke stays a true circle however the box stretches.
+        mark = f"M {x(point.hours):.3f} {y(point.value):.3f} h 0"
+        dot = _element(series, "g", data_evaluation=point.evaluation_id)
+        _element(dot, "title").text = _clean(
+            f"Trial {point.trial_id}; candidate {point.candidate_id}; seed {point.seed}\n"
+            f"Evaluation {point.evaluation_id}; committed {point.recorded_at}\n"
+            f"{point.hours:.6g} h; {metric.name}={point.value:.8g} {metric.unit}"
+        )
+        for layer in ("hit", "halo", "mark"):
+            _element(dot, "path", d=mark, data_dot=layer, vector_effect="non-scaling-stroke")
+    return TimePlot(
+        svg=svg,
+        y_ticks=tuple(y_ticks),
+        x_ticks=x_ticks,
+        x_caption=x_caption,
+        best=best,
+        baseline=baseline,
+        selection_drawn=draw_selection,
+        plotted=len(points),
+    )
+
+
 def _validate_labels(labels: Sequence[str] | None, run_count: int) -> None:
     if labels is not None and (
         len(labels) != run_count or any(not label.strip() for label in labels)

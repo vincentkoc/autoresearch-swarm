@@ -403,17 +403,19 @@ def campaign_shell() -> str:
     report_digest = base64.b64encode(hashlib.sha256(REPORT_SCRIPT.encode()).digest()).decode()
     shell_css = (
         overprint.STYLE + overprint.WORKBENCH_STYLE + "html,body{height:100%;overflow:hidden}"
-        "#status,#login-status,#submit-status{font:11px var(--op-mono);color:var(--op-muted)}"
+        "#status,#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
+        "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+        ".wb-brand select{width:auto;max-width:220px}"
         "#auto-wrap{display:inline-flex;align-items:center;gap:6px;cursor:pointer;"
-        "font:11px var(--op-mono);white-space:nowrap;padding:3px 8px;"
-        "border:1px solid var(--op-rule);background:var(--op-well)}"
-        "#auto-wrap input{width:14px;height:14px;margin:0}"
+        "font:12px var(--op-mono);white-space:nowrap;color:var(--op-muted)}"
+        "#auto-wrap input{width:14px;height:14px;margin:0;accent-color:var(--op-ink)}"
         "#submit-form{display:grid;gap:12px}"
         "#submit-form textarea{font-family:var(--op-mono);resize:vertical}"
         "@media(max-width:760px){"
-        ".wb-shell-frame{padding-bottom:54px}"
+        # The shell dock sits in the page flow so it never covers the report frame.
+        ".op #shell-dock{position:static;flex:none}"
         "#status{display:none}"
-        "#refresh,#disconnect{padding:3px 7px;font-size:11px}"
+        ".wb-brand select{max-width:132px}"
         "}"
     )
     return (
@@ -453,15 +455,18 @@ def campaign_shell() -> str:
         "aria-selected=false tabindex=-1>Brain</button>"
         "</div>"
         "<div class=wb-header-actions>"
-        "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox> Auto-refresh (3s)</label>"
-        "<button type=button id=submit-open class=op-button data-tone=primary hidden>"
-        "+ Submit</button>"
-        "<button type=button id=refresh class=op-button>Refresh</button>"
-        + overprint.THEME_CONTROL
-        + "<button type=button id=audit-open class=op-button data-tone=quiet>Audit</button>"
-        "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
-        "Disconnect</button>"
-        "</div></header>"
+        # Submit is an ordinary action here: the one primary button belongs to the report.
+        "<button type=button id=submit-open class=op-button hidden>Submit</button>"
+        + overprint.more_menu(
+            "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox> "
+            "Auto-refresh (3s)</label>"
+            "<button type=button id=refresh class=op-button data-tone=quiet>Refresh</button>"
+            + overprint.THEME_CONTROL
+            + "<button type=button id=audit-open class=op-button data-tone=quiet>Audit</button>"
+            "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
+            "Disconnect</button>"
+        )
+        + "</div></header>"
         "<iframe class=wb-shell-frame title='Campaign view' "
         "sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' hidden></iframe>"
         "<nav class='op-dock wb-dock' id=shell-dock aria-label='Views' hidden>"
@@ -471,7 +476,7 @@ def campaign_shell() -> str:
         "<button type=button data-shell-dock=brain>Brain</button>"
         "</nav>"
         "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog>"
-        "<div class=wb-drawer-head><h2>Submit candidate</h2>"
+        "<div class=wb-drawer-head><div class=wb-drawer-heading><h2>Submit candidate</h2></div>"
         "<button type=button id=submit-close class=op-button data-tone=quiet>Close</button></div>"
         "<div class=wb-drawer-body>"
         "<form id=submit-form>"

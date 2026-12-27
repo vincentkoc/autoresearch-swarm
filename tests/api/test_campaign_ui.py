@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 
 from research_swarm.api.campaign import campaign_app
 from research_swarm.api.campaign_ui import _SCRIPT, REPORT_SCRIPT, campaign_shell
-from research_swarm.swarm.report import CampaignReader
+from research_swarm.swarm.interfaces import Candidate, Result, Trial
+from research_swarm.swarm.report import CampaignReader, overprint
 from research_swarm.swarm.store import SQLiteStore
 from tests.swarm.test_store import spec
 
@@ -78,6 +79,37 @@ def test_campaign_shell_csp_controls_and_xss_invariants() -> None:
     assert "/snapshot" in _SCRIPT and "/trials" in _SCRIPT
     assert "Read-only capture" in _SCRIPT
 
+    # One header row: Submit beside a single overflow menu holding every secondary action.
+    header = html.split("id=shell-bar hidden>", 1)[1].split("</header>", 1)[0]
+    actions = header.split("<div class=wb-header-actions>", 1)[1]
+    assert actions.startswith(
+        "<button type=button id=submit-open class=op-button hidden>Submit</button>"
+        "<details class=wb-more open>"
+    )
+    menu = actions.split("<div class=wb-more-menu>", 1)[1].split("</div></details>", 1)[0]
+    order = [
+        menu.index(hook)
+        for hook in (
+            "id=auto-refresh",
+            "id=refresh",
+            overprint.THEME_CONTROL,
+            "id=audit-open",
+            "id=disconnect",
+        )
+    ]
+    assert order == sorted(order)
+    # The report owns the one primary action; the shell bar itself has none.
+    assert "data-tone=primary" not in header
+    # Connect, and Submit candidate inside its own dialog.
+    assert html.split("</style>", 1)[1].count("data-tone=primary") == 2
+    # The shell adds only 12px mono meta type and keeps its dock in the page flow on phones.
+    shell_css = html.split(overprint.WORKBENCH_STYLE, 1)[1].split("</style>", 1)[0]
+    assert set(re.findall(r"(\d+)px var\(--op-mono\)", shell_css)) == {"12"}
+    assert ".op #shell-dock{position:static;flex:none}" in shell_css
+    assert "accent-color:var(--op-ink)" in shell_css
+    dock = html.split("id=shell-dock", 1)[1].split("</nav>", 1)[0]
+    assert re.findall(r"data-shell-dock=(\w+)", dock) == ["overview", "trials", "lineage", "brain"]
+
     # Submit candidate slide-over dialog is closed by default and posts JSON.
     assert "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog>" in html
     assert "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog open" not in html
@@ -134,3 +166,81 @@ def test_campaign_ui_submit_candidate_and_polling_endpoints(tmp_path: Path) -> N
         view = http.get("/v1/campaigns/live%2Fcamp/view")
         assert view.status_code == 200
         assert "<script>alert(1)</script>" not in view.text
+
+
+def test_view_shows_real_per_case_results_latency_and_pass_rate(tmp_path: Path) -> None:
+    path = tmp_path / "cases.sqlite"
+    queue = SQLiteStore(path)
+    queue.create_campaign(spec(campaign_id="cases", metric="score", direction="maximize"))
+    cases = {"test_a": 1.0, "test_b": 0.0, "test_c": 1.0, "<b>case</b>": "not a score"}
+    runs = (
+        # The evaluator names its timing a median, so the report may call it one.
+        (
+            "seed",
+            (),
+            0.5,
+            9.978,
+            "Passed 2/3 correctness tests; failing: test_b (median 9.978 ms).",
+        ),
+        # A bare elapsed time with no such statement stays an ordinary metric.
+        ("child", ("seed",), 4.9, 0.9827, "Passed 2/3 correctness tests; failing: test_b."),
+    )
+    for index, (cid, parents, score, elapsed, summary) in enumerate(runs):
+        candidate = Candidate(
+            candidate_id=cid,
+            parents=parents,
+            operator="seed" if not parents else "llm-code-diff",
+            diff=None if not parents else "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x\n+y\n",
+        )
+        queue.submit(
+            Trial(
+                trial_id=f"cases-{index}",
+                campaign_id="cases",
+                candidate=candidate,
+                seed=0,
+                fidelity=1.0,
+            )
+        )
+        attempt = queue.claim("cases", "worker")
+        assert attempt and queue.report(
+            Result(
+                attempt=attempt,
+                status="ok",
+                metrics={"score": score, "pass_rate": 2 / 3, "elapsed_ms": elapsed},
+                feedback={
+                    "case_scores": cases,
+                    "elapsed_ms": elapsed,
+                    "failing_tests": ["test_b"],
+                    "summary": summary,
+                },
+            )
+        )
+    reader = CampaignReader(path)
+    by_candidate = {
+        item["data"]["candidate_id"]: item["data"]
+        for item in reader.snapshot("cases")["recent_evaluations"]
+    }
+    # Bounded, finite per-case scores in the evaluator's order; nothing is inferred.
+    assert by_candidate["seed"]["case_scores"] == {"test_a": 1.0, "test_b": 0.0, "test_c": 1.0}
+    assert by_candidate["seed"]["median_ms"] == 9.978
+    assert by_candidate["seed"]["pass_rate"] == 2 / 3
+    assert "median_ms" not in by_candidate["child"]
+    assert by_candidate["child"]["metrics"]["elapsed_ms"] == 0.9827
+
+    with TestClient(campaign_app(reader, "reader")) as http:
+        http.headers["Authorization"] = "Bearer reader"
+        view = http.get("/v1/campaigns/cases/view", params={"comparison_digest": "campaign:cases"})
+    assert view.status_code == 200
+    board = view.text.split(">Leaderboard</h2>", 1)[1].split("</section>", 1)[0]
+    rows = board.split("<li class='wb-rank-row")[1:]
+    assert [re.search(r"data-select-candidate='([^']+)'", row)[1] for row in rows] == [  # type: ignore[index]
+        "child",
+        "seed",
+    ]
+    for row in rows:
+        assert re.findall(r"<i data-pass=(true|false)></i>", row) == ["true", "false", "true"]
+        assert "2/3 tests passed; failing: test_b" in row
+    # Median latency is printed only where the evaluator reported one.
+    assert "<small>9.98 ms · -4.4 vs best · t+" in rows[1]
+    assert " ms" not in rows[0].split("<small>", 1)[1]
+    assert "<b>case</b>" not in view.text
