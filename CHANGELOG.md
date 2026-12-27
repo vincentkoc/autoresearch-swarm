@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Default campaign LLM arms to seed-only blind context, with explicit per-model/operator
+  own/shared-history opt-ins, bounded lineage-citation retrieval, generic novelty
+  rejections and coordinator-only overlap leases. `SwarmLoop` synchronizes verifier
+  exclusions before replay and each ask, and discards static-rejected or unsubmitted
+  proposals promptly. Shared meta-memory remains available through explicit opt-out.
+  See [blind coordination](docs/blind-coordination.md).
 - Index in-memory population eligibility by fidelity/family, cache exact replicate
   measurements, and expose fixed-length archive views without copying history.
   Lazy exact ranking and bounded stale heaps accelerate top-parent queries and

@@ -16,6 +16,7 @@ from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Re
 from research_swarm.swarm.operators import llm
 from research_swarm.swarm.operators.bandit import OperatorBandit
 from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.factorial import FiniteMutation
 from research_swarm.swarm.operators.llm import TextRewrite
 from research_swarm.swarm.operators.params import ParamMutation
@@ -99,7 +100,11 @@ async def test_silent_local_model_keeps_fast_sibling_and_does_not_hold_loop():
     model = TextRewrite(silent, "rewrite the text")
     fast = Offer("fast")
     spec = replace(SPEC, proposal_timeout_seconds=0.25)
-    policy = SearchPortfolio(spec, {model.name: model, fast.name: fast})
+    policy = SearchPortfolio(
+        spec,
+        {model.name: model, fast.name: fast},
+        context_policy=ContextPolicy(blind=False, coordination=False),
+    )
     async with asyncio.timeout(spec.proposal_timeout_seconds):
         children = await policy.ask(spec, [result("seed", "baseline", 0, 0)], 2)
     assert [c.operator for c in children] == ["fast"]
@@ -139,7 +144,9 @@ async def test_completed_provider_delivers_outcome_and_releases_slot(error, monk
         return json.dumps({"content": str(seed), "rationale": "rewrite"})
 
     model = TextRewrite(interrupted, "rewrite the text", concurrency=1)
-    policy = SearchPortfolio(SPEC, {model.name: model})
+    policy = SearchPortfolio(
+        SPEC, {model.name: model}, context_policy=ContextPolicy(blind=False, coordination=False)
+    )
     archive = [result("seed", "baseline", 0, 0)]
     try:
         if error is None:
@@ -166,7 +173,9 @@ async def test_expected_provider_failures_keep_healthy_siblings():
         return '{"content":"healthy","rationale":"rewrite"}'
 
     model = TextRewrite(mixed, "rewrite the text")
-    policy = SearchPortfolio(SPEC, {model.name: model})
+    policy = SearchPortfolio(
+        SPEC, {model.name: model}, context_policy=ContextPolicy(blind=False, coordination=False)
+    )
     (child,) = await policy.ask(SPEC, [result("seed", "baseline", 0, 0)], 4)
     assert child.text == "healthy"
     assert (model.timeouts, model.errors) == (1, 2)

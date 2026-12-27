@@ -38,6 +38,7 @@ from research_swarm.swarm.operators.bandit import (
     proposal_result,
     start_proposal,
 )
+from research_swarm.swarm.operators.coordination import ContextPolicy, ReservationBook, retrieve
 from research_swarm.swarm.operators.llm import (
     CodeCrossover,
     CodeDiff,
@@ -237,6 +238,8 @@ class SearchPortfolio:
         spec: CampaignSpec,
         operators: Mapping[str, Operator],
         *,
+        context_policy: ContextPolicy | None = None,
+        operator_policies: Mapping[str, ContextPolicy] | None = None,
         fidelities: Sequence[float] | None = None,
         reduction: int = 3,
         exploration: float = DEFAULT_EXPLORATION,
@@ -264,6 +267,23 @@ class SearchPortfolio:
     ) -> None:
         self.spec = spec
         self.operators = dict(operators)
+        self.context_policy = context_policy or ContextPolicy()
+        self._context_policies = {
+            name: self.context_policy.overlay((operator_policies or {}).get(name))
+            for name in self.operators
+        }
+        if set(operator_policies or {}) - self.operators.keys():
+            raise ValueError("context policy names must identify configured operators")
+        context_instances: set[int] = set()
+        for name, op in self.operators.items():
+            if isinstance(op, TextRewrite):
+                if id(op) in context_instances:
+                    raise ValueError("each LLM arm needs its own operator instance")
+                context_instances.add(id(op))
+                op.configure_context(self._context_policies[name])
+        self._reservations = ReservationBook()
+        self._context_excluded: set[str] = set()
+        self._context_exclusions_ready = not bool(spec.verify)
         self.minimize = spec.direction == "minimize"
         self.scheduler = ASHA(
             fidelities if fidelities is not None else [spec.fidelity],
@@ -390,6 +410,7 @@ class SearchPortfolio:
         self._by_recipe: dict[tuple[str, float], dict[int, Result]] = defaultdict(dict)
         self._at_seed: dict[str, Candidate] = {}
         self._issued: set[tuple[str, int, float]] = set()
+        self._pending_context: set[tuple[str, int, float]] = set()
         self._chosen: set[str] = set()
         self._arm_jobs: dict[ProposalJob, str] = {}
         self._failed: set[tuple[str, int, float]] = set()
@@ -433,6 +454,51 @@ class SearchPortfolio:
         self._sync_adaptive_controls()
         if self.program_evolver is not None:
             self._broadcast_research_program(self.program_evolver.prompt_text())
+
+    def set_context_exclusions(self, recipe_keys: Sequence[str]) -> None:
+        """Loop hook: supply verifier-rejected recipe keys before ask/replay."""
+        self._context_excluded = set(recipe_keys)
+        self._context_exclusions_ready = True
+
+    def discard(self, candidate: Candidate) -> None:
+        """Release transient admission after cancellation or static rejection."""
+        self._reservations.release(candidate)
+        seed = self.spec.seed if candidate.seed is None else candidate.seed
+        fidelity = (
+            self.scheduler.fidelities[0] if candidate.fidelity is None else candidate.fidelity
+        )
+        self._pending_context.discard((candidate_key(candidate), seed, fidelity))
+
+    def _arm_context(self, name: str, parents: list[Candidate]) -> list[Candidate]:
+        policy = self._context_policies[name]
+        op = self.operators[name]
+        if not policy.blind or not isinstance(op, TextRewrite):
+            return parents
+        excluded = (
+            set(self._constraint_disqualified) | set(self._falsified) | self._context_excluded
+        )
+        history = retrieve(
+            self.spec,
+            self._archive if self._context_exclusions_ready else [],
+            arm=name,
+            owners=self._origin,
+            policy=policy,
+            excluded=excluded | {key for key, _, _ in self._pending_context},
+        )
+        ids = {row["source_candidate_id"] for row in history}
+        selected = [
+            self._candidates_by_id[cid]
+            for cid in sorted(ids)
+            if cid in self._candidates_by_id
+            and self._is_parent_eligible(
+                candidate_key(self._candidates_by_id[cid]), self._candidates_by_id[cid].fidelity
+            )
+        ]
+        selected.extend(c for c in self.spec.candidates if candidate_key(c) not in excluded)
+        selected = [c for c in selected if self._family_room(c.family)]
+        if isinstance(op, TextRewrite):
+            op.set_context_history(history, selected)
+        return selected
 
     @property
     def falsified(self) -> dict[str, FalsificationRecord]:
@@ -560,6 +626,7 @@ class SearchPortfolio:
         identity = (candidate_key(candidate), seed, fidelity)
         if identity not in self._issued:
             self._issued.add(identity)
+            self._pending_context.add(identity)
             self._family_trials[candidate.family] += 1
         if candidate.operator in self.operators:
             self._origin[candidate.candidate_id] = candidate.operator
@@ -573,6 +640,10 @@ class SearchPortfolio:
         for trial in trials:
             candidate = trial.candidate
             self._remember(candidate, trial.seed, trial.fidelity)
+            policy = self._context_policies.get(candidate.operator, self.context_policy)
+            identity = (candidate_key(candidate), trial.seed, trial.fidelity)
+            if policy.coordination and identity in self._pending_context:
+                self._reservations.reserve(candidate, policy)
             if candidate.operator == "asha":
                 trajectory = json.dumps([candidate_key(candidate), trial.seed])
                 self.scheduler.restore(trajectory, trial.fidelity, None)
@@ -606,8 +677,11 @@ class SearchPortfolio:
         self._seen.add(result.attempt.attempt_id)
         self._archive.append(result)
         candidate = trial.candidate
+        self._reservations.release(candidate)
         key = candidate_key(candidate)
         self._remember(candidate, trial.seed, trial.fidelity)
+        if result.status == "ok" or result.attempt.number >= self.spec.max_attempts:
+            self._pending_context.discard((key, trial.seed, trial.fidelity))
         self._candidates_by_id[candidate.candidate_id] = replace(
             candidate, seed=trial.seed, fidelity=trial.fidelity
         )
@@ -682,7 +756,10 @@ class SearchPortfolio:
         )
         self._sync_adaptive_controls()
         self._charge(result, gain)
-        for op in self.operators.values():
+        for name, op in self.operators.items():
+            if self._context_policies[name].blind and isinstance(op, TextRewrite):
+                op._register_novelty(candidate)  # coordinator-only; no prompt history
+                continue
             observe = getattr(op, "tell", None)
             if observe is not None:
                 observe(result)
@@ -883,6 +960,13 @@ class SearchPortfolio:
         identity = (candidate_key(candidate), seed, fidelity)
         if identity in self._issued or not self._family_room(candidate.family):
             return None
+        policy = self._context_policies.get(candidate.operator, self.context_policy)
+        if (
+            candidate.operator in self.operators
+            and policy.coordination
+            and not self._reservations.reserve(candidate, policy)
+        ):
+            return None
         self._remember(candidate, seed, fidelity)
         self._chosen.add(candidate.candidate_id)
         return replace(candidate, seed=seed, fidelity=fidelity)
@@ -967,12 +1051,12 @@ class SearchPortfolio:
 
     def _broadcast_scratchpad(self, scratchpad: Scratchpad | None) -> None:
         for op in self.operators.values():
-            if isinstance(op, TextRewrite):
+            if isinstance(op, TextRewrite) and not op.context_policy.blind:
                 op.set_scratchpad(scratchpad)
 
     def _broadcast_research_program(self, program: str | None) -> None:
         for op in self.operators.values():
-            if isinstance(op, TextRewrite):
+            if isinstance(op, TextRewrite) and not op.context_policy.blind:
                 op.set_research_program(program)
 
     def _broadcast_contrastive_context(self) -> None:
@@ -980,6 +1064,7 @@ class SearchPortfolio:
             op
             for op in self.operators.values()
             if callable(getattr(op, "set_contrastive_context", None))
+            and not (isinstance(op, TextRewrite) and op.context_policy.blind)
         ]
         if not targets:
             return
@@ -1051,7 +1136,14 @@ class SearchPortfolio:
             raise
 
     async def _refresh_meta_window(self, spec: CampaignSpec) -> None:
-        llm_op = next((op for op in self.operators.values() if isinstance(op, TextRewrite)), None)
+        llm_op = next(
+            (
+                op
+                for op in self.operators.values()
+                if isinstance(op, TextRewrite) and not op.context_policy.blind
+            ),
+            None,
+        )
         self._observations_since_scratchpad = 0
         window_trials = self._window_trials
         window_hits = self._window_hits
@@ -1155,13 +1247,16 @@ class SearchPortfolio:
         self._broadcast_contrastive_context()
         parents = self._parents()
         eligible = [name for name in self.operators if name not in self._arm_jobs.values()]
-        if len(parents) < 2:
-            eligible = [
-                name
-                for name in eligible
-                if name not in {"crossover", "ensemble-add", "llm-code-crossover"}
+        arm_parents = {name: self._arm_context(name, parents) for name in eligible}
+        eligible = [
+            name
+            for name in eligible
+            if len(arm_parents[name]) >= 2
+            or (
+                name not in {"crossover", "ensemble-add", "llm-code-crossover"}
                 and not isinstance(self.operators[name], CodeCrossover)
-            ]
+            )
+        ]
         failure = None
         if any(
             isinstance(self.operators[name], TextRewrite)
@@ -1179,7 +1274,7 @@ class SearchPortfolio:
                 ),
                 None,
             )
-        if not parents:
+        if not parents and not any(arm_parents.values()):
             eligible = [
                 name
                 for name in eligible
@@ -1202,25 +1297,33 @@ class SearchPortfolio:
             failure_assigned = False
             for name, count in counts.items():
                 operator = self.operators[name]
+                selected_parents = arm_parents[name]
                 if (
                     failure is not None
+                    and not self._context_policies[name].blind
                     and not failure_assigned
                     and isinstance(operator, TextRewrite)
                     and not isinstance(operator, CodeCrossover)
                 ):
                     job = start_proposal(
-                        partial(operator.propose, inner, parents, count, failure=failure)
+                        partial(operator.propose, inner, selected_parents, count, failure=failure)
                     )
                     jobs[job] = name
                     failure_jobs[job] = failure.attempt.attempt_id
                     failure_assigned = True
                 elif isinstance(operator, CodeCrossover):
-                    crossover_parents = self._crossover_parents(parents)
+                    crossover_parents = (
+                        selected_parents
+                        if self._context_policies[name].blind
+                        else self._crossover_parents(parents)
+                    )
                     jobs[
                         start_proposal(partial(operator.propose, inner, crossover_parents, count))
                     ] = name
                 else:
-                    jobs[start_proposal(partial(operator.propose, inner, parents, count))] = name
+                    jobs[
+                        start_proposal(partial(operator.propose, inner, selected_parents, count))
+                    ] = name
             self._arm_jobs.update(jobs)
             for job in jobs:
                 job.add_done_callback(self._finished)

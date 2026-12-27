@@ -7,6 +7,7 @@ from typing import Any
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.operators import ParamMutation, TextRewrite
 from research_swarm.swarm.operators.bandit import OperatorBandit
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.portfolio import ReplicatedSelection, SearchPortfolio
 
 
@@ -95,7 +96,11 @@ async def test_mix_of_timeout_and_fast_operators_returns_inside_loop_deadline() 
     )
     model = TextRewrite(hang, "shorten")
     mutation = ParamMutation({"width": [1, 2]}, random.Random(1))
-    policy = SearchPortfolio(spec, {model.name: model, mutation.name: mutation})
+    policy = SearchPortfolio(
+        spec,
+        {model.name: model, mutation.name: mutation},
+        context_policy=ContextPolicy(blind=False, coordination=False),
+    )
     async with asyncio.timeout(spec.proposal_timeout_seconds):
         batch = await policy.ask(spec, [], 3)
     assert [c.params["width"] for c in batch] == [1, 2]
@@ -128,7 +133,11 @@ async def test_model_search_is_independent_of_held_out_worker_metrics() -> None:
 
     for held_out in (-1.0, 1.0):
         editor = TextRewrite(generate, "minimize loss")
-        policy = SearchPortfolio(spec, {editor.name: editor})
+        policy = SearchPortfolio(
+            spec,
+            {editor.name: editor},
+            context_policy=ContextPolicy(blind=False, coordination=False),
+        )
         failed = replace(
             observation(Candidate(candidate_id="failed", text="invalid"), 0),
             status="failed",
@@ -168,7 +177,9 @@ async def test_model_repairs_a_terminal_workload_failure_without_a_scored_parent
         return json.dumps({"content": "sum(values)", "rationale": "supply the missing argument"})
 
     model = TextRewrite(diagnose, "minimize loss")
-    policy = SearchPortfolio(spec, {model.name: model})
+    policy = SearchPortfolio(
+        spec, {model.name: model}, context_policy=ContextPolicy(blind=False, coordination=False)
+    )
     (initial,) = await policy.ask(spec, [], 1)
     failure = replace(
         observation(initial, 0),
@@ -185,7 +196,9 @@ async def test_model_repairs_a_terminal_workload_failure_without_a_scored_parent
     assert len(tail) == 1024 and tail.endswith("missing argument")
     replay = TextRewrite(diagnose, "minimize loss")
     same_failure = replace(failure, attempt=replace(failure.attempt, attempt_id="new-storage-id"))
-    replay_policy = SearchPortfolio(spec, {replay.name: replay})
+    replay_policy = SearchPortfolio(
+        spec, {replay.name: replay}, context_policy=ContextPolicy(blind=False, coordination=False)
+    )
     await replay_policy.ask(spec, [], 1)
     await replay_policy.ask(spec, [same_failure], 1)
     assert calls[2:] == calls[:2]
@@ -200,7 +213,11 @@ async def test_model_repairs_a_terminal_workload_failure_without_a_scored_parent
     for outcome in ("lost", "retry", "environment"):
         campaign = replace(spec, max_attempts=2 if outcome == "retry" else 1)
         operator = TextRewrite(environment, "minimize loss")
-        fresh = SearchPortfolio(campaign, {operator.name: operator})
+        fresh = SearchPortfolio(
+            campaign,
+            {operator.name: operator},
+            context_policy=ContextPolicy(blind=False, coordination=False),
+        )
         await fresh.ask(campaign, [], 1)
         before = len(calls)
         result = replace(failure, status="lost") if outcome == "lost" else failure
@@ -233,7 +250,11 @@ async def test_diagnosis_timeout_returns_the_fast_sibling_proposal() -> None:
     )
     model = TextRewrite(silent, "repair the artifact")
     mutate = ParamMutation({"width": [1, 2]}, random.Random(1))
-    policy = SearchPortfolio(spec, {model.name: model, mutate.name: mutate})
+    policy = SearchPortfolio(
+        spec,
+        {model.name: model, mutate.name: mutate},
+        context_policy=ContextPolicy(blind=False, coordination=False),
+    )
     (initial,) = await policy.ask(spec, [], 1)
     failure = replace(observation(initial, 0), status="failed", metrics={}, error="invalid input")
     async with asyncio.timeout(spec.proposal_timeout_seconds):

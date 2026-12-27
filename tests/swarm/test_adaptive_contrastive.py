@@ -17,6 +17,7 @@ from research_swarm.swarm.operators.adaptive import (
     build_contrastive_pairs,
     build_lineage_trajectories,
 )
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 
 
@@ -577,6 +578,7 @@ async def test_portfolio_end_to_end_adaptive_control_contrastive_broadcast_and_c
     portfolio = SearchPortfolio(
         spec,
         {code_op.name: code_op},
+        context_policy=ContextPolicy(blind=False, coordination=False),
         novelty_threshold=0.92,
         exploration=1.0,
     )
@@ -666,6 +668,7 @@ async def test_portfolio_end_to_end_adaptive_control_contrastive_broadcast_and_c
     resumed = SearchPortfolio(
         spec,
         {code_op_2.name: code_op_2},
+        context_policy=ContextPolicy(blind=False, coordination=False),
         novelty_threshold=0.92,
         exploration=1.0,
     )

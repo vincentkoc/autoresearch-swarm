@@ -11,6 +11,7 @@ from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Re
 from research_swarm.swarm.operators import CodeCrossover, CodeDiff, TextRewrite
 from research_swarm.swarm.operators.choices import ChoiceRewrite
 from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.params import Crossover, ParamMutation
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 
@@ -220,7 +221,9 @@ async def test_failure_diagnosis_triggers_after_scored_trials_and_preserves_expl
         return json.dumps({"content": f"explore-{angle}-{counter}", "rationale": f"try {angle}"})
 
     model = TextRewrite(fake, "minimize loss", concurrency=4)
-    policy = SearchPortfolio(spec, {model.name: model})
+    policy = SearchPortfolio(
+        spec, {model.name: model}, context_policy=ContextPolicy(blind=False, coordination=False)
+    )
 
     # 1) Seed baseline and score it so self._by_recipe is NON-empty.
     (seeded,) = await policy.ask(spec, [], 1)
