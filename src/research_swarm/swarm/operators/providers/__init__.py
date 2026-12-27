@@ -76,6 +76,7 @@ __all__ = [
 class _OpenAIPreset:
     base_url: str
     api_key_env: str
+    seed_param: str | None = "seed"
 
 
 _OPENAI_PRESETS: Mapping[str, _OpenAIPreset] = {
@@ -90,6 +91,19 @@ _OPENAI_PRESETS: Mapping[str, _OpenAIPreset] = {
     "openrouter": _OpenAIPreset(
         base_url="https://openrouter.ai/api/v1",
         api_key_env="OPENROUTER_API_KEY",
+    ),
+    "mistral": _OpenAIPreset(
+        base_url="https://api.mistral.ai/v1",
+        api_key_env="MISTRAL_API_KEY",
+        seed_param="random_seed",
+    ),
+    "deepseek": _OpenAIPreset(
+        base_url="https://api.deepseek.com/v1",
+        api_key_env="DEEPSEEK_API_KEY",
+    ),
+    "xai": _OpenAIPreset(
+        base_url="https://api.x.ai/v1",
+        api_key_env="XAI_API_KEY",
     ),
 }
 
@@ -177,6 +191,7 @@ def build_provider(
             max_tokens=max_tokens,
             temperature=temperature,
             json_mode=json_mode,
+            seed_param=preset.seed_param,
             extra_headers=extra_headers,
             timeout=timeout,
             max_retries=max_retries,

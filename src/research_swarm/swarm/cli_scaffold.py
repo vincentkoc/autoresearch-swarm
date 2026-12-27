@@ -24,6 +24,9 @@ _VALID_PROVIDERS = (
     "ollama",
     "gemini",
     "openrouter",
+    "mistral",
+    "deepseek",
+    "xai",
     "agent",
     "claude-cli",
     "codex-cli",
@@ -34,6 +37,9 @@ _DEFAULT_MODELS: dict[str, str] = {
     "ollama": "qwen2.5-coder:7b",
     "gemini": "gemini-2.5-flash",
     "openrouter": "anthropic/claude-sonnet-4-6",
+    "mistral": "mistral-large-latest",
+    "deepseek": "deepseek-chat",
+    "xai": "grok-3-mini",
 }
 
 

@@ -21,6 +21,13 @@ from research_swarm.swarm.names import (
 )
 from research_swarm.swarm.records import JsonObject, MetricDefinition
 from research_swarm.swarm.report import overprint
+from research_swarm.swarm.report.logos import (
+    collect_llm_summary,
+    js_logo_helpers,
+    render_llm_marks_html,
+    render_resolved_marks_html,
+    resolve_llm_brands,
+)
 from research_swarm.swarm.report.panel_layout import csp_hash
 from research_swarm.swarm.report.plot import (
     MAX_OBSERVATIONS,
@@ -60,7 +67,9 @@ _SCRIPT = (
     square.dataset.ink = ink || 'none';
     return square;
   }
-
+"""
+    + js_logo_helpers()
+    + r"""
   // One record per captured candidate, held in leaderboard order.
   const registries = new Map();
   document.querySelectorAll('[data-registry]').forEach(registry => {
@@ -206,11 +215,15 @@ _SCRIPT = (
     btn.dataset.selectCandidate = rec.id;
     const delta = make('span', 'wb-delta', rec.step ? rec.step.text : '');
     delta.dataset.tone = rec.step ? rec.step.tone : 'neutral';
+    const meta = make('span', 'wb-rail-meta');
+    const marks = llmMarks(rec.operator);
+    if (marks) meta.append(marks);
+    meta.append((rec.operator || 'no operator') + ' · gen ' + rec.gen);
     btn.append(
       inkSquare(rec.ink),
       make('span', 'wb-rail-id', rec.short),
       make('strong', 'number', rec.score || 'unscored'),
-      make('span', 'wb-rail-meta', (rec.operator || 'no operator') + ' · gen ' + rec.gen),
+      meta,
       delta,
     );
     item.append(btn);
@@ -287,6 +300,8 @@ _SCRIPT = (
         const rec = record(runOf(box), id);
         return {candidate_id: id,
           candidate_alias: rec && typeof rec.short === 'string' ? rec.short : id,
+          operator: rec && typeof rec.operator === 'string' ? rec.operator : '',
+          ink: rec && typeof rec.ink === 'string' ? rec.ink : 'none',
           trial_id: 'Captured candidate', status: 'see evidence',
           score: rec ? rec.score : null};
       });
@@ -297,6 +312,9 @@ _SCRIPT = (
   function renderPage(box, page) {
     const body = box.querySelector('tbody');
     body.replaceChildren();
+    const run = runOf(box);
+    let inkMap = {};
+    try { inkMap = JSON.parse(box.dataset.inks || '{}') || {}; } catch {}
     for (const trial of page.trials) {
       const row = make('tr');
       const cell = make('td');
@@ -311,7 +329,7 @@ _SCRIPT = (
         // Exact JSON and diffs remain plain text; never interpret user content as markup.
         detail.textContent = JSON.stringify(trial, null, 2);
         detail.hidden = false;
-        if (!live) showCandidate(runOf(box), trial.candidate_id);
+        if (!live) showCandidate(run, trial.candidate_id);
       });
       cell.append(button);
       if (live) {
@@ -321,7 +339,24 @@ _SCRIPT = (
           {type: 'swarm-focus', id: trial.candidate_id}, '*'));
         cell.append(expand);
       }
-      row.append(cell, make('td', '', trial.trial_id), make('td', '', trial.status),
+      const rec = record(run, trial.candidate_id);
+      const op = (typeof trial.operator === 'string' && trial.operator)
+        || (trial.candidate && typeof trial.candidate.operator === 'string'
+          && trial.candidate.operator)
+        || (rec && typeof rec.operator === 'string' && rec.operator)
+        || '';
+      const ink = (typeof trial.ink === 'string' && trial.ink && trial.ink !== 'none')
+        ? trial.ink
+        : (rec && typeof rec.ink === 'string' && rec.ink)
+          || (op && typeof inkMap[op] === 'string' ? inkMap[op] : 'none');
+      const opCell = make('td');
+      const opWrap = make('span', 'wb-op-cell');
+      opWrap.append(inkSquare(ink));
+      const marks = llmMarks(op);
+      if (marks) opWrap.append(marks);
+      opWrap.append(make('span', 'wb-op-label', op || '—'));
+      opCell.append(opWrap);
+      row.append(cell, opCell, make('td', '', trial.trial_id), make('td', '', trial.status),
         make('td', 'op-number', trial.score == null ? '—' : String(trial.score)));
       body.append(row);
     }
@@ -381,13 +416,23 @@ _SCRIPT = (
     drawer.cid = cid;
     if (selHeadline) selHeadline.textContent = rec.sr;
     candDrawer.querySelector('[data-drawer-title]').textContent = rec.title;
+    const headerLlm = candDrawer.querySelector('[data-drawer-llm]');
+    if (headerLlm) {
+      headerLlm.replaceChildren();
+      const headMarks = llmMarks(rec.operator);
+      if (headMarks) headerLlm.append(headMarks);
+      headerLlm.hidden = !headMarks;
+    }
     candDrawer.querySelector('[data-drawer-id]').textContent = rec.id;
     candDrawer.querySelector('[data-copy-status]').textContent = '';
     const chips = candDrawer.querySelector('[data-drawer-chips]');
     chips.replaceChildren();
     if (rec.operator) {
       const chip = make('span', 'wb-chip');
-      chip.append(inkSquare(rec.ink), rec.operator);
+      chip.append(inkSquare(rec.ink));
+      const chipMarks = llmMarks(rec.operator);
+      if (chipMarks) chip.append(chipMarks);
+      chip.append(rec.operator);
       chips.append(chip);
     }
     for (const text of rec.chips || []) chips.append(make('span', 'wb-chip', text));
@@ -1190,7 +1235,7 @@ def _hill_climb_panel(
         }
     )
     key.extend(
-        f"<span>{_ink_square(inks.get(name, 'none'))}{_e(name)}</span>"
+        f"<span>{_ink_square(inks.get(name, 'none'))}{render_llm_marks_html(name)}{_e(name)}</span>"
         for name in plotted_operators
     )
     labels = ""
@@ -1310,12 +1355,14 @@ def _lineage_rows(
 
 
 def _rail_step(cand: _Cand, step: dict[str, str]) -> str:
+    marks = render_llm_marks_html(cand.operator)
     return (
         "<li class=wb-rail-step><button type=button class=wb-rail-btn "
         f"data-select-candidate='{_e(cand.cid)}'>{_ink_square(cand.ink)}"
         f"<span class=wb-rail-id>{_e(cand.short)}</span>"
         f"<strong class=number>{_e(cand.score_text or 'unscored')}</strong>"
-        f"<span class=wb-rail-meta>{_e(cand.operator or 'no operator')} · gen {cand.gen}</span>"
+        f"<span class=wb-rail-meta>{marks}"
+        f"{_e(cand.operator or 'no operator')} · gen {cand.gen}</span>"
         f"<span class=wb-delta data-tone={step['tone']}>{_e(step['text'])}</span>"
         "</button></li>"
     )
@@ -1428,7 +1475,8 @@ def _lineage(
             f"style='left:calc(100% * {graph.depth[cid]} / {generations});top:{top}px;"
             f"width:calc({_NODE_UNITS / _COLUMN_UNITS * 100:g}% / {generations})'>"
             f"<span class=wb-ink data-ink={cand.ink}></span>"
-            f"<b>{_e(cand.short)}</b><small>{_e(detail)}</small></button>"
+            f"<b>{render_llm_marks_html(cand.operator)}{_e(cand.short)}</b>"
+            f"<small>{_e(detail)}</small></button>"
         )
     labels = "".join(
         f"<span class='op-meta wb-gen-label' "
@@ -1462,17 +1510,28 @@ def _lineage(
     rail = "".join(_rail_step(cands[cid], steps[cid]) for cid in chain)
     operators = sorted({cands[cid].operator for cid in graph.by_id if cands[cid].operator})
     key = "".join(
-        f"<span>{_ink_square(inks.get(name, 'none'))}{_e(name)}</span>" for name in operators
+        f"<span>{_ink_square(inks.get(name, 'none'))}{render_llm_marks_html(name)}{_e(name)}</span>"
+        for name in operators
     )
     unscored = sum(1 for cid in graph.by_id if cands[cid].score is None)
     if unscored:
         key += "<span data-key=unscored>Unscored / failed · no score inferred</span>"
-    # Reserve an untruncated monospace label plus the chip ink, padding and borders.
+    # Reserve an untruncated monospace label plus the chip ink, LLM logo, padding and borders.
     # Short named fixtures retain their original column spacing.
     name_length = max(
         (len(cand.short) for cand in cands.values() if is_three_word_id(cand.short)), default=0
     )
-    column_width = max(200, math.ceil((name_length * 8 + 40) * _COLUMN_UNITS / _NODE_UNITS))
+    logo_pad = max(
+        (
+            38 if len(brands) > 1 else 20 if brands else 0
+            for cand in cands.values()
+            for brands, _ in (resolve_llm_brands(cand.operator),)
+        ),
+        default=0,
+    )
+    column_width = max(
+        200, math.ceil((name_length * 8 + 40 + logo_pad) * _COLUMN_UNITS / _NODE_UNITS)
+    )
     plane = (
         "<div class='op-network wb-lineage lineage'>"
         "<div class=op-net-viewport tabindex=0 role=group "
@@ -1615,7 +1674,11 @@ def _brain_sections(
 
 
 def _render_brain_view(
-    brain: JsonObject, links: Mapping[str, tuple[str, str]], inks: dict[str, str]
+    brain: JsonObject,
+    links: Mapping[str, tuple[str, str]],
+    inks: dict[str, str],
+    *,
+    run_operators: Sequence[str] = (),
 ) -> str:
     if not brain:
         return (
@@ -1700,8 +1763,21 @@ def _render_brain_view(
 
     ops = brain.get("operators") or []
     adaptive = brain.get("adaptive") if isinstance(brain.get("adaptive"), dict) else None
-    if ops or adaptive:
+    llm_summary = collect_llm_summary(
+        [*(str(op.get("name", "")) for op in ops if isinstance(op, dict)), *run_operators]
+    )
+    if ops or adaptive or llm_summary:
         telemetry = []
+        if llm_summary:
+            summary_items = "".join(
+                f"<span class=wb-brain-model-item>"
+                f"{render_resolved_marks_html(brands, label)}<span>{_e(label)}</span></span>"
+                for brands, label in llm_summary
+            )
+            telemetry.append(
+                f"<div class=wb-brain-models data-brain-models>"
+                f"<span class=wb-stat-label>Models</span>{summary_items}</div>"
+            )
         if ops:
             op_rows = []
             for op in ops:
@@ -1709,9 +1785,13 @@ def _render_brain_view(
                 hits = int(op.get("hits", 0))
                 trials = max(1, int(op.get("trials", 1)))
                 pct = round(100.0 * hits / trials)
+                marks = render_llm_marks_html(name)
+                name_inner = (
+                    f"{marks}<span class=wb-op-label>{_e(name)}</span>" if marks else _e(name)
+                )
                 op_rows.append(
                     f"<div class=wb-op-row>{_ink_square(inks.get(name, 'none'))}"
-                    f"<span class=wb-op-name>{_e(name)}</span>"
+                    f"<span class=wb-op-name>{name_inner}</span>"
                     f"<span class=op-track><b style='width:{pct}%'></b></span>"
                     f"<span class=number>{hits}/{trials}</span>"
                     f"<strong class=number>{pct}%</strong></div>"
@@ -1750,9 +1830,10 @@ def _render_brain_view(
     return f"<div class=wb-brain-grid>{scratch}<div class=wb-brain-col>{''.join(side)}</div></div>"
 
 
-def _trial_browser() -> str:
+def _trial_browser(inks: Mapping[str, str] | None = None) -> str:
+    inks_attr = _e(json.dumps(dict(inks or {}), separators=(",", ":")))
     return (
-        "<section class='wb-panel wb-trials' data-trial-browser>"
+        f"<section class='wb-panel wb-trials' data-trial-browser data-inks='{inks_attr}'>"
         "<div class=wb-panel-head><h2 class=wb-panel-title>Browse trials</h2></div>"
         "<div class=op-row role=search>"
         "<label class=op-field>Search exact IDs, aliases, or substrings "
@@ -1761,7 +1842,8 @@ def _trial_browser() -> str:
         "Search / first page</button></div>"
         "<p class=op-meta data-browse-scope role=status>Offline captured subset only</p>"
         "<div class=op-scroll><table class=op-table><thead><tr>"
-        "<th>Candidate / inspect</th><th>Trial ID</th><th>Status</th><th>Score</th>"
+        "<th>Candidate / inspect</th><th>Operator</th><th>Trial ID</th>"
+        "<th>Status</th><th>Score</th>"
         "</tr></thead><tbody></tbody></table></div>"
         "<button type=button class=op-button data-browse-next disabled>Next page</button>"
         "<pre class=wb-diff data-browse-detail hidden></pre></section>"
@@ -2139,7 +2221,8 @@ def render_report_html(
             + (
                 f"{_ink_square(winner.ink, winner.operator)}"
                 f"<strong title='{_e(winner.cid)}'>{_e(winner.short)}</strong>"
-                f"<span>{_e(winner.operator)}</span>"
+                f"<span class=wb-op-tag>{render_llm_marks_html(winner.operator)}"
+                f"{_e(winner.operator)}</span>"
                 if winner
                 else "<strong>none</strong>"
             )
@@ -2212,6 +2295,7 @@ def render_report_html(
                 f"data-select-candidate='{_e(cid)}' aria-label='{_e(descriptions[cid])}'>"
                 f"<span class=wb-rank-num>{rank}</span>"
                 f"<span class=wb-rank-id>{_ink_square(cand.ink, cand.operator)}"
+                f"{render_llm_marks_html(cand.operator)}"
                 f"<span title='{_e(cid)}'>{_e(cand.short)}</span>{badge}</span>"
                 f"{_tests_strip(cand) or '<span></span>'}"
                 f"<strong><span class='leader-score number'>{format_number(val)}</span></strong>"
@@ -2370,7 +2454,9 @@ def render_report_html(
                 "<td class=op-number><strong>"
                 f"{_e(cand.score_text or (cand.state or 'unscored'))}</strong></td>",
                 f"<td class=op-number>{_e(gap_text)}</td>",
-                f"<td>{_ink_square(cand.ink)}<span>{_e(cand.operator or '—')}</span></td>",
+                f"<td><span class=wb-op-cell>{_ink_square(cand.ink)}"
+                f"{render_llm_marks_html(cand.operator)}"
+                f"<span class=wb-op-label>{_e(cand.operator or '—')}</span></span></td>",
                 "<td class=op-number>"
                 + (f"t+{format_clock(cand.hours * 3600)}" if cand.hours is not None else "—")
                 + "</td>",
@@ -2428,7 +2514,7 @@ def render_report_html(
                 "Trials & diffs",
                 f"{len(ordered)} scored · {len(trials)} captured trials",
             )
-            + _trial_browser()
+            + _trial_browser(inks)
             + compare_panel
             + trials_table_panel
             + "</div>"
@@ -2488,7 +2574,12 @@ def render_report_html(
                     else "no search checkpoint"
                 ),
             )
-            + _render_brain_view(brain, links, inks)
+            + _render_brain_view(
+                brain,
+                links,
+                inks,
+                run_operators=sorted({cand.operator for cand in cands.values() if cand.operator}),
+            )
             + "</div>"
         )
 
@@ -2645,7 +2736,9 @@ def render_report_html(
         "<dialog class='op-dialog op-drawer wb-drawer' id=candidate-drawer "
         "aria-labelledby=candidate-drawer-title>"
         "<div class=wb-drawer-head><div class=wb-drawer-heading>"
-        "<h2 id=candidate-drawer-title data-drawer-title>Candidate</h2>"
+        "<div class=wb-drawer-title-row>"
+        "<span class=wb-drawer-llm data-drawer-llm hidden></span>"
+        "<h2 id=candidate-drawer-title data-drawer-title>Candidate</h2></div>"
         "<div class=wb-id-line><code data-drawer-id></code>"
         "<button type=button class=wb-link data-copy-id>Copy</button>"
         "<span data-copy-status role=status></span></div></div>"
