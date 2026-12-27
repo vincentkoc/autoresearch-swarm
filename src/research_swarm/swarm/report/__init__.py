@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import sqlite3
@@ -283,7 +284,148 @@ def read_candidate_aliases(db: sqlite3.Connection, campaign: str) -> dict[str, s
     return candidate_aliases(identifiers)
 
 
-def capture(database: Path, campaign: str) -> dict[str, Any]:
+def _projection(
+    db: sqlite3.Connection,
+    campaign: str,
+    selected: str | None,
+    metric: str,
+    direction: str,
+    declared: float,
+    total: int,
+    focus: str | None,
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row], dict[str, Any]]:
+    """Bound Python payload decoding; SQLite still scans scalar history for anchors/sample."""
+    source = (
+        "SELECT e.id,e.at,t.trial_id,t.candidate_id,t.seed,t.fidelity,"
+        "a.attempt_id,a.observation FROM swarm_events e "
+        "JOIN swarm_trials t USING(trial_id) "
+        "JOIN swarm_attempts a ON a.attempt_id=e.attempt_id "
+        "WHERE e.campaign_id=? AND t.campaign_id=? AND e.kind='finished'"
+    )
+    cohorts = db.execute(
+        "SELECT fidelity FROM swarm_trials WHERE campaign_id=? GROUP BY fidelity "
+        "ORDER BY fidelity=? DESC, fidelity=(SELECT fidelity FROM swarm_trials "
+        "WHERE campaign_id=? AND trial_id=?) DESC, fidelity DESC LIMIT 8",
+        (campaign, declared, campaign, selected),
+    ).fetchall()
+    ids: dict[int, None] = {}
+    baselines: dict[float, str] = {}
+    selected_receipt = db.execute(
+        source + " AND t.trial_id=? ORDER BY e.id DESC LIMIT 1",
+        (campaign, campaign, selected),
+    ).fetchone()
+    if selected_receipt:
+        ids[selected_receipt["id"]] = None
+    # First successful measurement at each retained fidelity is an observed baseline,
+    # not a claimed named reference or a held-out selection decision.
+    for cohort in cohorts:
+        fidelity = cohort["fidelity"]
+        eligible = (
+            source + " AND t.fidelity=? AND json_extract(a.observation,'$.status')='ok' "
+            "AND json_type(a.observation,?) IN ('integer','real') "
+        )
+        metric_path = "$.metrics." + json.dumps(metric)
+        args = (campaign, campaign, fidelity, metric_path)
+        baseline = db.execute(eligible + "ORDER BY e.id LIMIT 1", args).fetchone()
+        if baseline:
+            ids[baseline["id"]] = None
+            baselines[fidelity] = baseline["attempt_id"]
+        order = "ASC" if direction == "minimize" else "DESC"
+        best = db.execute(
+            eligible + f"ORDER BY json_extract(a.observation,?) {order}, e.id LIMIT 1",
+            (*args, metric_path),
+        ).fetchone()
+        if best:
+            ids[best["id"]] = None
+    if total > 50:
+        # Equal ordinal buckets represent early, middle and late history, even across gaps.
+        samples = db.execute(
+            "WITH ranked AS (SELECT id, row_number() OVER (ORDER BY id) AS n "
+            "FROM swarm_events WHERE campaign_id=? AND kind='finished') "
+            "SELECT id FROM ranked WHERE (n-1) % ? = 0 ORDER BY id LIMIT 8",
+            (campaign, max(1, (total + 7) // 8)),
+        )
+        ids.update((r["id"], None) for r in samples)
+    recent = db.execute(
+        "SELECT id FROM swarm_events WHERE campaign_id=? AND kind='finished' "
+        "ORDER BY id DESC LIMIT 50",
+        (campaign,),
+    )
+    cap = 32 if total > 50 else 50
+    for r in recent:
+        if len(ids) >= cap:
+            break
+        ids[r["id"]] = None
+    marks = ",".join("?" for _ in ids) or "NULL"
+    finished = db.execute(
+        source + f" AND e.id IN ({marks}) ORDER BY e.id DESC",
+        (campaign, campaign, *ids),
+    ).fetchall()
+    candidate_ids = dict.fromkeys(r["candidate_id"] for r in finished)
+    selected_candidate = db.execute(
+        "SELECT candidate_id FROM swarm_trials WHERE campaign_id=? AND trial_id=?",
+        (campaign, selected),
+    ).fetchone()
+    if selected_candidate:
+        candidate_ids = {selected_candidate[0]: None, **candidate_ids}
+    if focus:
+        candidate_ids = {focus: None, **candidate_ids}
+    columns = (
+        "SELECT candidate_id, json_extract(payload,'$.parents') AS parents, "
+        "json_extract(payload,'$.operator') AS operator, "
+        "json_extract(payload,'$.family') AS family, "
+        "json_extract(payload,'$.diff') AS diff, "
+        "json_extract(payload,'$.params') AS params FROM swarm_candidates "
+        "WHERE campaign_id=? "
+    )
+    candidates: dict[str, sqlite3.Row] = {}
+    missing: list[str] = []
+    pending = list(candidate_ids)
+    checked: set[str] = set()
+    # Finite breadth-first ancestry expansion, including cycles and nonexistent parents.
+    while pending and len(candidates) < 50 and len(checked) < 100:
+        cid = pending.pop(0)
+        if cid in checked:
+            continue
+        checked.add(cid)
+        candidate = db.execute(columns + "AND candidate_id=?", (campaign, cid)).fetchone()
+        if candidate is None:
+            missing.append(cid)
+            continue
+        candidates[cid] = candidate
+        pending.extend(
+            p
+            for p in json.loads(candidate["parents"] or "[]")[:64]
+            if p not in checked and p not in pending
+        )
+    for candidate in db.execute(columns + "ORDER BY rowid DESC LIMIT 50", (campaign,)):
+        if len(candidates) >= 50:
+            break
+        candidates.setdefault(candidate["candidate_id"], candidate)
+    count = db.execute(
+        "SELECT COUNT(*) FROM swarm_candidates WHERE campaign_id=?", (campaign,)
+    ).fetchone()[0]
+    cohort_count = db.execute(
+        "SELECT COUNT(DISTINCT fidelity) FROM swarm_trials WHERE campaign_id=?", (campaign,)
+    ).fetchone()[0]
+    return (
+        finished,
+        list(candidates.values()),
+        {
+            "focus_candidate": focus,
+            "candidate_total": count,
+            "known_missing_ancestors": missing,
+            "ancestry_checks": len(checked),
+            "ancestry_check_limit": 100,
+            "ancestry_pending": len(set(pending) - checked),
+            "baselines": baselines,
+            "anchor_fidelities": [r[0] for r in cohorts],
+            "anchor_fidelities_omitted": max(0, cohort_count - len(cohorts)),
+        },
+    )
+
+
+def capture(database: Path, campaign: str, *, focus_candidate: str | None = None) -> dict[str, Any]:
     with _read(database) as db:
         row = _campaign_row(db, campaign, include_selection=True)
         spec = json.loads(row["spec"])
@@ -297,14 +439,16 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             (campaign,),
         ).fetchone()
         meter = _usage(db, campaign, spec)
-        finished = db.execute(
-            "SELECT e.id,e.at,t.trial_id,t.candidate_id,t.seed,t.fidelity,"
-            "a.attempt_id,a.observation "
-            "FROM swarm_events e JOIN swarm_trials t USING(trial_id) "
-            "JOIN swarm_attempts a ON a.attempt_id=e.attempt_id "
-            "WHERE e.campaign_id=? AND e.kind='finished' ORDER BY e.id DESC LIMIT 50",
-            (campaign,),
-        ).fetchall()
+        finished, candidates, projection = _projection(
+            db,
+            campaign,
+            row["selected_trial_id"],
+            spec["metric"],
+            spec["direction"],
+            declared_fidelity,
+            events[2],
+            focus_candidate,
+        )
         selected_rows = db.execute(
             "SELECT e.*,t.candidate_id,t.fidelity FROM swarm_events e "
             "JOIN swarm_trials t USING(trial_id) "
@@ -325,17 +469,6 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             captured_at=captured_at.timestamp(),
             current_selection=current_selection,
         )
-        candidates = db.execute(
-            "SELECT candidate_id, json_extract(payload,'$.parents') AS parents, "
-            "json_extract(payload,'$.operator') AS operator, "
-            "json_extract(payload,'$.family') AS family, "
-            "json_extract(payload,'$.diff') AS diff, "
-            "json_extract(payload,'$.params') AS params, "
-            "count(*) OVER () AS total FROM swarm_candidates WHERE campaign_id=? "
-            "ORDER BY candidate_id=(SELECT candidate_id FROM swarm_trials WHERE trial_id=?) DESC, "
-            "rowid DESC LIMIT 50",
-            (campaign, row["selected_trial_id"]),
-        ).fetchall()
         trials = db.execute(
             "SELECT trial_id AS id,candidate_id,status AS execution_outcome FROM swarm_trials "
             "WHERE campaign_id=? ORDER BY rowid DESC LIMIT 50",
@@ -462,7 +595,10 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             try:
                 parsed_params = json.loads(candidate["params"])
                 if isinstance(parsed_params, dict) and parsed_params:
-                    entry["params"] = parsed_params
+                    if len(candidate["params"]) <= 4000:
+                        entry["params"] = parsed_params
+                    else:
+                        entry["params_omitted_chars"] = len(candidate["params"])
             except json.JSONDecodeError:
                 pass
         family.append(entry)
@@ -475,7 +611,8 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         campaign_state = "recorded"
     else:
         campaign_state = "idle"
-    candidate_count = candidates[0]["total"] if candidates else 0
+    candidate_count = projection.pop("candidate_total")
+    baselines = projection.pop("baselines")
     return {
         "schema_version": "swarm-campaign-1",
         "campaign_id": campaign,
@@ -490,13 +627,23 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             for fidelity, digest in cohorts.items()
         ],
         "evaluation_count": events[2],
-        "evaluation_window": {"complete": len(finished) == events[2]},
+        "evaluation_window": {
+            "complete": len(finished) == events[2],
+            "included": len(finished),
+            "omitted": events[2] - len(finished),
+            "policy": "anchors + ordinal sample + recent",
+        },
+        "projection": projection,
         "recent_evaluations": observations,
         "research": {
             "objective": {"primary_metric": objective, "name": objective["name"]},
+            "baselines": {
+                cohorts[f]: {"evaluation_id": eid} for f, eid in baselines.items() if f in cohorts
+            },
             "candidates": {
                 "items": family,
                 "total": candidate_count,
+                "omitted": candidate_count - len(family),
                 "complete": len(family) == candidate_count,
             },
             "trials": {
@@ -556,14 +703,59 @@ class CampaignReader:
     def budget(self, campaign_id: str) -> dict[str, Any]:
         return read_meter(self.database, campaign_id)
 
-    def trials(self, campaign_id: str) -> dict[str, Any]:
+    def trials(
+        self,
+        campaign_id: str,
+        cursor: str | None = None,
+        limit: int | None = None,
+        q: str = "",
+        status: str = "",
+        fidelity: float | None = None,
+    ) -> dict[str, Any]:
+        paged = limit is not None or cursor is not None or bool(q or status) or fidelity is not None
+        size = _limit(50 if limit is None else limit)
+        if len(q) > 200 or len(status) > 32:
+            raise ValueError("Search/filter too long")
+        scope = [campaign_id, q, status, fidelity]
+        after = 0
+        high = None
+        if cursor:
+            try:
+                if len(cursor) > 2048:
+                    raise ValueError
+                decoded = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                if decoded["scope"] != scope or decoded["v"] != 1:
+                    raise ValueError
+                after, high = decoded["after"], decoded["high"]
+                if type(after) is not int or type(high) is not int or not 0 <= after <= high:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError) as error:
+                raise ValueError("Invalid or mismatched trials cursor") from error
         with _read(self.database) as db:
             row = _campaign_row(db, campaign_id)
             spec = json.loads(row["spec"])
             metric = spec["metric"]
             aliases = read_candidate_aliases(db, campaign_id)
+            db.create_function("swarm_candidate_alias", 1, lambda cid: aliases.get(str(cid), ""))
+            if high is None:
+                high = db.execute(
+                    "SELECT COALESCE(MAX(rowid),0) FROM swarm_trials WHERE campaign_id=?",
+                    (campaign_id,),
+                ).fetchone()[0]
+            where = (
+                "t.campaign_id=? AND t.rowid<=? AND "
+                "(?='' OR instr(lower(t.trial_id),lower(?))>0 "
+                "OR instr(lower(t.candidate_id),lower(?))>0 "
+                "OR instr(lower(swarm_candidate_alias(t.candidate_id)),lower(?))>0) "
+                "AND (?='' OR t.status=?) AND (? IS NULL OR t.fidelity=?)"
+            )
+            filters = (campaign_id, high, q, q, q, q, status, status, fidelity, fidelity)
+            total = db.execute(
+                "SELECT COUNT(*) FROM swarm_trials t WHERE " + where, filters
+            ).fetchone()[0]
             rows = db.execute(
-                "SELECT t.trial_id, t.candidate_id, t.seed, t.fidelity, t.status, "
+                "SELECT t.rowid AS ordinal, t.trial_id, t.candidate_id, "
+                "t.seed, t.fidelity, t.status, "
                 "t.attempt_count, c.payload, ("
                 "SELECT a.observation FROM swarm_attempts a "
                 "WHERE a.trial_id = t.trial_id AND a.observation IS NOT NULL "
@@ -571,11 +763,11 @@ class CampaignReader:
                 ") AS observation "
                 "FROM swarm_trials t "
                 "JOIN swarm_candidates c USING (campaign_id, candidate_id) "
-                "WHERE t.campaign_id=? ORDER BY t.rowid",
-                (campaign_id,),
+                "WHERE " + where + " AND t.rowid>? ORDER BY t.rowid LIMIT ?",
+                (*filters, after, size + 1 if paged else -1),
             ).fetchall()
         items: list[dict[str, Any]] = []
-        for item in rows:
+        for item in rows[:size] if paged else rows:
             candidate = json.loads(item["payload"])
             observed_status: str | None = None
             score: float | None = None
@@ -599,7 +791,24 @@ class CampaignReader:
                     "score": score,
                 }
             )
-        return {"campaign_id": campaign_id, "trials": items}
+        result: dict[str, Any] = {"campaign_id": campaign_id, "trials": items}
+        if paged:
+            next_cursor = None
+            if len(rows) > size:
+                next_cursor = base64.urlsafe_b64encode(
+                    json.dumps(
+                        {
+                            "v": 1,
+                            "scope": scope,
+                            "after": rows[size - 1]["ordinal"],
+                            "high": high,
+                        }
+                    ).encode()
+                ).decode()
+            result.update(
+                total=total, next_cursor=next_cursor, limit=size, order="insertion", high_water=high
+            )
+        return result
 
     def candidate(self, campaign_id: str, identifier: str) -> dict[str, Any]:
         """Look up an exact ID or human alias without changing the stored recipe."""

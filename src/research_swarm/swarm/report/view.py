@@ -260,6 +260,113 @@ _SCRIPT = (
     renderRail(view, run, cid);
   }
 
+  // A bounded browser: offline searches captured records; the live parent owns HTTP/auth.
+  let live = false;
+  let requestId = 0;
+  let pendingBrowser = null;
+  const browsers = [...document.querySelectorAll('[data-trial-browser]')];
+  function browse(box, cursor = null) {
+    const q = box.querySelector('[data-browse-query]').value.trim();
+    const note = box.querySelector('[data-browse-scope]');
+    const next = box.querySelector('[data-browse-next]');
+    next.disabled = true;
+    if (live) {
+      pendingBrowser = box;
+      note.textContent = 'Loading trial page…';
+      parent.postMessage({type: 'swarm-trials-request', id: ++requestId, q, cursor}, '*');
+    } else {
+      const registry = registries.get(runOf(box));
+      const needle = q.toLowerCase();
+      const matches = registry ? registry.order.filter(id => {
+        const rec = record(runOf(box), id);
+        return id.toLowerCase().includes(needle)
+          || (rec && typeof rec.short === 'string' && rec.short.toLowerCase().includes(needle));
+      }) : [];
+      const start = Number(cursor || 0);
+      const rows = matches.slice(start, start + 25).map(id => {
+        const rec = record(runOf(box), id);
+        return {candidate_id: id,
+          candidate_alias: rec && typeof rec.short === 'string' ? rec.short : id,
+          trial_id: 'Captured candidate', status: 'see evidence',
+          score: rec ? rec.score : null};
+      });
+      renderPage(box, {trials: rows, total: matches.length,
+        next_cursor: start + 25 < matches.length ? String(start + 25) : null});
+    }
+  }
+  function renderPage(box, page) {
+    const body = box.querySelector('tbody');
+    body.replaceChildren();
+    for (const trial of page.trials) {
+      const row = make('tr');
+      const cell = make('td');
+      const alias = typeof trial.candidate_alias === 'string' ? trial.candidate_alias : '';
+      const label = alias && alias !== trial.candidate_id
+        ? alias + ' (' + trial.candidate_id + ')'
+        : trial.candidate_id;
+      const button = make('button', 'op-button', label);
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        const detail = box.querySelector('[data-browse-detail]');
+        // Exact JSON and diffs remain plain text; never interpret user content as markup.
+        detail.textContent = JSON.stringify(trial, null, 2);
+        detail.hidden = false;
+        if (!live) showCandidate(runOf(box), trial.candidate_id);
+      });
+      cell.append(button);
+      if (live) {
+        const expand = make('button', 'op-button', 'Expand lineage');
+        expand.type = 'button';
+        expand.addEventListener('click', () => parent.postMessage(
+          {type: 'swarm-focus', id: trial.candidate_id}, '*'));
+        cell.append(expand);
+      }
+      row.append(cell, make('td', '', trial.trial_id), make('td', '', trial.status),
+        make('td', 'op-number', trial.score == null ? '—' : String(trial.score)));
+      body.append(row);
+    }
+    const next = box.querySelector('[data-browse-next]');
+    next.disabled = !page.next_cursor;
+    next.dataset.cursor = page.next_cursor || '';
+    box.querySelector('[data-browse-scope]').textContent = (live ?
+      'Live database · insertion order · ' : 'Offline captured subset only · ') +
+      page.trials.length + ' shown / ' + page.total + ' matching · next continues this window';
+  }
+  browsers.forEach(box => {
+    box.querySelector('[data-browse-search]').addEventListener('click', () => browse(box));
+    box.querySelector('[data-browse-query]').addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); browse(box); }
+    });
+    box.querySelector('[data-browse-next]').addEventListener('click', event =>
+      browse(box, event.target.dataset.cursor));
+    browse(box);
+  });
+  window.addEventListener('message', event => {
+    if (parent === window || event.source !== parent) return;
+    if (event.data?.type === 'swarm-live') {
+      live = true;
+      if (browsers[0]) browse(browsers[0]);
+    } else if (event.data?.type === 'swarm-trials-page' && event.data.id === requestId) {
+      if (event.data.error) {
+        pendingBrowser.querySelector('[data-browse-scope]').textContent = event.data.error;
+      } else renderPage(pendingBrowser, event.data.page);
+    }
+  });
+  document.querySelectorAll('[data-browse-all]').forEach(button =>
+    button.addEventListener('click', () => {
+      activateTab('trials');
+      const box = browsers.find(b => runOf(b) === runOf(button));
+      if (box) { box.scrollIntoView(); box.querySelector('input').focus(); }
+    }));
+  document.querySelectorAll('[data-lineage-filter]').forEach(input => {
+    input.addEventListener('input', () => {
+      const view = input.closest('[data-run]');
+      view.querySelectorAll('[data-candidate]').forEach(node => {
+        node.hidden = !node.dataset.candidate.toLowerCase().includes(input.value.toLowerCase());
+      });
+    });
+  });
+
   // Candidate slide-over.
   const drawer = {run: '0', cid: ''};
   function fill(selector, text) {
@@ -700,7 +807,8 @@ def _page(research: JsonObject, name: str) -> tuple[list[JsonObject], str]:
     if "included" in page and (type(page["included"]) is not int or page["included"] != len(rows)):
         raise ValueError("Captured page included count is inconsistent")
     status = "complete" if page.get("complete") is True else "INCOMPLETE / unknown"
-    return rows, f"{len(rows)}/{total} captured; {status}"
+    omitted = f"; {total - len(rows)} omitted" if isinstance(total, int) else ""
+    return rows, f"{len(rows)}/{total} captured; {status}{omitted}"
 
 
 def _leaders(
@@ -1642,6 +1750,24 @@ def _render_brain_view(
     return f"<div class=wb-brain-grid>{scratch}<div class=wb-brain-col>{''.join(side)}</div></div>"
 
 
+def _trial_browser() -> str:
+    return (
+        "<section class='wb-panel wb-trials' data-trial-browser>"
+        "<div class=wb-panel-head><h2 class=wb-panel-title>Browse trials</h2></div>"
+        "<div class=op-row role=search>"
+        "<label class=op-field>Search exact IDs, aliases, or substrings "
+        "<input class=op-input data-browse-query maxlength=200 type=search></label>"
+        "<button type=button class=op-button data-browse-search>"
+        "Search / first page</button></div>"
+        "<p class=op-meta data-browse-scope role=status>Offline captured subset only</p>"
+        "<div class=op-scroll><table class=op-table><thead><tr>"
+        "<th>Candidate / inspect</th><th>Trial ID</th><th>Status</th><th>Score</th>"
+        "</tr></thead><tbody></tbody></table></div>"
+        "<button type=button class=op-button data-browse-next disabled>Next page</button>"
+        "<pre class=wb-diff data-browse-detail hidden></pre></section>"
+    )
+
+
 def render_report_html(
     snapshots: Sequence[JsonObject],
     *,
@@ -2281,7 +2407,7 @@ def render_report_html(
         ]
         trials_table_panel = (
             "<section class='wb-panel wb-trials'><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>All candidates</h2>"
+            "<h2 class=wb-panel-title>Captured candidates</h2>"
             f"<span class=wb-panel-sub>{len(ordered)} scored · "
             + (f"{unscored_count} unscored · " if unscored_count else "")
             + f"{len(trials)} captured trials</span></div>"
@@ -2291,7 +2417,7 @@ def render_report_html(
             f"<tbody>{''.join(table_rows)}</tbody></table></div></section>"
             if table_rows
             else "<section class='wb-panel wb-trials'><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>All candidates</h2></div>"
+            "<h2 class=wb-panel-title>Captured candidates</h2></div>"
             "<p class=wb-empty>No captured candidates.</p></section>"
         )
         trials_runs.append(
@@ -2302,6 +2428,7 @@ def render_report_html(
                 "Trials & diffs",
                 f"{len(ordered)} scored · {len(trials)} captured trials",
             )
+            + _trial_browser()
             + compare_panel
             + trials_table_panel
             + "</div>"
@@ -2319,6 +2446,7 @@ def render_report_html(
             first_seq=first_seq,
             inks=inks,
         )
+        projection = snapshot.get("projection") or {}
         lineage_runs.append(
             f"<div class=wb-view data-run='{index}'"
             + (" hidden>" if index else ">")
@@ -2327,6 +2455,16 @@ def render_report_html(
                 "Lineage",
                 f"{len(graph.rows)} candidates · {len(graph.known)} parent edges",
             )
+            + f"<p class=op-meta>{_e(graph.scope)} · "
+            + f"{len(graph.missing)} uncaptured parent edges; not a full ancestry claim. "
+            + f"Focus: {_e(projection.get('focus_candidate') or 'selection')}. "
+            + f"Known missing ancestors: {_e(projection.get('known_missing_ancestors', []))}"
+            + "</p>"
+            + "<div class=op-row><label class=op-field>Filter captured nodes "
+            + "<input class=op-input type=search data-lineage-filter></label>"
+            + "<button type=button class=op-button data-browse-all>"
+            + "Browse omitted candidates</button>"
+            + "</div>"
             + lineage_body
             + "</div>"
         )

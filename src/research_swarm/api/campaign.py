@@ -20,7 +20,7 @@ from research_swarm.swarm.interfaces import Candidate
 from research_swarm.swarm.loop import _trial
 from research_swarm.swarm.names import AmbiguousCandidateAlias
 from research_swarm.swarm.records import MetricDefinition
-from research_swarm.swarm.report import CampaignReader
+from research_swarm.swarm.report import CampaignReader, capture
 from research_swarm.swarm.report.view import render_report_html
 from research_swarm.swarm.spec import validate_seed
 from research_swarm.swarm.store import SearchWorkLimit
@@ -162,8 +162,9 @@ def campaign_app(
         campaign_id: str,
         comparison_digest: str | None = None,
         embed: bool = False,
+        focus_candidate: Annotated[str | None, Query(max_length=200)] = None,
     ) -> HTMLResponse:
-        result = reader.snapshot(campaign_id)
+        result = capture(reader.database, campaign_id, focus_candidate=focus_candidate)
         if comparison_digest is None and len(result["observed_cohorts"]) > 1:
             raise ValueError("Select a comparison_digest from the campaign snapshot")
         cohort = result["comparison_digest"] if comparison_digest is None else comparison_digest
@@ -186,8 +187,15 @@ def campaign_app(
         return reader.budget(campaign_id)
 
     @app.get("/v1/campaigns/{campaign_id:path}/trials", dependencies=protected)
-    def trials(campaign_id: str) -> dict[str, Any]:
-        return reader.trials(campaign_id)
+    def trials(
+        campaign_id: str,
+        cursor: str | None = None,
+        limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+        q: Annotated[str, Query(max_length=200)] = "",
+        status: Annotated[str, Query(max_length=32)] = "",
+        fidelity: float | None = None,
+    ) -> dict[str, Any]:
+        return reader.trials(campaign_id, cursor, limit, q, status, fidelity)
 
     @app.get("/v1/campaigns/{campaign_id:path}/candidate", dependencies=protected)
     def candidate(

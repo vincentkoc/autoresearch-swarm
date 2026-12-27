@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Bound campaign reports with historical selection/baseline/best anchors, sampled
+  history and capped ancestry; show omitted evidence explicitly. Add scoped keyset
+  trial pagination/search (matching exact IDs and campaign-wide three-word aliases
+  before LIMIT) and wire it to the Overprint live browser, with focused lineage
+  expansion and explicitly subset-only offline browsing. Auto-refresh uses
+  snapshot counters instead of full trial payloads; campaign selection loads pages.
+  Legacy unparameterized trial reads remain compatible. See `docs/scaling-ui.md`.
 - Add an explicit campaign-store protocol and backend registry, used by campaign
   execution and local API/CLI store constructors. SQLite options tune connection
   pragmas, bounded lock-acquisition retries, lease-safe heartbeat batching and
