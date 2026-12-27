@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Correct browser qualification of non-scaling chart dots to probe the painted stroke
+  in screen pixels, with stretched/undersized negative controls, instead of measuring
+  zero-length SVG geometry bounds. Publish the subprocess test PID atomically so
+  cancellation/timeout qualification never reads a newly created empty PID file.
+  Align the browser fixture with snapshot counters and explicit campaign pagination,
+  verifying that initial loading stays bounded before requesting the next page.
+
+- Default campaign LLM arms to seed-only blind context, with explicit per-model/operator
+  own/shared-history opt-ins, bounded lineage-citation retrieval, generic novelty
+  rejections and coordinator-only overlap leases. `SwarmLoop` synchronizes verifier
+  exclusions before replay and each ask, and discards static-rejected or unsubmitted
+  proposals promptly. Shared meta-memory remains available through explicit opt-out.
+  Fence reservation release by issuance ownership and retain overlap protection
+  across retryable failed/lost attempts, including restored pending work.
+  See [blind coordination](docs/blind-coordination.md).
 - Index in-memory population eligibility by fidelity/family, cache exact replicate
   measurements, and expose fixed-length archive views without copying history.
   Lazy exact ranking and bounded stale heaps accelerate top-parent queries and

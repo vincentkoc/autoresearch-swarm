@@ -24,6 +24,7 @@ from research_swarm.swarm.operators import (
 )
 from research_swarm.swarm.operators.bandit import DEFAULT_EXPLORATION
 from research_swarm.swarm.operators.choices import ChoiceRewrite
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.factorial import FiniteMutation
 from research_swarm.swarm.operators.params import Scalar
 from research_swarm.swarm.operators.portfolio import (
@@ -68,6 +69,8 @@ class ModelConfig(BaseModel):
     """Configuration for one model/provider arm inside a heterogeneous search ensemble."""
 
     model_config = ConfigDict(extra="forbid")
+    context: ContextPolicy | None = None
+    operator_context: dict[OperatorName, ContextPolicy] = Field(default_factory=dict)
     name: str | None = None
     provider: ProviderName
     model: str | None = None
@@ -156,6 +159,8 @@ def _model_entry_labels(entries: list[ModelConfig]) -> list[str]:
 
 class SearchOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    context: ContextPolicy = Field(default_factory=ContextPolicy)
+    operator_context: dict[OperatorName, ContextPolicy] = Field(default_factory=dict)
     space: dict[str, Range | list[Scalar]] = Field(default_factory=dict)
     operators: list[OperatorName] = Field(default_factory=_default_operators)
     fidelities: list[float] | None = None
@@ -291,6 +296,8 @@ class SearchOptions(BaseModel):
                 finite[key] = tuple(str(value) for value in domain)
         operators: dict[str, Operator] = {}
         llm_ops: list[OperatorName] = []
+        policies: dict[str, ContextPolicy] = {}
+        base_policies: dict[str, ContextPolicy] = {k: v for k, v in self.operator_context.items()}
         for name in self.operators:
             if name == "param-mutate":
                 # Preserve FiniteMutation for string-only categorical spaces used by
@@ -328,6 +335,8 @@ class SearchOptions(BaseModel):
             labels = _model_entry_labels(entries)
             for cfg, label in zip(entries, labels, strict=True):
                 entry_ops = cfg.operators if cfg.operators is not None else llm_ops
+                if set(cfg.operator_context) - set(entry_ops):
+                    raise ValueError("model context override names an inactive operator")
                 if not entry_ops:
                     raise ValueError("models configuration requires at least one LLM operator")
                 agent_cmd = (
@@ -361,6 +370,11 @@ class SearchOptions(BaseModel):
                 for op_name in entry_ops:
                     arm_name = f"{op_name}@{label}"
                     operators[arm_name] = self._build_llm_operator(op_name, llm, task_path, finite)
+                    policies[arm_name] = (
+                        self.context.overlay(self.operator_context.get(op_name))
+                        .overlay(cfg.context)
+                        .overlay(cfg.operator_context.get(op_name))
+                    )
         elif llm_ops:
             if not self.objective:
                 raise ValueError("model operators need an objective")
@@ -387,6 +401,9 @@ class SearchOptions(BaseModel):
             )
             for name in llm_ops:
                 operators[name] = self._build_llm_operator(name, llm, task_path, finite)
+        active_names = {name.split("@", 1)[0] for name in operators}
+        if set(self.operator_context) - active_names:
+            raise ValueError("context override names an inactive operator")
         resolved_program_file: str | None = None
         if self.program_file is not None:
             prog_path = Path(self.program_file)
@@ -396,6 +413,11 @@ class SearchOptions(BaseModel):
         return SearchPortfolio(
             spec,
             operators,
+            context_policy=self.context,
+            operator_policies={
+                name: policies.get(name, self.context.overlay(base_policies.get(name)))
+                for name in operators
+            },
             fidelities=self.fidelities,
             reduction=self.reduction,
             exploration=self.exploration,

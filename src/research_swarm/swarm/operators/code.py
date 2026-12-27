@@ -449,6 +449,8 @@ class CodeCrossover(CodeDiff):
         batch_size: int = 1,
         deadline: float | None = None,
     ) -> Candidate | None:
+        if not all(self._context_parent_allowed(p) for p in (parent_a, parent_b)):
+            return None
         files_a = self._current_files(parent_a)
         files_b = self._current_files(parent_b)
         with self._lock:
@@ -520,13 +522,18 @@ class CodeCrossover(CodeDiff):
             context["adaptive_search"] = adaptive_guidance
         if rejected_edits:
             context["recent_rejected_edits"] = rejected_edits
+        context = self._private_context(context)
         prompt_context = context
         for attempt in range(self.max_edit_retries + 1):
             raw = await self.generate(json.dumps(prompt_context), self.schema, spec.seed + sequence)
             try:
                 return self._edit_pair(parent_a, parent_b, raw)
             except (_RejectedEdit, ValidationError) as exc:
-                error_message = _format_edit_error(exc)
+                error_message = (
+                    "proposal not admitted; return a valid, distinct proposal"
+                    if self.context_policy.blind
+                    else _format_edit_error(exc)
+                )
                 self._record_rejected_edit(spec.campaign_id, error_message)
                 can_retry = attempt < self.max_edit_retries and (
                     deadline is None

@@ -98,7 +98,8 @@ async def test_timeout_and_cancel_kill_descendants_and_free_slot(
 import subprocess, sys, time
 from pathlib import Path
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-Path('child.pid').write_text(str(child.pid))
+Path('child.pid.pending').write_text(str(child.pid))
+Path('child.pid.pending').replace('child.pid')
 time.sleep(60)
 """
     backend = LocalBackend(1)

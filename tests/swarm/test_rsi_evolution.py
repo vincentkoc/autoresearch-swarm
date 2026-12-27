@@ -17,6 +17,7 @@ from research_swarm.swarm.operators import (
     TextRewrite,
 )
 from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 
 
@@ -295,6 +296,7 @@ async def test_portfolio_pareto_selection_fallback_and_complementary_crossover()
     portfolio = SearchPortfolio(
         spec,
         {cross.name: cross},
+        context_policy=ContextPolicy(blind=False, coordination=False),
         parent_selection="pareto",
     )
 
@@ -571,7 +573,12 @@ async def test_periodic_scratchpad_distillation_injects_insights_into_proposals(
         )
 
     op = TextRewrite(gen, "minimize loss")
-    portfolio = SearchPortfolio(spec, {op.name: op}, scratchpad_interval=2)
+    portfolio = SearchPortfolio(
+        spec,
+        {op.name: op},
+        scratchpad_interval=2,
+        context_policy=ContextPolicy(blind=False, coordination=False),
+    )
 
     # First observation (below interval=2): no distillation yet.
     c0 = Candidate(candidate_id="c0", text="base", operator=op.name)
@@ -648,6 +655,7 @@ async def test_program_evolver_loads_evolves_and_rolls_back_on_regression(tmp_pa
         spec,
         {op.name: op},
         scratchpad_interval=2,
+        context_policy=ContextPolicy(blind=False, coordination=False),
         program_file="program.md",
         evolve_program=True,
     )
@@ -687,6 +695,7 @@ def test_search_options_wires_scratchpad_and_program_file(tmp_path: Path) -> Non
             "provider": "openai",
             "model": "gpt-4o-mini",
             "objective": "minimize runtime",
+            "context": {"blind": False, "coordination": False},
             "scratchpad_interval": 4,
             "program_file": "strategy.md",
             "evolve_program": True,

@@ -33,6 +33,7 @@ from research_swarm.swarm.diff import (
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result
 from research_swarm.swarm.loop import candidate_key
 from research_swarm.swarm.operators.adaptive import ContrastivePair, LineageTrajectory
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.params import child
 from research_swarm.swarm.operators.providers import (
@@ -258,6 +259,10 @@ class TextRewrite:
             raise ValueError("max_edit_retries must be non-negative")
         if top_k_memory < 1:
             raise ValueError("top_k_memory must be positive")
+        # Standalone API compatibility; portfolios install the campaign policy.
+        self.context_policy = ContextPolicy(blind=False)
+        self._context_history: list[dict[str, Any]] = []
+        self._context_parents: set[str] = set()
         self.generate = generate
         self.objective = objective
         self.concurrency = concurrency
@@ -286,6 +291,57 @@ class TextRewrite:
         self._adaptive_guidance: dict[str, Any] | None = None
         self.errors = 0
         self.timeouts = 0
+
+    def configure_context(self, policy: ContextPolicy) -> None:
+        self.context_policy = policy
+
+    def set_context_history(
+        self, history: list[dict[str, Any]], parents: Sequence[Candidate]
+    ) -> None:
+        with self._lock:
+            self._context_history = history
+            self._context_parents = {p.candidate_id for p in parents}
+
+    def _context_parent_allowed(self, parent: Candidate) -> bool:
+        return not self.context_policy.blind or parent.candidate_id in self._context_parents
+
+    def _private_context(self, context: dict[str, Any]) -> dict[str, Any]:
+        if not self.context_policy.blind:
+            return context
+        allowed = {
+            "objective",
+            "metric",
+            "direction",
+            "operator",
+            "source",
+            "instruction",
+            "batch_slot",
+            "search_angle",
+            "base_revision",
+        }
+        clean = {key: val for key, val in context.items() if key in allowed}
+        for key in ("parent_recipe", "parent_a", "parent_b"):
+            if key in context:
+                clean[key] = {
+                    k: v
+                    for k, v in context[key].items()
+                    if k
+                    in {
+                        "candidate_id",
+                        "params",
+                        "text",
+                        "diff",
+                        "source_revision",
+                        "path",
+                        "paths",
+                        "current_file",
+                        "current_files",
+                    }
+                }
+        with self._lock:
+            if self._context_history:
+                clean["retrieved_history"] = list(self._context_history)
+        return clean
 
     def usage(self) -> UsageTotals:
         raw = getattr(self.generate, "usage", None)
@@ -349,6 +405,8 @@ class TextRewrite:
             return
         novel, sim, closest_id = self.novelty_filter.check_and_register(candidate, files=files)
         if not novel:
+            if self.context_policy.blind:
+                raise _RejectedEdit("proposal not admitted; try a different proposal")
             raise _RejectedEdit(
                 f"candidate is structurally too similar to {closest_id!r} "
                 f"(similarity={sim:.3f} >= threshold={self.novelty_filter.threshold:.3f}); "
@@ -513,6 +571,8 @@ class TextRewrite:
         batch_size: int = 1,
         deadline: float | None = None,
     ) -> Candidate | None:
+        if not self._context_parent_allowed(parent):
+            return None
         # Worker results can include held-out measurements alongside the search metric.
         with self._lock:
             recent_rows = tuple(self._recent.get(spec.campaign_id, ()))
@@ -574,6 +634,9 @@ class TextRewrite:
             context["recent_rejected_edits"] = rejected_edits
         if diagnoses:
             context["recent_diagnoses"] = [record for _, record in diagnoses]
+        context = self._private_context(context)
+        if self.context_policy.blind:
+            failure = None  # Shared runtime diagnostics are not trusted prompt context.
         if failure is not None:
             failure_payload: dict[str, Any] = {
                 "attempt_number": failure.attempt.number,
@@ -623,7 +686,11 @@ class TextRewrite:
             try:
                 return self._edit(parent, raw)
             except (_RejectedEdit, ValidationError) as exc:
-                error_message = _format_edit_error(exc)
+                error_message = (
+                    "proposal not admitted; return a valid, distinct proposal"
+                    if self.context_policy.blind
+                    else _format_edit_error(exc)
+                )
                 self._record_rejected_edit(spec.campaign_id, error_message)
                 can_retry = attempt < self.max_edit_retries and (
                     deadline is None
@@ -704,6 +771,8 @@ class TextRewrite:
         *,
         failure: Result | None = None,
     ) -> list[Candidate]:
+        if self.context_policy.blind:
+            failure = None
         if failure is not None:
             clock = asyncio.get_running_loop()
             end = clock.time() + spec.proposal_timeout_seconds

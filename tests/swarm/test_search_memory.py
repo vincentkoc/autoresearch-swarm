@@ -18,6 +18,7 @@ from research_swarm.swarm.events import search_checkpoint
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result
 from research_swarm.swarm.loop import SwarmLoop, _trial
 from research_swarm.swarm.operators import TextRewrite
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 from research_swarm.swarm.scratchpad import ProgramEvolver, Scratchpad
 from research_swarm.swarm.store import SQLiteStore
@@ -60,6 +61,7 @@ def portfolio(spec: CampaignSpec) -> SearchPortfolio:
     return SearchPortfolio(
         spec,
         {op.name: op},
+        context_policy=ContextPolicy(blind=False, coordination=False),
         program="Initial strategy",
         evolve_program=True,
         scratchpad_interval=2,
@@ -193,6 +195,7 @@ async def test_interrupted_ask_checkpoints_meta_and_resumes_without_redistillati
     interrupted = Interrupted(
         spec,
         {op.name: op},
+        context_policy=ContextPolicy(blind=False, coordination=False),
         scratchpad_interval=2,
         program="Initial strategy",
         evolve_program=True,
@@ -307,6 +310,7 @@ async def test_cancelled_meta_refresh_preserves_window_and_pending_rollback(
     cancelled = SearchPortfolio(
         spec,
         {op.name: op},
+        context_policy=ContextPolicy(blind=False, coordination=False),
         scratchpad_interval=2,
         program="Initial strategy",
         evolve_program=True,

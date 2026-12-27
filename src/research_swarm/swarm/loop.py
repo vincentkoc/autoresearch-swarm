@@ -298,6 +298,28 @@ class SwarmLoop:
                 )
         return offset + len(observations)
 
+    def _sync_context_exclusions(self, proposer: Proposer) -> None:
+        hook = getattr(proposer, "set_context_exclusions", None)
+        if callable(hook):
+            hook(tuple(sorted(self._audit_rejected)))
+
+    def _discard_unsubmitted(
+        self,
+        proposer: Proposer,
+        batch: Sequence[Candidate],
+        submitted_trial_ids: set[str],
+        seen: set[str],
+    ) -> None:
+        discard = getattr(proposer, "discard", None)
+        if not callable(discard):
+            return
+        for candidate in batch:
+            if not isinstance(candidate, Candidate):
+                continue
+            trial_id = _trial(self.spec, candidate).trial_id
+            if trial_id not in submitted_trial_ids and trial_id not in seen:
+                discard(candidate)
+
     def _eligible(self, result: Result) -> bool:
         return (
             not self._rejected
@@ -587,6 +609,7 @@ class SwarmLoop:
                 approved.append(candidate)
             else:
                 rejected.append((candidate, check))
+                self._audit_rejected.add(candidate_key(candidate))
                 self._record_rejection(candidate, check, stage="static")
                 self.verification_rejections.append((candidate.candidate_id, check))
                 _LOGGER.warning(
@@ -668,9 +691,11 @@ class SwarmLoop:
                 entry["candidate_key"] for entry in read_rejections(s.campaign_id)
             )
             self._rejected.update(self._audit_rejected)
+        self._sync_context_exclusions(proposer)
         cursor = await self._restore_campaign_history(
             proposer, recorded, cursor, defer_confirm, checkpoints, binding
         )
+        self._sync_context_exclusions(proposer)
         self._checkpoint_proposer = None
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
@@ -752,6 +777,7 @@ class SwarmLoop:
                 elif _cost_exhausted():
                     reason = "cost_limit"
                 elif room > 0 and remaining_seconds() > 0 and cursor != exhausted_after:
+                    self._sync_context_exclusions(proposer)
                     try:
                         async with asyncio.timeout(
                             min(s.proposal_timeout_seconds, remaining_seconds())
@@ -793,6 +819,9 @@ class SwarmLoop:
                             )
                             if submit_batch is not None
                             else [(trial.trial_id, self.store.submit(trial)) for trial in trials]
+                        )
+                        self._discard_unsubmitted(
+                            proposer, batch, {trial_id for trial_id, _ in processed}, seen
                         )
                         for trial_id, accepted in processed:
                             queued += int(accepted)

@@ -185,6 +185,26 @@ async function key(cdp, name, text) {
   await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: name, code, windowsVirtualKeyCode});
 }
 
+// SVG geometry bounds omit stroke paint: a zero-length round-capped path has
+// a zero-area getBoundingClientRect even when its non-scaling dot is visible.
+// Probe the actual stroke at screen-pixel offsets, including diagonal radii.
+function roundMarkerStrokes(plot) {
+  const dots = [...plot.querySelectorAll('[data-dot=mark]')];
+  return dots.length > 0 && dots.every(dot => {
+    const matrix = dot.getScreenCTM();
+    if (!matrix) return false;
+    const center = dot.getPointAtLength(0).matrixTransform(matrix);
+    const inverse = matrix.inverse();
+    return Array.from({ length: 8 }, (_, index) => index * Math.PI / 4).every(angle =>
+      [3.5, 4.5].every(radius => {
+        const point = new DOMPoint(
+          center.x + radius * Math.cos(angle), center.y + radius * Math.sin(angle),
+        ).matrixTransform(inverse);
+        return dot.isPointInStroke(point) === (radius === 3.5);
+      }));
+  });
+}
+
 // The progress chart is the native Overprint plot: HTML ticks and a stretched, text-free SVG.
 async function testChart(cdp, width) {
   const chart = await cdp.evaluate(`(() => {
@@ -192,13 +212,13 @@ async function testChart(cdp, width) {
     const svg = plot.querySelector('.op-graph > svg');
     const box = svg.getBoundingClientRect();
     const graph = plot.querySelector('.op-graph').getBoundingClientRect();
-    const dots = [...plot.querySelectorAll('[data-dot=mark]')].map(dot => dot.getBoundingClientRect());
+    const roundMarkerStrokes = ${roundMarkerStrokes.toString()};
     const size = selector => parseFloat(getComputedStyle(plot.querySelector(selector)).fontSize);
     return {
       aspect: svg.getAttribute('preserveAspectRatio'),
       fills: Math.abs(box.width - graph.width) < 1 && Math.abs(box.height - graph.height) < 1,
       height: box.height,
-      round: dots.every(dot => Math.abs(dot.width - dot.height) < 1 && dot.width >= 7),
+      round: roundMarkerStrokes(plot),
       yTick: size('.op-scale span'), xTick: size('.op-ticks span'),
       yTicks: plot.querySelectorAll('.op-scale span').length,
       xTicks: [...plot.querySelectorAll('.op-ticks span')].map(tick => tick.textContent),
@@ -218,6 +238,22 @@ async function testChart(cdp, width) {
   assert.ok(chart.fills, 'SVG fills the plot box with no letterboxed gutters');
   assert.ok(chart.height >= 180 && chart.height <= 280, 'Plot height follows the clamp');
   assert.ok(chart.round, 'Dots stay circular when the plot is stretched');
+  // Negative controls prove this is not just a style/attribute presence check.
+  for (const [property, value] of [['vector-effect', 'none'], ['stroke-width', '2px']]) {
+    const accepted = await cdp.evaluate(`(() => {
+      const plot = document.querySelector('.score .op-plot');
+      const dot = plot.querySelector('[data-dot=mark]');
+      const original = dot.getAttribute('style');
+      try {
+        dot.style.setProperty(${JSON.stringify(property)}, ${JSON.stringify(value)}, 'important');
+        return (${roundMarkerStrokes.toString()})(plot);
+      } finally {
+        if (original === null) dot.removeAttribute('style');
+        else dot.setAttribute('style', original);
+      }
+    })()`);
+    assert.equal(accepted, false, `Marker check rejects ${property}: ${value}`);
+  }
   assert.ok(chart.yTick >= 12 && chart.xTick >= 12, `Axis type is legible at ${width}px`);
   assert.ok(chart.yTicks >= 3 && chart.xTicks.length >= 3);
   assert.ok(chart.xTicks.every(tick => /^\d+:\d\d$/.test(tick)), 'Clock ticks');
@@ -487,7 +523,7 @@ async function main() {
         }));
       }
       if (url.pathname.endsWith('/snapshot')) {
-        return response.end(JSON.stringify({observed_cohorts: []}));
+        return response.end(JSON.stringify({observed_cohorts: [], campaign_revision: 1, meter: {trials: 50}}));
       }
       response.setHeader('Content-Type', 'text/html');
       response.end(report);
@@ -503,7 +539,14 @@ async function main() {
       document.querySelector('form').requestSubmit()`);
     await waitUntil(() => cdp.evaluate("document.querySelector('#status').textContent.includes('Read-only capture')"),
       'Authenticated campaign render');
+    assert.equal(await cdp.evaluate("document.querySelector('#campaign').options.length"), 100);
+    assert.equal(requests.some(path => path.includes('cursor=second-page')), false,
+      'Initial campaign load stays bounded to one page');
+    await cdp.evaluate("document.querySelector('#more-campaigns').click()");
+    await waitUntil(() => cdp.evaluate("document.querySelector('#campaign').options.length === 101"),
+      'Explicit campaign pagination loads the next page');
     assert.equal(await cdp.evaluate("document.querySelector('#campaign').options.length"), 101);
+    assert.equal(await cdp.evaluate("document.querySelector('#more-campaigns').hidden"), true);
     assert.equal(await cdp.evaluate("document.querySelector('#token').value"), '');
     assert.ok(requests.some(path => path.includes('cursor=second-page')));
     const embedded = await waitUntil(async () => {
