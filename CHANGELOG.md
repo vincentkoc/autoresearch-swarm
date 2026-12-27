@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an explicit campaign-store protocol and backend registry, used by campaign
+  execution and local API/CLI store constructors. SQLite options tune connection
+  pragmas, bounded lock-acquisition retries and lease-safe heartbeat batching.
+  Schema v1 and existing queue methods are unchanged.
 - Show readable three-word candidate aliases in reports and CLI status while
   retaining UUID-backed durable IDs, exact drawer copy values and audit identity.
   Campaign-scoped CLI diff/apply and authenticated candidate lookup accept aliases;

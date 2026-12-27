@@ -583,12 +583,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
         default_state_directory,
         private_state_directory,
     )
-    from research_swarm.swarm.store import SQLiteStore
+    from research_swarm.swarm.store_backend import open_store
 
     _require_local(args, "Campaign initialization requires a local state directory")
     database = campaign_database(args.state_dir or default_state_directory())
     with private_state_directory(database.parent):
-        SQLiteStore(database)
+        open_store(database)
     _emit_json({"database": str(database)})
     return 0
 

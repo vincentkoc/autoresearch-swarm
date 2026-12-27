@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
+
+from research_swarm.swarm.store_backend import StoreOptions
 
 Schema = Literal["queue", "panels"]
 BUSY_TIMEOUT_MS = 15_000
 SCHEMA_VERSION = 1
+_T = TypeVar("_T")
+_JITTER = random.Random()
 
 QUEUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS swarm_projects (project_id TEXT PRIMARY KEY, snapshot TEXT);
@@ -184,25 +189,38 @@ def read_proposer_usage(db: sqlite3.Connection, campaign_id: str) -> dict[str, i
     }
 
 
-def _enable_wal(db: sqlite3.Connection) -> None:
-    # SQLite can return BUSY without calling its busy handler when two first
-    # openers both try to upgrade the journal mode. Retry only that upgrade.
-    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
-    while True:
+def retry_busy(operation: Callable[[], _T], *, attempts: int = 5) -> _T:
+    """Retry only a caller-proven safe operation, never a transaction body.
+
+    ``attempts`` counts retries after the initial call. SQLite's busy handler may
+    wait busy_timeout_ms on each call; backoff adds at most 250 ms per retry.
+    Non-BUSY errors (including LOCKED) and exhausted BUSY errors propagate intact.
+    """
+    if type(attempts) is not int or not 0 <= attempts <= 100:
+        raise ValueError("attempts must be an integer between 0 and 100")
+    for retry in range(attempts + 1):
         try:
-            if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
-                return
-            mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-            if mode != "wal":
-                raise sqlite3.OperationalError(f"Cannot enable WAL (journal_mode={mode})")
-            return
+            return operation()
         except sqlite3.OperationalError as exc:
             if (
                 getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY
-                or time.monotonic() >= deadline
+                or retry == attempts
             ):
                 raise
-            time.sleep(0.01)
+            ceiling = min(0.25, 0.01 * 2 ** min(retry, 5))
+            time.sleep(_JITTER.uniform(ceiling / 2, ceiling))
+    raise AssertionError("unreachable")
+
+
+def _enable_wal(db: sqlite3.Connection, *, attempts: int) -> None:
+    def enable() -> None:
+        if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            return
+        mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if mode != "wal":
+            raise sqlite3.OperationalError(f"Cannot enable WAL (journal_mode={mode})")
+
+    retry_busy(enable, attempts=attempts)
 
 
 @contextmanager
@@ -213,23 +231,37 @@ def connection(
     write: bool = False,
     read_only: bool = False,
     existing: bool = False,
+    options: StoreOptions | None = None,
 ) -> Iterator[sqlite3.Connection]:
     """Open a scoped transaction. Readers of archived queues never create or migrate files."""
     mode = "ro" if read_only else "rw" if existing else "rwc"
     target = path if mode == "rwc" else path.resolve().as_uri() + "?mode=" + mode
+    timeout_ms = options.busy_timeout_ms if options is not None else BUSY_TIMEOUT_MS
+    retries = options.write_retry_attempts if options is not None else 5
     with (
-        closing(sqlite3.connect(target, uri=mode != "rwc", timeout=BUSY_TIMEOUT_MS / 1000)) as db,
+        closing(sqlite3.connect(target, uri=mode != "rwc", timeout=timeout_ms / 1000)) as db,
         db,
     ):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute(f"PRAGMA busy_timeout={timeout_ms}")
         if not read_only:
             # Refuse incompatible files before changing journal mode.
-            _validate(db, schema)
-            _enable_wal(db)
+            retry_busy(lambda: _validate(db, schema), attempts=retries)
+            _enable_wal(db, attempts=retries)
         db.execute("PRAGMA synchronous=NORMAL")
+        if options is not None:
+            if options.cache_size_kib:
+                db.execute(f"PRAGMA cache_size={-options.cache_size_kib}")
+            db.execute(f"PRAGMA temp_store={'MEMORY' if options.temp_store_memory else 'DEFAULT'}")
+            db.execute(f"PRAGMA wal_autocheckpoint={options.wal_autocheckpoint}")
         migrate = schema is not None and not read_only
-        db.execute("BEGIN IMMEDIATE" if write or migrate else "BEGIN")
+        # Acquire the writer lock before any caller code. Never replay yielded
+        # operations, generators, side effects, or a commit with uncertain outcome.
+        retry_busy(
+            lambda: db.execute("BEGIN IMMEDIATE" if write or migrate else "BEGIN"),
+            attempts=retries,
+        )
         if schema is not None and migrate:
             version = _validate(db, schema)
             # Version zero covers fresh files and the original unversioned layouts.

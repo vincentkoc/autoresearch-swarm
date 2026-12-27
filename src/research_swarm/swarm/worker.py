@@ -90,6 +90,10 @@ class WorkerLoop:
         self.heartbeat_seconds = heartbeat_seconds
         self.lost_after_seconds = lost_after_seconds
         self._quota_ready: dict[str, float] = {}
+        configure_heartbeat = getattr(store, "set_heartbeat_interval", None)
+        if callable(configure_heartbeat):
+            # Never let optional store debouncing delay this worker's lease renewal.
+            configure_heartbeat(heartbeat_seconds)
 
     def retry_after(self, spec: CampaignSpec) -> float | None:
         """Seconds until an attempt refused by the token window can be tried again."""

@@ -23,7 +23,8 @@ from research_swarm.swarm.records import MetricDefinition
 from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.report.view import render_report_html
 from research_swarm.swarm.spec import validate_seed
-from research_swarm.swarm.store import SearchWorkLimit, SQLiteStore
+from research_swarm.swarm.store import SearchWorkLimit
+from research_swarm.swarm.store_backend import open_store
 
 
 class CandidateSubmission(BaseModel):
@@ -49,7 +50,7 @@ class CandidateSubmission(BaseModel):
 
 
 def submit_candidate(
-    database: Path,
+    database: str | Path,
     campaign_id: str,
     submission: CandidateSubmission | Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -61,7 +62,7 @@ def submit_candidate(
     validate_seed(parsed.seed)
     if parsed.fidelity is not None and (not math.isfinite(parsed.fidelity) or parsed.fidelity <= 0):
         raise ValueError("Fidelity must be positive and finite")
-    store = SQLiteStore(database)
+    store = open_store(database)
     spec = store.campaign_spec(campaign_id)
     candidate = Candidate(
         candidate_id=parsed.candidate_id,

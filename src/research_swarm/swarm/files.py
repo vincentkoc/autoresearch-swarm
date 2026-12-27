@@ -18,7 +18,7 @@ from research_swarm.swarm.private_files import (
     sync_directory,
 )
 from research_swarm.swarm.records import ID, ArtifactRef
-from research_swarm.swarm.store import SQLiteStore
+from research_swarm.swarm.store_backend import open_store
 
 
 def _copy_durable(source: BinaryIO, output: BinaryIO) -> tuple[str, int]:
@@ -30,7 +30,7 @@ def _copy_durable(source: BinaryIO, output: BinaryIO) -> tuple[str, int]:
 
 class CampaignFiles:
     def __init__(self, database: Path) -> None:
-        self.store = SQLiteStore(database)
+        self.store = open_store(database)
         self.root = database.with_name(database.name + ".files")
 
     def put(self, path: Path, media_type: str = "application/octet-stream") -> ArtifactRef:
