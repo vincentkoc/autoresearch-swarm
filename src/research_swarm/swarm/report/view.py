@@ -853,7 +853,7 @@ def render_report_html(
                 if score_val is not None
                 else "unscored"
             )
-            title_parts = [f"candidate {_short_candidate(cid)}", score_str]
+            title_parts = [cid, score_str]
             if delta_str and delta_str != "base":
                 title_parts.append(f"{delta_str} vs {reference_kind}")
             metrics_str = ""
