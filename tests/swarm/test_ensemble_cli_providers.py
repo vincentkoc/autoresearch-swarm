@@ -528,6 +528,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "outp
             "repo_dir": str(tmp_path),
             "objective": "maximize VALUE",
             "replicate": False,
+            "context": {"blind": False, "coordination": False},
         }
     )
     portfolio = opts.build(SPEC)

@@ -27,6 +27,7 @@ from research_swarm.swarm.operators import (
     UsageTotals,
 )
 from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.coordination import ContextPolicy
 from research_swarm.swarm.operators.llm import _apply_unified_diff
 from research_swarm.swarm.operators.portfolio import SearchPortfolio
 from research_swarm.swarm.store import SQLiteStore
@@ -648,7 +649,11 @@ async def test_portfolio_gates_code_crossover_until_two_parents_exist() -> None:
     )
 
     spec = replace(SPEC, candidates=())
-    portfolio = SearchPortfolio(spec, {"llm-code-diff": op_diff, "llm-code-crossover": op_cross})
+    portfolio = SearchPortfolio(
+        spec,
+        {"llm-code-diff": op_diff, "llm-code-crossover": op_cross},
+        context_policy=ContextPolicy(blind=False, coordination=False),
+    )
 
     # With only 1 parent in archive, llm-code-crossover must NOT be called.
     archive_one = [_obs(seed_a, 0.5)]

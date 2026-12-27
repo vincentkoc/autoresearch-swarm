@@ -809,22 +809,19 @@ class SwarmLoop:
                             trials = _affordable_trials(
                                 trials, seen, s.full_fidelity_work, work_left
                             )
-                        trial_list = list(trials)
-                        self._discard_unsubmitted(
-                            proposer, batch, {trial.trial_id for trial in trial_list}, seen
-                        )
                         submit_batch = getattr(self.store, "submit_proposals", None)
                         processed = (
                             submit_batch(
                                 s.campaign_id,
                                 proposed,
-                                trial_list,
+                                trials,
                                 timed_out=reason == "proposal_timeout",
                             )
                             if submit_batch is not None
-                            else [
-                                (trial.trial_id, self.store.submit(trial)) for trial in trial_list
-                            ]
+                            else [(trial.trial_id, self.store.submit(trial)) for trial in trials]
+                        )
+                        self._discard_unsubmitted(
+                            proposer, batch, {trial_id for trial_id, _ in processed}, seen
                         )
                         for trial_id, accepted in processed:
                             queued += int(accepted)
