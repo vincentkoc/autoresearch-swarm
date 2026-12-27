@@ -117,7 +117,7 @@ def parser() -> argparse.ArgumentParser:
         "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
     )
     diff_cmd.add_argument(
-        "--candidate", help="Candidate ID (defaults to selected or best scored candidate)"
+        "--candidate", help="Candidate ID or human alias (defaults to selected or best scored)"
     )
     diff_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
     apply_cmd = commands.add_parser(
@@ -127,7 +127,7 @@ def parser() -> argparse.ArgumentParser:
         "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
     )
     apply_cmd.add_argument(
-        "--candidate", help="Candidate ID (defaults to selected or best scored candidate)"
+        "--candidate", help="Candidate ID or human alias (defaults to selected or best scored)"
     )
     apply_cmd.add_argument("--db", type=Path, help="Local swarm campaign database")
     apply_cmd.add_argument(
