@@ -7,11 +7,13 @@ import json
 import math
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -25,6 +27,7 @@ from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Re
 from research_swarm.swarm.panels import Calibration, Decision
 from research_swarm.swarm.resources import PRICE_FIELDS
 from research_swarm.swarm.spec import search_work
+from research_swarm.swarm.store_backend import HeartbeatUpdate, StoreOptions
 
 _TRIAL = """SELECT t.*, c.payload FROM swarm_trials t JOIN swarm_candidates c
             USING (campaign_id, candidate_id)"""
@@ -125,13 +128,28 @@ class SearchWorkLimit(ValueError):
 class SQLiteStore:
     """Campaign-local queues with atomic claim, cost reservation and attempt completion."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, options: StoreOptions | None = None) -> None:
         self.path = path
-        with connection(path, schema="queue"):
+        self.options = options if options is not None else StoreOptions()
+        self._heartbeat_lock = RLock()
+        self._heartbeat_interval = self.options.heartbeat_min_interval_seconds
+        self._heartbeat_progress: OrderedDict[str, str] = OrderedDict()
+        with connection(path, schema="queue", options=self.options):
             pass
 
+    def set_heartbeat_interval(self, seconds: float) -> None:
+        """Cap debouncing at the shortest worker renewal interval using this store.
+
+        A worker calls this before claiming; zero disables debounce for unknown
+        lease durations. This is an optional capability, not a worker port change.
+        """
+        if isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Heartbeat interval must be finite and non-negative")
+        with self._heartbeat_lock:
+            self._heartbeat_interval = min(self._heartbeat_interval, seconds)
+
     def register_project(self, project_id: str, snapshot: dict[str, Any]) -> None:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             db.execute(
                 "INSERT INTO swarm_projects(project_id,snapshot) VALUES(?,?) "
                 "ON CONFLICT(project_id) DO UPDATE SET snapshot=excluded.snapshot",
@@ -154,7 +172,7 @@ class SQLiteStore:
             raise ValueError("Trial, worker and attempt limits must be positive")
         if spec.max_cost is not None:
             _cost(spec.max_cost)
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             db.execute(
                 "INSERT OR IGNORE INTO swarm_projects(project_id) VALUES(?)", (spec.project_id,)
             )
@@ -243,7 +261,7 @@ class SQLiteStore:
         self._record_panel_evidence(campaign_id, binding, kind, evidence)
 
     def has_panel_checkpoint(self, campaign_id: str, key: str) -> bool:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return (
                 db.execute(
                     "SELECT 1 FROM swarm_events WHERE campaign_id=? AND kind='panel_checkpoint' "
@@ -262,7 +280,7 @@ class SQLiteStore:
     def _record_panel_evidence(
         self, campaign_id: str, binding: str, kind: str, evidence: dict[str, Any]
     ) -> None:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             db.execute(
                 "INSERT INTO swarm_events(campaign_id,kind,at,panel_evidence) "
                 "SELECT campaign_id,?,?,? FROM swarm_campaigns "
@@ -283,14 +301,14 @@ class SQLiteStore:
         return saved
 
     def campaign_spec(self, campaign_id: str) -> CampaignSpec:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             saved = self._saved_spec(db, campaign_id)
             saved.pop("price_schema", None)
         return TypeAdapter(CampaignSpec).validate_json(_json(saved), strict=True)
 
     def attempt_owner(self, attempt_id: str) -> tuple[str, str] | None:
         """Return the (campaign_id, worker_id) that claimed this attempt."""
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             row = db.execute(
                 "SELECT t.campaign_id, a.worker_id "
                 "FROM swarm_attempts a JOIN swarm_trials t USING (trial_id) "
@@ -306,7 +324,7 @@ class SQLiteStore:
         self, campaign_id: str, worker_id: str, attempt_id: str, *, write: bool = False
     ) -> Iterator[tuple[Attempt, Result | None] | None]:
         """Return the current claim or terminal result, fenced against reassignment."""
-        with connection(self.path, write=write) as db:
+        with connection(self.path, options=self.options, write=write) as db:
             row = db.execute(
                 _ATTEMPT + " WHERE t.campaign_id=? AND a.worker_id=? AND a.attempt_id=? "
                 "AND a.number=t.attempt_count",
@@ -324,17 +342,17 @@ class SQLiteStore:
             yield attempt, result
 
     def deadline(self, campaign_id: str) -> float | None:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return _deadline(db, campaign_id, _spec(db, campaign_id).get("max_hours"))
 
     def search_checkpoint(self, campaign_id: str) -> dict[str, Any] | None:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return search_checkpoint(db, campaign_id)
 
     def record_search_checkpoint(self, campaign_id: str, state: dict[str, Any]) -> None:
         """Save an exact result-prefix checkpoint, avoiding unchanged duplicate events."""
         payload = _json(state)
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             _spec(db, campaign_id)
             previous = search_checkpoint(db, campaign_id)
             if previous is not None and _json(previous) == payload:
@@ -350,7 +368,7 @@ class SQLiteStore:
     ) -> None:
         if stage not in {"static", "audit"}:
             raise ValueError("Unknown verifier rejection stage")
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             _spec(db, campaign_id)
             db.execute(
                 "INSERT INTO swarm_events(campaign_id,kind,at,payload) VALUES(?,?,?,?)",
@@ -358,7 +376,7 @@ class SQLiteStore:
             )
 
     def audit_rejections(self, campaign_id: str) -> list[dict[str, Any]]:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return event_payloads(db, campaign_id, "verifier_audit_rejected")
 
     def record_proposer_usage(
@@ -375,7 +393,7 @@ class SQLiteStore:
         in_tok = _nonnegative_int(input_tokens, "input_tokens")
         out_tok = _nonnegative_int(output_tokens, "output_tokens")
         charge = _cost(cost)
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             _spec(db, campaign_id)
             if not (req or in_tok or out_tok or charge):
                 return
@@ -395,12 +413,12 @@ class SQLiteStore:
 
     def proposer_usage(self, campaign_id: str) -> dict[str, int | float]:
         """Return cumulative persisted LLM proposer usage and cost for a campaign."""
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return read_proposer_usage(db, campaign_id)
 
     def spent_cost(self, campaign_id: str) -> float:
         """Return cumulative attempt charges (including active reserves) plus proposer cost."""
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return float(_spent_cost_decimal(db, campaign_id))
 
     @staticmethod
@@ -446,7 +464,7 @@ class SQLiteStore:
         return True
 
     def submit(self, trial: Trial) -> bool:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             return self._submit(db, trial)
 
     def submit_proposals(
@@ -462,7 +480,7 @@ class SQLiteStore:
             raise ValueError("Invalid returned candidate count for this ask")
         processed: list[tuple[str, bool]] = []
         error: Exception | None = None
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             db.execute("SAVEPOINT candidate")
             try:
                 for trial in trials:
@@ -503,7 +521,7 @@ class SQLiteStore:
         *,
         reserve_cost: float | Callable[[Trial], float] = 0.0,
     ) -> Attempt | None:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             spec = _spec(db, campaign_id)
             deadline = _deadline(db, campaign_id, spec.get("max_hours"))
             if deadline is not None and time.time() >= deadline:
@@ -552,18 +570,83 @@ class SQLiteStore:
             _event(db, campaign_id, "claimed", trial.trial_id, attempt.attempt_id)
             return attempt
 
-    def heartbeat(self, attempt_id: str, *, cost: float = 0.0) -> bool:
-        with connection(self.path, write=True) as db:
-            updated = db.execute(
-                "UPDATE swarm_attempts SET heartbeat_at=?,cost=max(cost,?) "
-                "WHERE attempt_id=? AND observation IS NULL",
-                (time.time(), _cost(cost), attempt_id),
-            )
-            return bool(updated.rowcount)
+    def heartbeat(
+        self,
+        attempt_id: str,
+        *,
+        cost: float = 0.0,
+        progress: str | None = None,
+        force: bool = False,
+    ) -> bool:
+        return self.batch_heartbeat([HeartbeatUpdate(attempt_id, cost, progress, force)])[
+            attempt_id
+        ]
+
+    def batch_heartbeat(self, updates: Iterable[HeartbeatUpdate]) -> dict[str, bool]:
+        """Refresh a pool in one transaction; skip only verified live, unchanged rows.
+
+        Repeated IDs are rejected before any writes. Progress is a local debounce
+        hint, not durable telemetry; persist workload progress in result feedback.
+        """
+        pending = list(updates)
+        if len({update.attempt_id for update in pending}) != len(pending):
+            raise ValueError("Batch heartbeats require distinct attempt IDs")
+        for update in pending:
+            _cost(update.cost)
+            if update.progress is not None and not isinstance(update.progress, str):
+                raise ValueError("Heartbeat progress must be a string or None")
+        if not pending:
+            return {}
+        accepted: dict[str, bool] = {}
+        due: list[HeartbeatUpdate] = []
+        with self._heartbeat_lock:
+            if self.options.batched_heartbeats and self._heartbeat_interval > 0:
+                with connection(self.path, options=self.options) as db:
+                    now = time.time()
+                    for update in pending:
+                        row = db.execute(
+                            "SELECT heartbeat_at,started_at,cost,observation FROM swarm_attempts "
+                            "WHERE attempt_id=?",
+                            (update.attempt_id,),
+                        ).fetchone()
+                        if row is None or row["observation"] is not None:
+                            accepted[update.attempt_id] = False
+                            self._heartbeat_progress.pop(update.attempt_id, None)
+                        elif (
+                            not update.force
+                            and row["heartbeat_at"] > row["started_at"]
+                            and 0 <= now - row["heartbeat_at"] < self._heartbeat_interval
+                            and update.cost <= row["cost"]
+                            and update.progress == self._heartbeat_progress.get(update.attempt_id)
+                        ):
+                            accepted[update.attempt_id] = True
+                        else:
+                            due.append(update)
+            else:
+                due = pending
+            if due:
+                with connection(self.path, options=self.options, write=True) as db:
+                    now = time.time()
+                    for update in due:
+                        updated = db.execute(
+                            "UPDATE swarm_attempts SET heartbeat_at=?,cost=max(cost,?) "
+                            "WHERE attempt_id=? AND observation IS NULL",
+                            (now, update.cost, update.attempt_id),
+                        )
+                        accepted[update.attempt_id] = bool(updated.rowcount)
+                # Publish debounce hints only after a successful commit. Eviction
+                # merely forces an extra write; it can never acknowledge stale work.
+                for update in due:
+                    self._heartbeat_progress.pop(update.attempt_id, None)
+                    if accepted[update.attempt_id] and update.progress is not None:
+                        self._heartbeat_progress[update.attempt_id] = update.progress
+                while len(self._heartbeat_progress) > 1024:
+                    self._heartbeat_progress.popitem(last=False)
+        return accepted
 
     def workload_started(self, attempt_id: str) -> None:
         """Timestamp the first acknowledged subprocess launch for a live claim."""
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             db.execute(
                 "INSERT INTO swarm_events(campaign_id,kind,at,trial_id,attempt_id) "
                 "SELECT t.campaign_id,'workload_started',?,t.trial_id,a.attempt_id "
@@ -592,7 +675,7 @@ class SQLiteStore:
         _event(db, row["campaign_id"], "finished", row["trial_id"], row["attempt_id"])
 
     def report(self, result: Result) -> bool:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             row = db.execute(
                 _ATTEMPT + " WHERE a.attempt_id=? AND a.observation IS NULL",
                 (result.attempt.attempt_id,),
@@ -606,7 +689,7 @@ class SQLiteStore:
             return True
 
     def requeue_expired(self, campaign_id: str, before: float) -> int:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             spec = _spec(db, campaign_id)
             rows = db.execute(
                 _ATTEMPT + " WHERE t.campaign_id=? AND a.observation IS NULL "
@@ -625,7 +708,7 @@ class SQLiteStore:
 
     def trial_fidelities(self, campaign_id: str) -> dict[str, float]:
         """Read the admitted IDs and fidelities from one queue snapshot."""
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return dict(
                 db.execute(
                     "SELECT trial_id, fidelity FROM swarm_trials WHERE campaign_id=?",
@@ -634,7 +717,7 @@ class SQLiteStore:
             )
 
     def trials(self, campaign_id: str) -> list[Trial]:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             return [
                 _trial(row)
                 for row in db.execute(
@@ -643,7 +726,7 @@ class SQLiteStore:
             ]
 
     def results(self, campaign_id: str, *, after: int = 0) -> list[Result]:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             results = []
             for row in db.execute(
                 _ATTEMPT + " JOIN swarm_events e ON e.attempt_id=a.attempt_id "
@@ -658,7 +741,7 @@ class SQLiteStore:
 
     def queue_depth(self, campaign_id: str) -> tuple[int, int]:
         """Return queued and running trial counts from the same snapshot."""
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             row = db.execute(
                 "SELECT count(*) FILTER (WHERE status='queued'), "
                 "count(*) FILTER (WHERE status='running') "
@@ -671,14 +754,14 @@ class SQLiteStore:
         return sum(self.queue_depth(campaign_id))
 
     def exhausted_after(self, campaign_id: str) -> int | None:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             row = db.execute(
                 "SELECT exhausted_after FROM swarm_campaigns WHERE campaign_id=?", (campaign_id,)
             ).fetchone()
         return row[0] if row is not None else None
 
     def mark_exhausted(self, campaign_id: str, observations: int) -> None:
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             db.execute(
                 "UPDATE swarm_campaigns SET exhausted_after=? WHERE campaign_id=? "
                 "AND (exhausted_after IS NULL OR exhausted_after < ?)",
@@ -686,7 +769,7 @@ class SQLiteStore:
             )
 
     def incumbent(self, campaign_id: str) -> tuple[str, float | None, int] | None:
-        with connection(self.path) as db:
+        with connection(self.path, options=self.options) as db:
             row = db.execute(
                 "SELECT selected_trial_id,ranking FROM swarm_campaigns WHERE campaign_id=?",
                 (campaign_id,),
@@ -704,7 +787,7 @@ class SQLiteStore:
         if replicates < 1:
             raise ValueError("A ranking requires at least one replicate")
         ranking = _json([score, replicates])
-        with connection(self.path, write=True) as db:
+        with connection(self.path, options=self.options, write=True) as db:
             if not db.execute(
                 "SELECT 1 FROM swarm_trials WHERE campaign_id=? AND trial_id=? AND status='ok'",
                 (campaign_id, trial_id),

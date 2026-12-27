@@ -188,7 +188,8 @@ def worker_router(database: Path, grant: WorkerGrant | Sequence[WorkerGrant]) ->
     def heartbeat(attempt_id: str, request: Request) -> bool:
         grant_item, worker_id = attempt_auth_for(request)
         attempt, _ = current(grant_item, worker_id, attempt_id)
-        return store.heartbeat(attempt_id, cost=charge(grant_item, attempt))
+        # The remote worker's lease interval is not negotiated by this protocol.
+        return store.heartbeat(attempt_id, cost=charge(grant_item, attempt), force=True)
 
     @router.post("/{attempt_id}/report", dependencies=attempt_secured)
     def report(attempt_id: str, body: Observation, request: Request) -> bool:

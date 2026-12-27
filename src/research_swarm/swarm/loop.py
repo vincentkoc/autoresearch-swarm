@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from itertools import chain, islice, product
+from time import monotonic
 from typing import Any, Protocol, runtime_checkable
 from uuid import NAMESPACE_URL, uuid5
 
@@ -36,6 +37,7 @@ from research_swarm.swarm.selection import (
     evaluate_replicated,
 )
 from research_swarm.swarm.spec import search_work, validate_seed
+from research_swarm.swarm.store_backend import StoreOptions
 from research_swarm.swarm.verifier import (
     CandidateVerifier,
     PromotionAuditor,
@@ -194,6 +196,7 @@ class SwarmLoop:
         panels: PanelPolicy | None = None,
         verifier: CandidateVerifier | None = None,
         on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+        options: StoreOptions | None = None,
     ) -> None:
         self.spec = spec
         self.store = store
@@ -204,6 +207,15 @@ class SwarmLoop:
         self.panels = panels
         self.verifier = verifier
         self.on_result = on_result
+        stored_options = getattr(store, "options", None)
+        self.options = (
+            options
+            if options is not None
+            else (stored_options if isinstance(stored_options, StoreOptions) else StoreOptions())
+        )
+        self._checkpoint_results = 0
+        self._checkpoint_at = monotonic()
+        self._checkpoint_proposer: Proposer | None = None
         self._panel_binding: str | None = None
         effective_replicates = max(spec.min_replicates, spec.confirmation_replicates)
         self.population = Population(spec, min_replicates=effective_replicates)
@@ -218,11 +230,29 @@ class SwarmLoop:
         self._observed_trials: set[str] = set()
         self._needs_confirm: bool = False
 
-    def _checkpoint_search(self, proposer: Proposer) -> None:
+    def _checkpoint_search(
+        self, proposer: Proposer, *, results: int = 0, force: bool = False
+    ) -> None:
+        self._checkpoint_results += results
+        now = monotonic()
+        if (
+            self.options.cadenced_checkpoints
+            and not force
+            and self._checkpoint_results < self.options.checkpoint_every_n_results
+            and now - self._checkpoint_at < self.options.checkpoint_min_interval_seconds
+        ):
+            return
         snapshot = getattr(proposer, "checkpoint_state", None)
         record = getattr(self.store, "record_search_checkpoint", None)
         if callable(snapshot) and callable(record):
             record(self.spec.campaign_id, snapshot())
+            self._checkpoint_results = 0
+            self._checkpoint_at = now
+
+    def flush_search_checkpoint(self) -> None:
+        """Synchronously persist the current, fully restored proposer state."""
+        if self._checkpoint_proposer is not None:
+            self._checkpoint_search(self._checkpoint_proposer, force=True)
 
     def _record_rejection(
         self, candidate: Candidate, rejection: VerificationResult, *, stage: str
@@ -245,8 +275,12 @@ class SwarmLoop:
         for result in observations:
             self.population.add(result)
             self._observed_trials.add(result.attempt.trial.trial_id)
+            # A failing plugin may leave partial state. Keep the last durable
+            # checkpoint replayable rather than flushing a half-applied tell.
+            self._checkpoint_proposer = None
             proposer.tell(result)
-            self._checkpoint_search(proposer)
+            self._checkpoint_proposer = proposer
+            self._checkpoint_search(proposer, results=1)
             if result.status == "ok":
                 if confirm or self.panels is None:
                     await self._select(confirm=True)
@@ -407,6 +441,8 @@ class SwarmLoop:
             return
 
     def _save(self, best: Ranked) -> None:
+        if best != self.incumbent:
+            self.flush_search_checkpoint()
         self.store.select(
             self.spec.campaign_id,
             best.result.attempt.trial.trial_id,
@@ -504,6 +540,9 @@ class SwarmLoop:
                 s.campaign_id, json.dumps([binding, cursor + len(recorded), incumbent])
             )
         )
+        # All memory restoration and result replay succeeded. A selection made
+        # while resuming must have the same durable boundary as a new selection.
+        self._checkpoint_proposer = proposer
         if recorded and not checkpoint_matched:
             if defer_confirm:
                 if any(result.status == "ok" for result in recorded):
@@ -572,6 +611,15 @@ class SwarmLoop:
         return dict(read_usage()) if callable(read_usage) else None
 
     async def run(self, *, retry_exhausted: bool = False) -> RunSummary:
+        self._checkpoint_proposer = None
+        try:
+            return await self._run(retry_exhausted=retry_exhausted)
+        finally:
+            # Includes cancellation, callback/selection failures and clean pauses.
+            # A failed restore must not replace a previously valid checkpoint.
+            self.flush_search_checkpoint()
+
+    async def _run(self, *, retry_exhausted: bool = False) -> RunSummary:
         s = self.spec
         effective_mode = self._resolve_evaluation_mode()
         defer_confirm = self.panels is not None and s.confirm_policy == "end"
@@ -620,9 +668,11 @@ class SwarmLoop:
         cursor = await self._restore_campaign_history(
             proposer, recorded, cursor, defer_confirm, checkpoints, binding
         )
+        self._checkpoint_proposer = None
         restore = getattr(proposer, "restore_trials", None)
         if restore is not None:
             restore(previous)
+        self._checkpoint_proposer = proposer
 
         read_usage = getattr(proposer, "proposer_usage", None)
         record_proposer_usage = getattr(self.store, "record_proposer_usage", None)
@@ -709,7 +759,9 @@ class SwarmLoop:
                         reason = "proposal_timeout"
                     finally:
                         _flush_proposer_usage()
-                        self._checkpoint_search(proposer)
+                        # ask() may distill non-replayable memory even with no
+                        # new results. Persist it on success, timeout or interruption.
+                        self._checkpoint_search(proposer, force=True)
                     if not isinstance(batch, Sequence) or isinstance(
                         batch, (str, bytes, bytearray)
                     ):
@@ -848,7 +900,6 @@ class SwarmLoop:
                 s.campaign_id, binding, json.dumps([binding, cursor, ranking])
             )
         _flush_proposer_usage()
-        self._checkpoint_search(proposer)
         archive = self.population.archive
         return RunSummary(
             s.campaign_id,

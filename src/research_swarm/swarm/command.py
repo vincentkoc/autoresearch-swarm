@@ -17,7 +17,7 @@ from research_swarm.swarm.loop import QueueProposer, SwarmLoop, candidate_key
 from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.report import _read
 from research_swarm.swarm.spec import load_spec, validate_seed
-from research_swarm.swarm.store import SQLiteStore
+from research_swarm.swarm.store_backend import StoreOptions, open_store, sqlite_path
 from research_swarm.swarm.verifier import from_spec as verifier_from_spec
 from research_swarm.swarm.worker import from_spec
 
@@ -59,17 +59,21 @@ def _check_archived_seeds(database: Path, campaign_id: str) -> None:
 
 def run_spec(
     spec: CampaignSpec,
-    database: Path,
+    database: str | Path,
     *,
     retry_exhausted: bool = False,
     on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+    store_options: StoreOptions | None = None,
 ) -> tuple[dict[str, Any], int]:
     if spec.proposer == "queue" and not spec.wait_for_candidates:
         spec = replace(spec, wait_for_candidates=True)
-    _check_archived_seeds(database, spec.campaign_id)
+    local_path = sqlite_path(database)
+    if local_path is not None:
+        _check_archived_seeds(local_path, spec.campaign_id)
     backend = campaign_backend(spec)
-    database.parent.mkdir(parents=True, exist_ok=True)
-    store = SQLiteStore(database)
+    if local_path is not None:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+    store = open_store(database, options=store_options)
     worker: Worker
     if spec.worker:
         worker = _factory(spec.worker)(spec, store, backend)
@@ -93,6 +97,7 @@ def run_spec(
         panels=_factory(spec.panel_policy)(spec) if spec.panel_policy else None,
         verifier=verifier,
         on_result=on_result,
+        options=store_options,
     )
 
     async def _run() -> Any:
@@ -118,14 +123,16 @@ def run_spec(
 
 def run_campaign(
     path: Path,
-    database: Path,
+    database: str | Path,
     *,
     retry_exhausted: bool = False,
     on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+    store_options: StoreOptions | None = None,
 ) -> tuple[dict[str, Any], int]:
     return run_spec(
         load_spec(path),
         database,
         retry_exhausted=retry_exhausted,
         on_result=on_result,
+        store_options=store_options,
     )
