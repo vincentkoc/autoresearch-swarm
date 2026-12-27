@@ -241,6 +241,8 @@ def _prepare_workspace(
         for rel_path, new_content in patched.items():
             if new_content != base_files.get(rel_path):
                 target = workspace_root / PurePosixPath(rel_path)
+                if not target.parent.resolve().is_relative_to(workspace_root):
+                    raise ValueError(f"diff target {rel_path!r} escapes copied workspace")
                 if target.is_symlink():
                     target.unlink()
                 target.write_text(new_content, encoding="utf-8")
@@ -331,7 +333,13 @@ class LocalBackend:
             candidate_diff = attempt.trial.candidate.diff
             try:
                 await asyncio.to_thread(
-                    _prepare_workspace, Path(spec.task_dir), workspace, candidate_diff
+                    # Unchanged evaluators/helpers must stay in the trial tree when
+                    # they resolve __file__; overlay symlinks bypass candidate edits.
+                    _prepare_workspace,
+                    Path(spec.task_dir),
+                    workspace,
+                    candidate_diff,
+                    copy_all=True,
                 )
             except (OSError, ValueError, UnicodeDecodeError) as error:
                 prefix = (
