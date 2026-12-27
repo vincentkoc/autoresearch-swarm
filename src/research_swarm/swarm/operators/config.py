@@ -176,6 +176,8 @@ class SearchOptions(BaseModel):
     min_replicates: int = Field(default=2, ge=2)
     seed_std: float = Field(default=0.0, ge=0)
     threshold: float = Field(default=1.96, ge=0)
+    min_improvement_margin: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    require_confirmation_for_parents: bool | None = None
     replicate: bool = True
     provider: ProviderName = "ollama"
     model: str | None = None
@@ -228,11 +230,17 @@ class SearchOptions(BaseModel):
         return self
 
     def selection(self, spec: CampaignSpec) -> ReplicatedSelection:
+        margin = (
+            self.min_improvement_margin
+            if self.min_improvement_margin is not None
+            else spec.min_improvement_margin
+        )
         return ReplicatedSelection(
             spec,
-            min_replicates=self.min_replicates,
+            min_replicates=max(self.min_replicates, spec.confirmation_replicates),
             seed_std=self.seed_std,
             threshold=self.threshold,
+            min_improvement_margin=margin,
         )
 
     def _build_llm_operator(
@@ -391,7 +399,11 @@ class SearchOptions(BaseModel):
             exploration=self.exploration,
             family_cap=self.family_cap,
             family_trial_limit=self.family_trial_limit,
-            selection=self.selection(spec) if self.replicate else None,
+            selection=(
+                self.selection(spec)
+                if (self.replicate or spec.confirmation_replicates > 1)
+                else None
+            ),
             parent_selection=self.parent_selection,
             cmp_weight=self.cmp_weight,
             pareto_metrics=self.pareto_metrics,
@@ -402,6 +414,8 @@ class SearchOptions(BaseModel):
             scratchpad_interval=self.scratchpad_interval,
             program_file=resolved_program_file,
             evolve_program=self.evolve_program,
+            require_confirmation_for_parents=self.require_confirmation_for_parents,
+            min_improvement_margin=self.min_improvement_margin,
         )
 
 
@@ -411,7 +425,7 @@ def _options(spec: CampaignSpec) -> SearchOptions:
         raise ValueError("options.search must be a mapping")
     options = {**spec.search, **(raw_opt_search or {})}
     options.setdefault("space", spec.search_space)
-    options.setdefault("min_replicates", max(2, spec.min_replicates))
+    options.setdefault("min_replicates", max(2, spec.min_replicates, spec.confirmation_replicates))
     return SearchOptions.model_validate(options)
 
 

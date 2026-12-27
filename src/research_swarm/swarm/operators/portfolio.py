@@ -50,7 +50,17 @@ from research_swarm.swarm.scratchpad import (
     Scratchpad,
     distill_scratchpad,
 )
-from research_swarm.swarm.selection import Parent, compare_seeds, island_parents
+from research_swarm.swarm.selection import (
+    ConstraintEvaluation,
+    FalsificationRecord,
+    Parent,
+    ReplicatedEvaluation,
+    compare_seeds,
+    evaluate_constraints,
+    evaluate_replicated,
+    island_parents,
+    merge_constraint_evaluations,
+)
 
 ParentSelectionMode = Literal["island", "cmp", "pareto", "map_elites"]
 
@@ -164,53 +174,52 @@ class ReplicatedSelection:
         min_replicates: int = 2,
         seed_std: float = 0.0,
         threshold: float = 1.96,
+        min_improvement_margin: float | None = None,
     ) -> None:
         self.spec = spec
         self.min_replicates = min_replicates
         self.seed_std = seed_std
         self.threshold = threshold
-        compare_seeds({}, {}, min_replicates=min_replicates, seed_std=seed_std, threshold=threshold)
+        self.min_improvement_margin = (
+            spec.min_improvement_margin
+            if min_improvement_margin is None
+            else float(min_improvement_margin)
+        )
+        self.last_evaluation: ReplicatedEvaluation | None = None
+        compare_seeds(
+            {},
+            {},
+            min_replicates=min_replicates,
+            seed_std=seed_std,
+            threshold=threshold,
+            min_improvement_margin=self.min_improvement_margin,
+        )
+
+    def evaluate(self, archive: Sequence[Result]) -> ReplicatedEvaluation:
+        evaluation = evaluate_replicated(
+            self.spec,
+            archive,
+            key_fn=candidate_key,
+            min_replicates=self.min_replicates,
+            seed_std=self.seed_std,
+            threshold=self.threshold,
+            min_improvement_margin=self.min_improvement_margin,
+        )
+        self.last_evaluation = evaluation
+        return evaluation
 
     def groups(self, archive: Sequence[Result]) -> dict[str, dict[int, Result]]:
-        groups: dict[str, dict[int, Result]] = defaultdict(dict)
-        for result in archive:
-            trial = result.attempt.trial
-            score = result.metrics.get(self.spec.metric)
-            if (
-                trial.campaign_id == self.spec.campaign_id
-                and trial.fidelity == self.spec.fidelity
-                and result.status == "ok"
-                and score is not None
-                and math.isfinite(score)
-            ):
-                groups[candidate_key(trial.candidate)].setdefault(trial.seed, result)
-        return groups
+        return self.evaluate(archive).groups
+
+    def falsified(self, archive: Sequence[Result]) -> dict[str, FalsificationRecord]:
+        return self.evaluate(archive).falsified
 
     def __call__(self, archive: Sequence[Result]) -> Ranked | None:
-        leader: dict[int, float] = {}
-        representative = None
-        for replicates in self.groups(archive).values():
-            scores = {seed: r.metrics[self.spec.metric] for seed, r in replicates.items()}
-            if len(scores) < self.min_replicates:
-                continue
-            if (
-                leader
-                and compare_seeds(
-                    leader,
-                    scores,
-                    minimize=self.spec.direction == "minimize",
-                    min_replicates=self.min_replicates,
-                    seed_std=self.seed_std,
-                    threshold=self.threshold,
-                ).decision
-                != "promote"
-            ):
-                continue
-            mean = fmean(scores.values())
-            result = replicates[min(scores, key=lambda seed: abs(scores[seed] - mean))]
-            representative = Ranked(result, mean, len(scores))
-            leader = scores
-        return representative
+        evaluation = self.evaluate(archive)
+        if evaluation.selected is None:
+            return None
+        result, mean, replicates = evaluation.selected
+        return Ranked(result, mean, replicates)
 
 
 class SearchPortfolio:
@@ -239,6 +248,8 @@ class SearchPortfolio:
         program_file: str | None = None,
         program: str | None = None,
         evolve_program: bool = False,
+        require_confirmation_for_parents: bool | None = None,
+        min_improvement_margin: float | None = None,
     ) -> None:
         self.spec = spec
         self.operators = dict(operators)
@@ -315,7 +326,41 @@ class SearchPortfolio:
         self._candidates_by_id: dict[str, Candidate] = {}
         self._family_trials: Counter[str] = Counter()
         self._origin: dict[str, str] = {}
+        self.require_confirmation_for_parents = (
+            spec.require_confirmation_for_parents
+            if require_confirmation_for_parents is None
+            else bool(require_confirmation_for_parents)
+        )
+        self.min_improvement_margin = (
+            spec.min_improvement_margin
+            if min_improvement_margin is None
+            else float(min_improvement_margin)
+        )
+        if (
+            isinstance(self.min_improvement_margin, bool)
+            or not math.isfinite(self.min_improvement_margin)
+            or self.min_improvement_margin < 0
+        ):
+            raise ValueError("min_improvement_margin must be finite and nonnegative")
+        if selection is None and spec.confirmation_replicates > 1:
+            selection = ReplicatedSelection(
+                spec,
+                min_replicates=max(spec.min_replicates, spec.confirmation_replicates),
+                min_improvement_margin=self.min_improvement_margin,
+            )
         self.selection = selection
+        self._confirmation_replicates = (
+            selection.min_replicates if selection is not None else spec.confirmation_replicates
+        )
+        self._guard_parents = (
+            self.require_confirmation_for_parents and self._confirmation_replicates > 1
+        )
+        self._constraint_evals: dict[str, list[ConstraintEvaluation]] = defaultdict(list)
+        self._constraint_disqualified: dict[str, ConstraintEvaluation] = {}
+        self._falsified: dict[str, FalsificationRecord] = {}
+        self._confirmed_keys: set[str] = set()
+        self._map_elites_admitted: set[str] = set()
+        self._failed_replicates: Counter[str] = Counter()
         self._priced = any(price_rates(spec))
         self._cost = cost
         self._seen: set[str] = set()
@@ -345,6 +390,56 @@ class SearchPortfolio:
                     op.novelty_filter = shared_text_filter
         if self.program_evolver is not None:
             self._broadcast_research_program(self.program_evolver.prompt_text())
+
+    @property
+    def falsified(self) -> dict[str, FalsificationRecord]:
+        return dict(self._falsified)
+
+    @property
+    def disqualified(self) -> dict[str, ConstraintEvaluation]:
+        return dict(self._constraint_disqualified)
+
+    def _sync_confirmation(self) -> ReplicatedEvaluation | None:
+        if self.selection is None:
+            return None
+        evaluation = self.selection.evaluate(self._archive)
+        self._confirmed_keys = set(evaluation.confirmed)
+        self._falsified = dict(evaluation.falsified)
+        for key, ce in evaluation.disqualified.items():
+            self._constraint_disqualified[key] = ce
+        if self.map_elites is not None and self._guard_parents:
+            for key in sorted(self._confirmed_keys):
+                if key in self._map_elites_admitted or key in self._constraint_disqualified:
+                    continue
+                seeds = evaluation.groups.get(key)
+                if not seeds:
+                    continue
+                seed_results = list(seeds.values())
+                mean_score = fmean(r.metrics[self.spec.metric] for r in seed_results)
+                rep = seed_results[0]
+                desc = _extract_descriptors(rep, self.map_elites.axes)
+                if desc is None:
+                    continue
+                cand = rep.attempt.trial.candidate
+                island = self._assign_island(cand)
+                self.map_elites.add(cand.candidate_id, float(mean_score), desc, island=island)
+                self._map_elites_admitted.add(key)
+                self._map_elites_observations += 1
+                if (
+                    self.islands > 1
+                    and self._map_elites_observations % self.migration_interval == 0
+                ):
+                    self.migrations += self.map_elites.migrate()
+        return evaluation
+
+    def _is_parent_eligible(self, key: str, level: float | None = None) -> bool:
+        if key in self._constraint_disqualified:
+            return False
+        if self._guard_parents:
+            if level is not None and level != self.spec.fidelity:
+                return False
+            return key in self._confirmed_keys and key not in self._falsified
+        return True
 
     def checkpoint_state(self) -> dict[str, Any]:
         """Checkpoint memory only; archives/bandits are rebuilt by ordered result replay."""
@@ -460,10 +555,25 @@ class SearchPortfolio:
         self._candidates_by_id[candidate.candidate_id] = replace(
             candidate, seed=trial.seed, fidelity=trial.fidelity
         )
+        if result.status == "ok" and self.spec.constraints:
+            constraint_eval = evaluate_constraints(result.metrics, self.spec.constraints)
+            if constraint_eval.violations:
+                self._constraint_evals[key].append(constraint_eval)
+            if not constraint_eval.satisfied:
+                self._constraint_disqualified[key] = merge_constraint_evaluations(
+                    self._constraint_evals[key]
+                )
+        constraint_ok = key not in self._constraint_disqualified
         value = result.metrics.get(self.spec.metric)
-        ok = result.status == "ok" and value is not None and math.isfinite(value)
-        if not ok and (result.status == "ok" or result.attempt.number >= self.spec.max_attempts):
+        ok = result.status == "ok" and value is not None and math.isfinite(value) and constraint_ok
+        if not ok and (
+            not constraint_ok
+            or result.status == "ok"
+            or result.attempt.number >= self.spec.max_attempts
+        ):
             self._failed.add((key, trial.seed, trial.fidelity))
+            if trial.fidelity == self.spec.fidelity and candidate.operator == "replicate":
+                self._failed_replicates[key] += 1
         gain = 0.0
         if value is not None and ok:
             parent_values = [
@@ -481,7 +591,7 @@ class SearchPortfolio:
             self._at_seed[trajectory] = replace(candidate, seed=trial.seed, fidelity=trial.fidelity)
             if trial.fidelity == self.scheduler.fidelities[0] or candidate.operator == "asha":
                 self.scheduler.restore(trajectory, trial.fidelity, value)
-            if self.map_elites is not None:
+            if self.map_elites is not None and not self._guard_parents:
                 desc = _extract_descriptors(result, self.map_elites.axes)
                 if desc is not None:
                     island = self._assign_island(candidate)
@@ -494,6 +604,8 @@ class SearchPortfolio:
                         self.migrations += self.map_elites.migrate()
         elif candidate.operator == "asha":
             self.scheduler.restore(json.dumps([key, trial.seed]), trial.fidelity, None)
+        if self.selection is not None:
+            self._sync_confirmation()
         self._observations_since_scratchpad += 1
         self._window_trials += 1
         improved = ok and gain > 0.0
@@ -525,6 +637,8 @@ class SearchPortfolio:
         return island
 
     def _parents(self) -> list[Candidate]:
+        if self.selection is not None:
+            self._sync_confirmation()
         pool: list[Parent] = []
         candidates: dict[str, Candidate] = {}
         represented_records: list[ArchiveRecord] = []
@@ -536,6 +650,8 @@ class SearchPortfolio:
             rung = []
             for (key, level), seeds in self._by_recipe.items():
                 if level != fidelity or key in represented:
+                    continue
+                if not self._is_parent_eligible(key, level):
                     continue
                 seed_results = list(seeds.values())
                 result = seed_results[0]
@@ -562,8 +678,13 @@ class SearchPortfolio:
         count = max(2, self.spec.top_k)
         parents: list[Candidate] = []
         if self.parent_selection == "cmp":
+            valid_archive = [
+                r
+                for r in self._archive
+                if candidate_key(r.attempt.trial.candidate) not in self._constraint_disqualified
+            ]
             archive_records = records_from_results(
-                self._archive, self.spec.metric, minimize=self.minimize
+                valid_archive, self.spec.metric, minimize=self.minimize
             )
             clade_scores = (
                 clade_metaproductivity(archive_records, minimize=self.minimize)
@@ -615,6 +736,9 @@ class SearchPortfolio:
                     for cid in elite_ids
                     if cid in candidates or cid in self._candidates_by_id
                 ]
+                parents = [
+                    p for p in parents if self._is_parent_eligible(candidate_key(p), p.fidelity)
+                ]
             if not parents:
                 selected = island_parents(pool, count, per_family=self.family_cap)
                 parents = [candidates[p.candidate_id] for p in selected]
@@ -622,7 +746,12 @@ class SearchPortfolio:
             selected = island_parents(pool, count, per_family=self.family_cap)
             parents = [candidates[p.candidate_id] for p in selected]
 
-        parents = parents or list(self.spec.candidates)
+        if not parents and not self._guard_parents:
+            parents = [
+                c
+                for c in self.spec.candidates
+                if candidate_key(c) not in self._constraint_disqualified
+            ]
         return sorted(
             (p for p in parents if self._family_room(p.family)),
             key=lambda p: self._family_trials[p.family],
@@ -635,6 +764,10 @@ class SearchPortfolio:
             for rec in records
             if rec.candidate_id in self._candidates_by_id
             and self._family_room(self._candidates_by_id[rec.candidate_id].family)
+            and self._is_parent_eligible(
+                candidate_key(self._candidates_by_id[rec.candidate_id]),
+                self._candidates_by_id[rec.candidate_id].fidelity,
+            )
         ]
         pair = complementary_pair(eligible_records)
         if pair is None:
@@ -661,7 +794,22 @@ class SearchPortfolio:
     def _followups(self, k: int) -> list[Candidate]:
         batch: list[Candidate] = []
         if self.selection is not None:
-            groups = self.selection.groups(self._archive)
+            evaluation = self._sync_confirmation()
+            assert evaluation is not None
+            groups = evaluation.groups
+            incumbent = evaluation.selected
+            incumbent_score: float | None = incumbent[1] if incumbent is not None else None
+            if incumbent_score is None and evaluation.confirmed:
+                confirmed_means = [
+                    fmean(r.metrics[self.spec.metric] for r in groups[c_key].values())
+                    for c_key in evaluation.confirmed
+                    if c_key in groups
+                ]
+                if confirmed_means:
+                    incumbent_score = (
+                        min(confirmed_means) if self.minimize else max(confirmed_means)
+                    )
+            gate_promising_only = self.spec.confirmation_replicates > 1
             ranked = sorted(
                 groups.items(),
                 key=lambda item: fmean(r.metrics[self.spec.metric] for r in item[1].values()),
@@ -670,26 +818,48 @@ class SearchPortfolio:
             for key, seeds in ranked:
                 if len(batch) == k:
                     return batch
+                if key in evaluation.falsified or key in evaluation.disqualified:
+                    continue
+                if len(seeds) >= self.selection.min_replicates:
+                    continue
+                if self._failed_replicates[key] >= self.selection.min_replicates:
+                    continue
                 issued = {
                     s for key_, s, f in self._issued if key_ == key and f == self.spec.fidelity
                 }
                 viable = sum((key, seed, self.spec.fidelity) not in self._failed for seed in issued)
-                if (
-                    len(seeds) < self.selection.min_replicates
-                    and viable < self.selection.min_replicates
-                ):
-                    parent = next(iter(seeds.values())).attempt.trial.candidate
-                    seed = self.spec.seed
+                if viable >= self.selection.min_replicates:
+                    continue
+                if gate_promising_only and incumbent_score is not None:
+                    cand_mean = fmean(r.metrics[self.spec.metric] for r in seeds.values())
+                    beats_incumbent = (
+                        cand_mean < incumbent_score
+                        if self.minimize
+                        else cand_mean > incumbent_score
+                    )
+                    already_confirming = len(seeds) > 1 or len(issued) > 1
+                    needs_more_elites = len(evaluation.confirmed) < self.spec.top_k
+                    if not (beats_incumbent or already_confirming or needs_more_elites):
+                        continue
+                parent = next(iter(seeds.values())).attempt.trial.candidate
+                seed = self.spec.seed
+                while len(batch) < k and viable < self.selection.min_replicates:
                     while seed in issued:
                         seed += 1
                     replicate = self._reserve(
                         child(parent, "replicate", seed=seed, fidelity=self.spec.fidelity)
                     )
-                    if replicate is not None:
-                        batch.append(replicate)
+                    if replicate is None:
+                        break
+                    issued.add(seed)
+                    viable += 1
+                    batch.append(replicate)
 
         def eligible(trajectory: str) -> bool:
-            return self._family_room(self._at_seed[trajectory].family)
+            cand = self._at_seed[trajectory]
+            return candidate_key(cand) not in self._constraint_disqualified and self._family_room(
+                cand.family
+            )
 
         while len(batch) < k and (promotion := self.scheduler.promote(eligible)) is not None:
             trajectory, fidelity = promotion
@@ -755,7 +925,9 @@ class SearchPortfolio:
         scored_ok = [
             res
             for res in self._archive
-            if res.status == "ok" and _is_finite_number(res.metrics.get(self.spec.metric))
+            if res.status == "ok"
+            and _is_finite_number(res.metrics.get(self.spec.metric))
+            and candidate_key(res.attempt.trial.candidate) not in self._constraint_disqualified
         ]
         scored_ok.sort(
             key=lambda res: (
