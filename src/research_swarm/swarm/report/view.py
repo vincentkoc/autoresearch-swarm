@@ -10,6 +10,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 from research_swarm.swarm.kpis import KPI_LABELS
 from research_swarm.swarm.records import JsonObject, MetricDefinition
+from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.panel_layout import PANEL_SCRIPT, PANEL_STYLE, csp_hash
 from research_swarm.swarm.report.plot import (
     MAX_OBSERVATIONS,
@@ -104,7 +105,7 @@ h1{font-size:13px}main{display:flex;flex-direction:column;height:auto;min-height
 grid-template-rows:300px 350px}.graph-note{font-size:9px}.header-meta{max-width:140px}
 .sidebar-section{padding:16px;border-top:1px solid var(--line)}}
 """
-_STYLE += PANEL_STYLE
+_STYLE = overprint.STYLE + _STYLE + PANEL_STYLE + overprint.BRIDGE_STYLE
 
 _SCRIPT = """
 const tabs = [...document.querySelectorAll('[data-tab]')];
@@ -183,7 +184,7 @@ document.querySelectorAll('[data-candidate], [data-observation]').forEach(node =
   });
 });
 """
-_SCRIPT = PANEL_SCRIPT + _SCRIPT
+_SCRIPT = overprint.SCRIPT + PANEL_SCRIPT + _SCRIPT
 
 
 def _e(value: object) -> str:
@@ -779,13 +780,16 @@ def render_report_html(
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         f"<meta http-equiv=Content-Security-Policy content=\"default-src 'none'; "
-        f"style-src 'unsafe-inline'; script-src 'sha256-{script_hash}'; "
+        f"style-src 'unsafe-inline'; font-src data:; img-src data:; "
+        f"script-src 'sha256-{script_hash}'; "
         "base-uri 'none'; form-action 'none'\">"
-        f"<title>{_e(title)}</title><style>{_STYLE}</style></head><body>"
+        f"<title>{_e(title)}</title><style>{_STYLE}</style></head>{overprint.BODY}"
         f"<header><div class=header-title><h1>{_e(title)}</h1>"
         "<a class=repo-link href='https://github.com/vincentkoc/autoresearch-swarm' "
         "target=_blank rel='noopener noreferrer'>vincentkoc/autoresearch-swarm ↗</a></div>"
-        "<div class=header-actions><button class=rail-toggle data-toggle=left "
+        "<div class=header-actions>"
+        + overprint.THEME_CONTROL
+        + "<button class=rail-toggle data-toggle=left "
         "aria-expanded=true aria-controls=about-rail>About</button>"
         "<button class=rail-toggle data-toggle=right aria-expanded=true "
         "aria-controls=activity-rail>Leaderboard / activity</button><span class=header-meta>"

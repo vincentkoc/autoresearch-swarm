@@ -113,7 +113,9 @@ uv run --no-sync research report view --db .research/program.sqlite \
   (`GET /v1/campaigns/{id}/trials`), candidate submission
   (`POST /v1/campaigns/{id}/candidates`), wildcard multi-worker HTTP pools, and a
   zero-CDN campaign browser with an optional 3-second auto-refresh toggle and a
-  collapsed candidate submission drawer. `research mcp` exposes the matching
+  collapsed candidate submission drawer. The browser and offline reports use
+  [Overprint](docs/overprint-ui.md), with embedded Geist fonts and Pop, Mono, Night
+  and Ink themes. `research mcp` exposes the matching
   stdio tools (including `research_trials` and `research_submit_candidate`) for
   coding agents.
 

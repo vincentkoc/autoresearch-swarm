@@ -1,0 +1,88 @@
+/* Swarm layouts use Overprint tokens; the default canvas retains its paper tint. */
+body.op {
+  --paper: var(--op-paper); --ink: var(--op-ink); --muted: var(--op-muted);
+  --line: var(--op-rule); --teal: var(--op-action);
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 400 12px/1.5 var(--op-sans);
+}
+body.overprint-pop { --paper: #fafaf8; }
+.op header { background: var(--op-rail); border-color: var(--op-rule); }
+.op h1 { font-size: 20px; letter-spacing: -.045em; font-weight: 600; line-height: 1.15; }
+.op h2, .op .badge { font-family: var(--op-mono); font-size: 10px; letter-spacing: .06em; }
+.op h2 { color: var(--op-muted); font-weight: 500; }
+.op .number, .op code, .op svg text, .op .repo-link, .op .graph-selection {
+  font-family: var(--op-mono);
+}
+.op .number { font-variant-numeric: tabular-nums; }
+.op :is(button, select, input, textarea) {
+  border-radius: 0; border: 1px solid var(--op-edge);
+  color: var(--op-ink); background: var(--op-panel);
+  font-family: var(--op-sans); font-size: 11px; min-height: 28px;
+}
+.op :is(button, select) { padding: 4px 9px; }
+.op :is(input, textarea) { padding: 6px 8px; }
+.op :is(input[type=checkbox], input[type=radio]) { min-height: 0; accent-color: var(--op-action); }
+.op button:hover { background: var(--op-highlight); }
+.op button[aria-selected=true], .op button[aria-pressed=true]:not(.node-item) {
+  background: var(--op-selected); color: var(--op-on-selected); box-shadow: none;
+}
+.op .tabs { border-radius: 0; background: var(--op-well); padding: 3px; gap: 3px; }
+.op .tabs button { border-color: transparent; min-height: 28px; }
+.op .tabs button:not([aria-selected=true]) { background: transparent; }
+.op .swarm-theme { display: inline-flex; align-items: center; gap: 6px; margin: 0;
+  font-size: 9px; white-space: nowrap; color: var(--op-muted); }
+.op .swarm-theme select { width: auto; min-width: 66px; max-width: 100%; font: 11px var(--op-mono); }
+.op .header-meta { font-size: 10px; max-width: 230px; }
+.op .header-title { gap: 12px; }
+.op .header-title .repo-link { font-size: 9px; }
+.op .sidebar, .op .inventory, .op .details, .op .right { background: var(--op-panel); }
+.op .sidebar-section, .op .panel-heading, .op .scope { border-color: var(--op-rule); }
+.op .sidebar-section h2 { color: var(--op-action); }
+.op .panel-heading { background: var(--op-panel); border-bottom: 1px solid var(--op-rule); }
+.op .leader, .op .activity-item { border-color: var(--op-rule); }
+.op .leader.selected, .op .node-item[aria-pressed=true] {
+  background: var(--op-highlight); box-shadow: inset 3px 0 var(--op-action);
+}
+.op .leader-name, .op .activity-title { font-size: 12px; }
+.op .leader-score { font-size: 13px; color: var(--op-action); }
+.op .rank, .op .activity-icon { color: var(--op-muted); }
+.op .avatar { border-radius: 0; background: var(--op-well); color: var(--op-action);
+  font-family: var(--op-mono); border: 1px solid var(--op-rule); }
+.op .activity-icon { border-radius: 0; }
+.op .graph-selection, .op .graph-note, .op .time-evidence, .op footer { background: var(--op-panel); }
+.op .time-plot, .op .lineage, .op .viewport { background: var(--paper); }
+.op .time-run { border-color: var(--op-action) !important; }
+.op .rail-toggle[aria-expanded=false] { background: var(--op-well); }
+.op .splitter, .op .layout-workspace .splitter { background: var(--op-well); }
+.op .splitter:hover, .op .layout-workspace .splitter:hover { background: var(--op-highlight); }
+.op .splitter:after { border-color: var(--op-edge); }
+.op .splitter:focus-visible, .op .chart-node:focus-visible { outline-color: var(--op-action); }
+.op .layout-toggles button { background: var(--op-panel); border-color: var(--op-edge); border-radius: 0; }
+.op .causal { color: var(--op-action); }
+.op .reference { color: var(--op-muted); }
+.op #tooltip { background: var(--op-panel); border-color: var(--op-edge); color: var(--op-ink); border-radius: 0; }
+.op svg text { fill: var(--op-muted); }
+.op svg :is(line[stroke="#e4e9ee"], line[stroke="#f0f1ee"]) { stroke: var(--op-rule); }
+.op svg [stroke="#168273"], .op svg [stroke="#348a92"] { stroke: var(--op-action); }
+.op svg [fill="#168273"], .op svg [fill="#348a92"] { fill: var(--op-action); }
+.op svg [stroke="#bbc1bd"] { stroke: var(--op-edge); }
+.op svg [fill="#b9c4c3"] { fill: var(--op-edge); }
+.op svg [stroke="#fafaf8"] { stroke: var(--op-paper); }
+.op svg [stroke="#507aac"] { stroke: var(--op-violet); }
+.op svg [fill="#507aac"] { fill: var(--op-violet); }
+.op #status, .op #submit-status { color: var(--op-muted); }
+.op #submit-drawer { border-color: var(--op-rule); background: var(--op-panel); }
+.op #submit-drawer summary { color: var(--op-ink); }
+.op #submit-form textarea { font-family: var(--op-mono); }
+.op > nav { border-bottom: 1px solid var(--op-rule); background: var(--op-rail); }
+@media(max-width:1100px) { .op .header-title .repo-link { display: none; } }
+@media(max-width:760px) {
+  .op h1 { font-size: 18px; }
+  .op .header-title { min-width: 130px; }
+  .op .header-meta { max-width: 160px; }
+  .op .header-actions { gap: 6px; }
+  .op .swarm-theme { flex-wrap: nowrap; }
+}
+@media(prefers-reduced-motion:reduce) { .op *, .op *:before, .op *:after {
+  animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important;
+} }

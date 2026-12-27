@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Use pinned Overprint native CSS and Geist fonts across the campaign browser,
+  offline reports and experiment inventory. Pop/Mono/Night/Ink theme controls
+  preserve graph and panel state; refreshed campaign frames inherit the shell
+  theme. Assets and licences ship in the wheel, with no CDN or frontend runtime.
+- Reduce native Claude proposal context with no-tool, no-session, no-command/MCP
+  flags and a focused system prompt. Local overlay execution includes `src/`
+  on `PYTHONPATH`; novelty scans cache AST field tokens and use exact-fingerprint
+  lookup and Jaccard size bounds without changing the score definition.
+
 - Persist search scratchpads, refresh windows, and complete strategy-version/rollback
   state in SQLite event checkpoints. Resume replays the checkpoint prefix before
   restoring memory, then consumes newer results once. Old campaigns still replay

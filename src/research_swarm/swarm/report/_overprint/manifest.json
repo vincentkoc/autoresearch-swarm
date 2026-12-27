@@ -1,0 +1,14 @@
+{
+  "repository": "vincentkoc/overprint",
+  "revision": "003a1c7d726f858db59302fce8127eb09ee0548e",
+  "sha256": {
+    "overprint.css": "4d979797cf4da97555e36474ceef90e1f6a6e2b0716db7b2a521c53dd30a052d",
+    "tokens.json": "67866b6f48fd087acd7234beb05b045542c35ac93d102b397fc1821a483a987a",
+    "geist.woff2": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1",
+    "geist-mono.woff2": "684ad5b531f81d43c1e8c7038262d5db7cdc1f68006e04d6c7769efa8d33c8cc",
+    "geist-OFL.txt": "71609cbb5c78b5870d712eab73a31d76622635c6ed034ab5cee3b9ecbda8685f",
+    "geist-mono-OFL.txt": "cc815ed4fc045f0e991abb10395b7932bd028c6a067deb13316d6002105074e6",
+    "LICENSE-MIT": "021abf1cacb291c2b0be92ab078d6c336f859f1bec9a3a3afbc039362971e31e",
+    "NOTICE.md": "cad8c08b0ca890bc5e4f6943e7261911844e35a537378967819ffe89315e0585"
+  }
+}

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from research_swarm.swarm.graph.assets import SCRIPT, STYLE
+from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.panel_layout import csp_hash
 
 MAX_GRAPH_NODES = 5000
@@ -95,15 +96,17 @@ def render_experiment_graph_html(
     policy = (
         "default-src 'none'; "
         f"script-src 'sha256-{script_hash}'; style-src 'sha256-{style_hash}'; "
-        "worker-src blob:; base-uri 'none'; form-action 'none'"
+        "font-src data:; img-src data:; worker-src blob:; base-uri 'none'; form-action 'none'"
     )
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
-        f"<title>{escape(title)}</title><style>{STYLE}</style></head><body>"
+        f"<title>{escape(title)}</title><style>{STYLE}</style></head>{overprint.BODY}"
         f'<header><h1>{escape(title)}</h1><a href="https://github.com/vincentkoc/'
-        'autoresearch-swarm" target="_blank" rel="noopener noreferrer">Swarm ↗</a></header>'
+        'autoresearch-swarm" target="_blank" rel="noopener noreferrer">Swarm ↗</a>'
+        + overprint.THEME_CONTROL
+        + "</header>"
         '<main><aside class="inventory"><section><h2>Experiment inventory</h2>'
         '<p id="count" role="status" aria-live="polite"></p>'
         '<label for="search">Search captured experiments</label>'

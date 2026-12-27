@@ -3,9 +3,12 @@
 import base64
 import hashlib
 
+from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.view import _SCRIPT as REPORT_SCRIPT
 
-_SCRIPT = """
+_SCRIPT = (
+    overprint.SCRIPT
+    + """
 const POLL_MS = 3000;
 const login = document.querySelector('form');
 const picker = document.querySelector('#campaign');
@@ -132,6 +135,7 @@ async function showView(current = ++generation) {
     frame.replaceWith(nextFrame);
     frame = nextFrame;
     await loaded;
+    document.dispatchEvent(new Event('swarm-frame-ready'));
     if (current !== generation) return;
     lastUpdated = timeLabel();
     status.textContent = statusText();
@@ -309,19 +313,20 @@ document.querySelector('#disconnect').addEventListener('click', () => {
   status.textContent = 'Disconnected';
 });
 """
+)
 
 
 def campaign_shell() -> str:
     digest = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
     report_digest = base64.b64encode(hashlib.sha256(REPORT_SCRIPT.encode()).digest()).decode()
     return (
-        "<!doctype html><html lang=en><meta charset=utf-8>"
+        "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'; "
         f"script-src 'sha256-{digest}' 'sha256-{report_digest}'; "
-        "style-src 'unsafe-inline'; connect-src 'self'; "
+        "style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; "
         "frame-src 'self' about:; base-uri 'self'; form-action 'none'\">"
-        "<title>Swarm · campaigns</title><style>"
+        f"<title>Swarm · campaigns</title><style>{overprint.STYLE}"
         "body{margin:0;background:#fafaf8;color:#21272a;font:12px system-ui}"
         "nav{display:flex;align-items:center;gap:10px;padding:8px 16px;flex-wrap:wrap}"
         "input,select,button,textarea{font:inherit;padding:5px;border:1px solid #ddd;"
@@ -335,7 +340,8 @@ def campaign_shell() -> str:
         "#submit-form textarea{font-family:ui-monospace,SFMono-Regular,monospace;resize:vertical}"
         ".submit-actions{display:flex;align-items:center;gap:10px}"
         "iframe{width:100%;height:calc(100dvh - 82px);border:0;display:block}"
-        "[hidden]{display:none!important}</style>"
+        "[hidden]{display:none!important}"
+        f"{overprint.BRIDGE_STYLE}</style></head>{overprint.BODY}"
         "<nav><strong>Campaigns</strong><form><label>Read credential "
         "<input id=token type=password autocomplete=off required></label>"
         "<button>Connect</button></form><select id=campaign aria-label=Campaign hidden></select>"
@@ -343,7 +349,7 @@ def campaign_shell() -> str:
         "<button id=refresh>Refresh</button>"
         "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox> Auto-refresh (3s)</label>"
         "<button id=disconnect hidden>Disconnect</button>"
-        "<span id=status>Connect to your workspace.</span></nav>"
+        "<span id=status>Connect to your workspace.</span>" + overprint.THEME_CONTROL + "</nav>"
         "<details id=submit-drawer hidden><summary>Submit candidate</summary>"
         "<form id=submit-form>"
         "<label>Candidate ID <input id=cand-id required maxlength=128 autocomplete=off "
@@ -356,5 +362,5 @@ def campaign_shell() -> str:
         "<span id=submit-status role=status></span></div></form></details>"
         "<iframe title='Campaign view' "
         "sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' hidden></iframe>"
-        f"<script>{_SCRIPT}</script></html>"
+        f"<script>{_SCRIPT}</script></body></html>"
     )

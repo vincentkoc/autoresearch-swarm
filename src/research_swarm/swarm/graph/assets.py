@@ -3,6 +3,7 @@
 import json
 
 from research_swarm.swarm.graph.worker import WORKER
+from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.panel_layout import PANEL_SCRIPT, PANEL_STYLE
 
 STYLE = """
@@ -50,10 +51,11 @@ border-top:1px solid var(--line);border-right:0}.details{grid-row:3;border-left:
 border-top:1px solid var(--line)}#motion{margin-left:0}}
 """
 
-STYLE += PANEL_STYLE
+STYLE = overprint.STYLE + STYLE + PANEL_STYLE + overprint.BRIDGE_STYLE
 
 SCRIPT = (
-    "const layoutWorkerSource = "
+    overprint.SCRIPT
+    + "const layoutWorkerSource = "
     + json.dumps(WORKER)
     + ";\n"
     + r"""
@@ -62,10 +64,18 @@ SCRIPT = (
 const data = JSON.parse(document.getElementById('graph-data').textContent);
 const $ = id => document.getElementById(id);
 const canvas = $('graph'), ctx = canvas.getContext('2d');
-const palette = ['#308b80','#768dba','#c38b58','#9b80ac','#7f9b5a','#b97478',
-  '#5b9eae','#a79750','#798c91','#aa7c62'];
+const paletteRoles = ['action','violet','orange','good','blue','lilac','cyan','yellow'];
+const token = name => getComputedStyle(document.body).getPropertyValue('--op-' + name).trim();
+const palette = paletteRoles.map(token);
 const categories = [...new Set(data.nodes.map(n => n.cluster))].sort();
 const color = new Map(categories.map((c,i) => [c,palette[i % palette.length]]));
+let graphInk = token('ink'), graphEdge = token('edge'), graphAction = token('action');
+let graphPaper = token('paper');
+document.addEventListener('swarm-theme-change', () => {
+  categories.forEach((c,i) => color.set(c,token(paletteRoles[i % paletteRoles.length])));
+  graphInk=token('ink'); graphEdge=token('edge'); graphAction=token('action');
+  graphPaper=token('paper'); invalidate();
+});
 const nodes = data.nodes.map(n => ({...n,x:0,y:0,vx:0,vy:0,pinned:false}));
 const byId = new Map(nodes.map(n => [n.id,n]));
 const edges = data.edges.map(e => ({...e,a:byId.get(e.source),b:byId.get(e.target)}));
@@ -158,7 +168,7 @@ function draw() {
   }
   for(const batch of batches.values()) {
     const {causal,active,opacity}=batch;
-    ctx.globalAlpha=opacity;ctx.strokeStyle=active?'#237f72':causal?'#7a9890':'#8c949b';
+    ctx.globalAlpha=opacity;ctx.strokeStyle=active?graphAction:graphEdge;
     ctx.lineWidth=(active?1.7:.8)/camera.k;
     // Dashes remain on inspected references, but avoid thousands of dashed
     // segments in overview. Opacity also distinguishes non-causal references.
@@ -188,11 +198,11 @@ function draw() {
     const r=(active?7:n===hover?6:3.5)/Math.sqrt(camera.k);
     ctx.beginPath();ctx.arc(n.x,n.y,r,0,Math.PI*2);ctx.fillStyle=color.get(n.cluster);ctx.fill();
     if(active || n.pinned) {
-      ctx.strokeStyle=active?'#24443b':'#fff';ctx.lineWidth=2/camera.k;ctx.stroke();
+      ctx.strokeStyle=active?graphInk:graphPaper;ctx.lineWidth=2/camera.k;ctx.stroke();
     }
     if(active || n===hover || (visible.length<180 && camera.k>.6) ||
       (related && camera.k>1.3)) {
-      ctx.font=(11/camera.k)+'px system-ui';ctx.fillStyle='#475450';
+      ctx.font=(11/camera.k)+'px OverprintMono, monospace';ctx.fillStyle=graphInk;
       ctx.fillText(n.label.slice(0,55),n.x+r+4/camera.k,n.y+3/camera.k);
     }
   }
