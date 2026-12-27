@@ -33,6 +33,24 @@ class _OllamaResponse(BaseModel):
     eval_count: int | None = None
 
 
+_JSON_SCHEMA_UNSUPPORTED_MARKERS: tuple[str, ...] = (
+    "response_format",
+    "json_schema",
+    "structured_output",
+    "structured output",
+)
+
+
+def _is_json_schema_unsupported(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response.status_code not in (400, 422):
+        return False
+    try:
+        detail = exc.response.text.lower()
+    except Exception:
+        return False
+    return any(marker in detail for marker in _JSON_SCHEMA_UNSUPPORTED_MARKERS)
+
+
 def _resolve_ollama_base_url(base_url: str | None, host: str | None, port: int) -> str:
     if base_url is not None and base_url.strip():
         return _normalize_base_url(base_url)
@@ -190,7 +208,15 @@ class OpenAICompatible:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    def _build_body(self, prompt: str, schema: dict[str, Any], seed: int) -> dict[str, Any]:
+    def _build_body(
+        self,
+        prompt: str,
+        schema: dict[str, Any],
+        seed: int,
+        *,
+        json_mode: JsonMode | None = None,
+    ) -> dict[str, Any]:
+        mode = self.json_mode if json_mode is None else json_mode
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -198,7 +224,7 @@ class OpenAICompatible:
         }
         if self.temperature is not None:
             body["temperature"] = self.temperature
-        if self.json_mode == "json_schema":
+        if mode == "json_schema":
             body["messages"] = [{"role": "user", "content": prompt}]
             body["response_format"] = {
                 "type": "json_schema",
@@ -210,7 +236,7 @@ class OpenAICompatible:
             }
             return body
 
-        if self.json_mode == "json_object":
+        if mode == "json_object":
             instruction = (
                 "Respond with a single JSON object conforming to this JSON Schema:\n"
                 + json.dumps(schema)
@@ -265,17 +291,35 @@ class OpenAICompatible:
 
     async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
         key = _resolve_api_key(self._api_key, self.api_key_env, self.base_url)
-        data = await _post_json_endpoint(
-            url=self.url,
-            base_url=self.base_url,
-            body=self._build_body(prompt, schema, seed),
-            headers=self._build_headers(key),
-            secret=key,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
-            retry_base_delay=self.retry_base_delay,
-            endpoint_label="OpenAI-compatible",
-        )
+        headers = self._build_headers(key)
+        mode = self.json_mode
+        try:
+            data = await _post_json_endpoint(
+                url=self.url,
+                base_url=self.base_url,
+                body=self._build_body(prompt, schema, seed, json_mode=mode),
+                headers=headers,
+                secret=key,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_base_delay=self.retry_base_delay,
+                endpoint_label="OpenAI-compatible",
+            )
+        except httpx.HTTPStatusError as exc:
+            if mode != "json_schema" or not _is_json_schema_unsupported(exc):
+                raise
+            self.json_mode = "json_object"
+            data = await _post_json_endpoint(
+                url=self.url,
+                base_url=self.base_url,
+                body=self._build_body(prompt, schema, seed, json_mode="json_object"),
+                headers=headers,
+                secret=key,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_base_delay=self.retry_base_delay,
+                endpoint_label="OpenAI-compatible",
+            )
         return self._extract_content(data)
 
 

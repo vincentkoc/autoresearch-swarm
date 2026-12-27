@@ -29,8 +29,10 @@ from research_swarm.swarm.operators import (
     TextRewrite,
     build_provider,
 )
-from research_swarm.swarm.operators.config import SearchOptions
+from research_swarm.swarm.operators.config import ModelConfig, SearchOptions, _parse_model_entry
 from research_swarm.swarm.operators.llm import Ollama as LegacyOllama
+from research_swarm.swarm.operators.providers import PROVIDER_NAMES
+from research_swarm.swarm.verifier import VerifierConfig
 
 SPEC = CampaignSpec(
     campaign_id="providers-test",
@@ -964,6 +966,278 @@ async def test_gemini_and_openrouter_presets_in_factory_config_and_agents() -> N
                 timeout=5,
             )
             assert reply == {"role": "reporter", "status": "ok", "advice": {"summary": "preset-ok"}}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def test_mistral_deepseek_xai_presets_and_heterogeneous_model_specs() -> None:
+    expected_presets = {
+        "mistral": ("https://api.mistral.ai/v1", "MISTRAL_API_KEY", "deepseek-v4-1-flash-1017"),
+        "deepseek": ("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-flash"),
+        "xai": ("https://api.x.ai/v1", "XAI_API_KEY", "grok-3"),
+    }
+    for name in (
+        "openai",
+        "gemini",
+        "openrouter",
+        "anthropic",
+        "ollama",
+        "claude-cli",
+        "codex-cli",
+        "agent",
+    ):
+        assert name in PROVIDER_NAMES
+    for name, (base_url, api_key_env, model) in expected_presets.items():
+        assert name in PROVIDER_NAMES
+        provider = build_provider(name, model=model)  # type: ignore[arg-type]
+        assert isinstance(provider, OpenAICompatible)
+        assert provider.base_url == base_url
+        assert provider.url == f"{base_url}/chat/completions"
+        assert provider.api_key_env == api_key_env
+        assert provider.model == model
+        with pytest.raises(ValueError, match=f"{name} provider requires a model"):
+            build_provider(name, model=None)  # type: ignore[arg-type]
+        cfg = VerifierConfig(audit_provider=name, audit_model=model)  # type: ignore[arg-type]
+        assert cfg.audit_provider == name
+
+    # Model spec parsing and heterogeneous search.models pool.
+    parsed = _parse_model_entry("mistral:deepseek-v4-1-flash-1017")
+    assert parsed == ModelConfig(provider="mistral", model="deepseek-v4-1-flash-1017")
+    portfolio = SearchOptions.model_validate(
+        {
+            "objective": "reduce loss",
+            "models": [
+                "mistral:deepseek-v4-1-flash-1017",
+                "deepseek:deepseek-flash",
+                "openai:gpt-5.4-mini",
+                "xai:grok-3",
+            ],
+        }
+    ).build(SPEC)
+    expected_arms = {
+        "llm-text-rewrite@mistral:deepseek-v4-1-flash-1017": (
+            "https://api.mistral.ai/v1",
+            "MISTRAL_API_KEY",
+            "deepseek-v4-1-flash-1017",
+        ),
+        "llm-text-rewrite@deepseek:deepseek-flash": (
+            "https://api.deepseek.com/v1",
+            "DEEPSEEK_API_KEY",
+            "deepseek-flash",
+        ),
+        "llm-text-rewrite@openai:gpt-5.4-mini": (
+            "https://api.openai.com/v1",
+            "OPENAI_API_KEY",
+            "gpt-5.4-mini",
+        ),
+        "llm-text-rewrite@xai:grok-3": (
+            "https://api.x.ai/v1",
+            "XAI_API_KEY",
+            "grok-3",
+        ),
+    }
+    assert set(portfolio.operators) == set(expected_arms)
+    for arm_name, (base_url, api_key_env, model) in expected_arms.items():
+        op = portfolio.operators[arm_name]
+        assert isinstance(op, TextRewrite)
+        assert isinstance(op.generate, OpenAICompatible)
+        assert op.generate.base_url == base_url
+        assert op.generate.api_key_env == api_key_env
+        assert op.generate.model == model
+
+    # agents CLI parser and ask_agent accept mistral, deepseek, and xai.
+    parser = argparse.ArgumentParser()
+    agents.add_arguments(parser)
+    for preset in ("mistral", "deepseek", "xai"):
+        cli_args = parser.parse_args(
+            ["reporter", "camp", "--provider", preset, "--model", "demo-model"]
+        )
+        assert cli_args.provider == preset
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            payload = json.dumps(
+                {"choices": [{"message": {"content": json.dumps({"summary": "preset-ok"})}}]}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        for preset in ("mistral", "deepseek", "xai"):
+            reply = await agents.ask_agent(
+                "reporter",
+                {"campaign": "c1", "purpose": "test"},
+                model="demo-model",
+                provider=preset,
+                base_url=f"{base_url}/v1",
+                timeout=5,
+            )
+            assert reply == {"role": "reporter", "status": "ok", "advice": {"summary": "preset-ok"}}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_payload"),
+    [
+        (
+            400,
+            {
+                "error": {
+                    "message": (
+                        "Failed to deserialize: response_format: unknown variant 'json_schema', "
+                        "expected 'text' or 'json_object'"
+                    )
+                }
+            },
+        ),
+        (
+            422,
+            {
+                "detail": [
+                    {
+                        "loc": ["body", "response_format", "type"],
+                        "msg": "json_schema is not supported for deepseek-v4-1-flash-1017",
+                    }
+                ]
+            },
+        ),
+    ],
+)
+async def test_openai_compatible_json_schema_falls_back_to_json_object_and_remembers(
+    status_code: int,
+    error_payload: dict[str, Any],
+) -> None:
+    seen_formats: list[dict[str, Any]] = []
+    seen_messages: list[list[dict[str, Any]]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers["Content-Length"])
+            req = json.loads(self.rfile.read(length).decode())
+            rf = req.get("response_format") or {}
+            seen_formats.append(rf)
+            seen_messages.append(req.get("messages") or [])
+            if rf.get("type") == "json_schema":
+                body = json.dumps(error_payload).encode()
+                self.send_response(status_code)
+            else:
+                body = json.dumps(
+                    {
+                        "choices": [{"message": {"content": json.dumps({"ok": True})}}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+                    }
+                ).encode()
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        provider = OpenAICompatible(
+            "deepseek-v4-1-flash-1017",
+            base_url=f"{base_url}/v1",
+            api_key="sk-secret-fallback-token",
+            json_mode="json_schema",
+            timeout=5.0,
+        )
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        first = await provider("first prompt", schema, 1)
+        assert first == '{"ok": true}'
+        assert provider.json_mode == "json_object"
+        assert [fmt.get("type") for fmt in seen_formats] == ["json_schema", "json_object"]
+        assert seen_messages[1][0]["role"] == "system"
+        assert json.dumps(schema) in seen_messages[1][0]["content"]
+        assert provider.usage.to_dict() == {"requests": 1, "input_tokens": 12, "output_tokens": 4}
+
+        # Subsequent calls reuse json_object directly without paying an extra 400/422.
+        second = await provider("second prompt", schema, 2)
+        assert second == '{"ok": true}'
+        assert [fmt.get("type") for fmt in seen_formats] == [
+            "json_schema",
+            "json_object",
+            "json_object",
+        ]
+        assert provider.usage.to_dict() == {"requests": 2, "input_tokens": 24, "output_tokens": 8}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+async def test_openai_compatible_fallback_skips_unrelated_422_and_never_leaks_key() -> None:
+    calls = 0
+    secret = "sk-never-leak-me-999"
+    mode = "unrelated_422"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal calls
+            calls += 1
+            length = int(self.headers["Content-Length"])
+            req = json.loads(self.rfile.read(length).decode())
+            rf_type = (req.get("response_format") or {}).get("type")
+            if mode == "unrelated_422":
+                body = json.dumps({"detail": "max_tokens exceeds model limit"}).encode()
+                self.send_response(422)
+            elif rf_type == "json_schema":
+                body = json.dumps({"error": "response_format json_schema unsupported"}).encode()
+                self.send_response(400)
+            else:
+                body = json.dumps({"error": "json_object also rejected"}).encode()
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, thread, base_url = _start_server(Handler)
+    try:
+        provider = OpenAICompatible(
+            "deepseek-flash",
+            base_url=f"{base_url}/v1",
+            api_key=secret,
+            timeout=5.0,
+        )
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await provider("hi", {"type": "object"}, 1)
+        assert exc_info.value.response.status_code == 422
+        assert calls == 1
+        assert provider.json_mode == "json_schema"
+        assert secret not in str(exc_info.value)
+
+        # Fallback failure propagates cleanly without leaking the secret (even if in URL).
+        mode = "both_fail"
+        calls = 0
+        provider_with_key_in_url = OpenAICompatible(
+            "deepseek-flash",
+            base_url=f"{base_url}/{secret}/v1",
+            api_key=secret,
+            timeout=5.0,
+        )
+        with pytest.raises(httpx.HTTPError) as fallback_exc:
+            await provider_with_key_in_url("hi", {"type": "object"}, 2)
+        assert secret not in str(fallback_exc.value)
     finally:
         server.shutdown()
         server.server_close()

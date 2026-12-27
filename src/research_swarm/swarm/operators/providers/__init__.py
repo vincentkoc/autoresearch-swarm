@@ -91,6 +91,18 @@ _OPENAI_PRESETS: Mapping[str, _OpenAIPreset] = {
         base_url="https://openrouter.ai/api/v1",
         api_key_env="OPENROUTER_API_KEY",
     ),
+    "mistral": _OpenAIPreset(
+        base_url="https://api.mistral.ai/v1",
+        api_key_env="MISTRAL_API_KEY",
+    ),
+    "deepseek": _OpenAIPreset(
+        base_url="https://api.deepseek.com/v1",
+        api_key_env="DEEPSEEK_API_KEY",
+    ),
+    "xai": _OpenAIPreset(
+        base_url="https://api.x.ai/v1",
+        api_key_env="XAI_API_KEY",
+    ),
 }
 
 _CLI_PROVIDERS: Mapping[str, tuple[type[ClaudeCLI] | type[CodexCLI], str]] = {
