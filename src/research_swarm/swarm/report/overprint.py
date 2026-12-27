@@ -17,6 +17,9 @@ STYLE = _stylesheet()
 BRIDGE_STYLE = (
     files("research_swarm.swarm.report").joinpath("overprint.css").read_text(encoding="utf-8")
 )
+WORKBENCH_STYLE = (
+    files("research_swarm.swarm.report").joinpath("workbench.css").read_text(encoding="utf-8")
+)
 BODY = '<body class="op overprint-pop" data-density="compact">'
 THEME_CONTROL = (
     '<label class="swarm-theme op-meta" for="swarm-theme">Theme '

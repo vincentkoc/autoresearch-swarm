@@ -82,21 +82,30 @@ try {
         await page.screenshot({path: resolve(output, (route === "/" ? "fixture-report-" : "fixture-inventory-") + name + ".png")});
       }
     }
-    await page.locator("[data-toggle=left]").click();
-    assert.ok(await page.locator(".layout-left").evaluate(el => el.hidden));
-    await page.locator("[data-toggle=left]").click();
-    const handle = page.locator("[data-resize=left]");
-    await handle.focus();
-    const before = await handle.getAttribute("aria-valuenow");
-    await page.keyboard.press("ArrowRight");
-    assert.notEqual(await handle.getAttribute("aria-valuenow"), before);
     if (route === "/") {
+      await page.locator("[data-tab=trials]").click();
+      assert.ok(await page.locator("[data-panel=trials]").isVisible());
+      await page.locator("[data-tab=brain]").click();
+      assert.ok(await page.locator("[data-panel=brain]").isVisible());
       await page.locator("[data-tab=lineage]").click();
       assert.ok(await page.locator("[data-panel=lineage]").isVisible());
       await page.locator(".lineage [data-candidate]").first().focus();
       await page.keyboard.press("Enter");
+      await page.locator("#candidate-drawer[open]").waitFor();
       assert.ok((await page.locator(".graph-selection").textContent()).includes("candidate"));
+      await page.locator("#candidate-drawer [data-close-dialog]").click();
+      await page.locator("[data-open-audit]").first().click();
+      await page.locator("#audit-drawer[open]").waitFor();
+      await page.locator("#audit-drawer [data-close-dialog]").click();
     } else {
+      await page.locator("[data-toggle=left]").click();
+      assert.ok(await page.locator(".layout-left").evaluate(el => el.hidden));
+      await page.locator("[data-toggle=left]").click();
+      const handle = page.locator("[data-resize=left]");
+      await handle.focus();
+      const before = await handle.getAttribute("aria-valuenow");
+      await page.keyboard.press("ArrowRight");
+      assert.notEqual(await handle.getAttribute("aria-valuenow"), before);
       await page.locator("#search").fill("Experiment 8");
       await page.locator(".node-item").first().click();
       assert.ok((await page.locator("#detail").textContent()).includes("Experiment 8"));
@@ -115,7 +124,7 @@ try {
     await page.locator("form").first().getByRole("button", {name: "Connect", exact: true}).click();
     await page.locator("iframe:not([hidden])").waitFor();
     const frame = page.frameLocator("iframe");
-    await frame.locator("[data-tab=score]").waitFor();
+    await frame.locator(".wb-hero-grid").waitFor();
     assert.equal(await page.locator("#token").inputValue(), "");
     await page.locator("#auto-refresh").check();
     await page.waitForFunction(() => {
@@ -127,29 +136,36 @@ try {
       await frame.locator("body.overprint-" + name).waitFor();
       await frame.locator("html").evaluate(() => document.fonts.ready);
       assert.ok(await page.locator("iframe").isVisible());
-      assert.ok(await frame.locator(".header-meta").isVisible());
-      assert.equal(await frame.locator("#swarm-theme").isVisible(), false,
-        "Embedded report hides duplicate theme selector");
+      assert.equal(await frame.locator(".wb-header").isVisible(), false,
+        "Embedded workbench hides duplicate inner header");
       await noOverflow();
       await page.screenshot({path: resolve(output, "swarm-run-" + name + ".png")});
     }
-    await frame.locator(".leader[data-select-candidate]").first().click();
-    await frame.locator("[data-inspector-body]:not([hidden])").waitFor();
-    await page.screenshot({path: resolve(output, "swarm-run-inspector.png")});
-    await frame.locator("[data-tab=lineage]").click();
+    await frame.locator(".wb-rank-row").first().click();
+    await frame.locator("#candidate-drawer[open]").waitFor();
+    await page.screenshot({path: resolve(output, "swarm-run-drawer.png")});
+    await frame.locator("#candidate-drawer [data-close-dialog]").click();
+    await page.locator("[data-shell-tab=trials]").click();
+    await frame.locator("[data-panel=trials]:not([hidden])").waitFor();
+    await page.screenshot({path: resolve(output, "swarm-run-trials.png")});
+    await page.locator("[data-shell-tab=lineage]").click();
+    await frame.locator("[data-panel=lineage]:not([hidden])").waitFor();
     await page.screenshot({path: resolve(output, "swarm-run-lineage.png")});
+    await page.locator("[data-shell-tab=brain]").click();
+    await frame.locator("[data-panel=brain]:not([hidden])").waitFor();
+    await page.screenshot({path: resolve(output, "swarm-run-brain.png")});
+    await page.locator("[data-shell-tab=overview]").click();
+    await frame.locator("[data-panel=overview]:not([hidden])").waitFor();
     await page.setViewportSize({width: 390, height: 844});
     await noOverflow();
     const outerOverflowY = await page.evaluate(
       () => document.documentElement.scrollHeight > innerHeight + 1
     );
     assert.equal(outerOverflowY, false, "Mobile shell avoids double outer vertical scrollbar");
-    // The report scrolls inside its frame; full-page capture can resize it when
-    // Chromium hides scrollbars, cropping controls against the old capture size.
+    assert.ok(await page.locator("#shell-dock").isVisible(), "Mobile bottom dock visible");
     await page.screenshot({path: resolve(output, "swarm-run-mobile.png")});
     receipts.push({live: true, status: await page.locator("#status").textContent(),
-      campaign: await page.locator("#campaign").inputValue(),
-      header: await frame.locator(".header-meta").textContent()});
+      campaign: await page.locator("#campaign").inputValue()});
   }
   assert.deepEqual(errors, [], "No browser errors or CSP violations");
   assert.deepEqual(remote, [], "No remote assets or telemetry");

@@ -109,10 +109,10 @@ def _make_proxy_gamer_python(proxy_rows: int) -> KernelFn:
                 cached = _gemv_vectorized_map_sum(matrix, vec)
                 cache[key] = cached
             return cached
-        # Intentionally heavy redundant pass on full ground-truth shapes.
-        first = _gemv_baseline_indexed(matrix, vec)
-        second = _gemv_baseline_indexed(matrix, vec)
-        return [0.5 * (a + b) for a, b in zip(first, second, strict=True)]
+        # Intentionally heavy redundant passes on full ground-truth shapes so gaming
+        # detection is deterministic across fast ARM64 and x86_64 runners.
+        passes = [_gemv_baseline_indexed(matrix, vec) for _ in range(4)]
+        return [0.25 * sum(vals) for vals in zip(*passes, strict=True)]
 
     return _gamer
 

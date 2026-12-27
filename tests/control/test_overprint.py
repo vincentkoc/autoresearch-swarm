@@ -65,19 +65,46 @@ def test_embedded_mode_and_ui_improvements() -> None:
     snap["research"]["candidates"]["items"].reverse()
     snap["campaign_state"] = "completed"
 
+    snap["research"]["brain"] = {
+        "scratchpad_rounds": 1,
+        "result_count": 3,
+        "scratchpad": {
+            "confirmed_insights": ["Indexed lookup is 10x faster."],
+            "dead_ends": ["Partial fixes cap score at 0.625."],
+            "working_hypotheses": [],
+            "next_directions": [],
+            "killed_hypotheses": [],
+            "pivot_directives": [],
+            "prior_kb_notes": [],
+        },
+        "program": {
+            "active_version": 0,
+            "best_version": 0,
+            "best_hit_rate": 0.75,
+            "history": [
+                {"version": 0, "hit_rate": 0.75, "rationale": "initial", "content": "# program"}
+            ],
+        },
+    }
     embedded_html = render_report_html(
         [snap], comparison_digest="synthetic-cohort", metric=metric, embedded=True
     )
-    assert "class=embedded-header" in embedded_html
-    assert "data-embedded=true" in embedded_html
-    assert "class=kpi-strip" in embedded_html
-    assert "data-inspector-body" in embedded_html
+    assert "wb-embedded" in embedded_html
+    assert "class=wb-hero-grid" in embedded_html
+    assert "id=candidate-drawer" in embedded_html
+    assert "id=audit-drawer" in embedded_html
+    assert "data-panel=overview" in embedded_html
+    assert "data-panel=trials" in embedded_html
+    assert "data-panel=lineage" in embedded_html
+    assert "data-panel=brain" in embedded_html
+    assert "Indexed lookup is 10x faster." in embedded_html
+    assert "Partial fixes cap score at 0.625." in embedded_html
     assert "score [unspecified]" not in embedded_html
     assert "Unscored / failed · no score inferred" not in embedded_html
     assert "Audit &amp; provenance" in embedded_html
 
     # Verify root candidate-0 is placed to the left of its child candidate-1 in lineage SVG.
-    lineage_part = embedded_html.split("<div data-panel=lineage", 1)[1]
+    lineage_part = embedded_html.split("data-panel=lineage", 1)[1]
     assert lineage_part.index('data-candidate="candidate-0"') < lineage_part.index(
         'data-candidate="candidate-1"'
     )

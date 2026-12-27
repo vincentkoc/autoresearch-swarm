@@ -34,7 +34,7 @@ def test_browser_keeps_its_database_private_and_renders_read_only(tmp_path: Path
         for _ in range(2):
             view = http.get("/v1/campaigns/private%2Fcampaign/view")
             assert view.status_code == 200 and view.headers["cache-control"] == "no-store"
-            assert "data-panel=lineage" in view.text and "data-tab=score" in view.text
+            assert "data-panel=lineage" in view.text and "data-tab=overview" in view.text
             assert "<select data-run-selector" not in view.text
             assert "Campaign KPIs" in view.text and "Time to first trial" in view.text
             assert "Unavailable" in view.text
@@ -78,9 +78,9 @@ def test_campaign_shell_csp_controls_and_xss_invariants() -> None:
     assert "/snapshot" in _SCRIPT and "/trials" in _SCRIPT
     assert "Read-only capture" in _SCRIPT
 
-    # Submit candidate drawer is collapsed by default (<details> without open) and posts JSON.
-    assert "<details id=submit-drawer hidden><summary>Submit candidate</summary>" in html
-    assert "<details id=submit-drawer open" not in html
+    # Submit candidate slide-over dialog is closed by default and posts JSON.
+    assert "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog>" in html
+    assert "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog open" not in html
     assert "id=submit-form" in html
     assert "id=cand-id" in html and "id=cand-params" in html and "id=cand-diff" in html
     assert "method: 'POST'" in _SCRIPT
