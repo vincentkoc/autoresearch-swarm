@@ -45,8 +45,12 @@ class ContextPolicy(BaseModel):
         )
 
 
+LeaseOwner = str | tuple[str, int, float]
+
+
 @dataclass(frozen=True)
 class Reservation:
+    owner: LeaseOwner
     key: str
     fingerprint: Fingerprint
     expires: float
@@ -68,7 +72,9 @@ class ReservationBook:
     def _expire(self, now: float) -> None:
         self._leases = {k: v for k, v in self._leases.items() if v.expires > now}
 
-    def reserve(self, candidate: Candidate, policy: ContextPolicy) -> bool:
+    def reserve(
+        self, candidate: Candidate, policy: ContextPolicy, *, owner: LeaseOwner | None = None
+    ) -> bool:
         key = candidate_key(candidate)
         fp = self._fingerprinter.fingerprint(candidate)
         with self._lock:
@@ -83,12 +89,21 @@ class ReservationBook:
                     similarity = len(fp & lease.fingerprint) / len(union) if union else 1.0
                     if similarity >= threshold:
                         return False
-            self._leases[key] = Reservation(key, fp, now + policy.reservation_seconds)
+            self._leases[key] = Reservation(
+                candidate.candidate_id if owner is None else owner,
+                key,
+                fp,
+                now + policy.reservation_seconds,
+            )
             return True
 
-    def release(self, candidate: Candidate) -> None:
+    def release(self, candidate: Candidate, *, owner: LeaseOwner | None = None) -> None:
         with self._lock:
-            self._leases.pop(candidate_key(candidate), None)
+            key = candidate_key(candidate)
+            lease = self._leases.get(key)
+            expected = candidate.candidate_id if owner is None else owner
+            if lease is not None and lease.owner == expected:
+                del self._leases[key]
 
     def __len__(self) -> int:
         with self._lock:

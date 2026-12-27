@@ -14,6 +14,8 @@
   rejections and coordinator-only overlap leases. `SwarmLoop` synchronizes verifier
   exclusions before replay and each ask, and discards static-rejected or unsubmitted
   proposals promptly. Shared meta-memory remains available through explicit opt-out.
+  Fence reservation release by issuance ownership and retain overlap protection
+  across retryable failed/lost attempts, including restored pending work.
   See [blind coordination](docs/blind-coordination.md).
 - Index in-memory population eligibility by fidelity/family, cache exact replicate
   measurements, and expose fixed-length archive views without copying history.

@@ -415,3 +415,78 @@ async def test_swarm_loop_syncs_exclusions_on_resume_and_discards_unsubmitted(
     assert expected_persisted in proposer.exclusions_log[0]
     assert candidate_key(static_bad) in proposer.exclusions_log[-1]
     assert proposer.discarded == ["static-bad", "over-budget"]
+
+
+def lease_portfolio() -> tuple[SearchPortfolio, list[float]]:
+    async def generate(prompt: str, schema: dict[str, Any], seed: int) -> str:
+        raise AssertionError("not called")
+
+    now = [0.0]
+    portfolio = SearchPortfolio(
+        replace(SPEC, max_attempts=2),
+        {"a": TextRewrite(generate, "objective")},
+        context_policy=ContextPolicy(reservation_seconds=2.0),
+    )
+    portfolio._reservations = ReservationBook(clock=lambda: now[0])
+    return portfolio, now
+
+
+def lease_result(candidate: Candidate, *, status: str, number: int = 1) -> Result:
+    result = obs(candidate, status=status)
+    return replace(
+        result,
+        attempt=replace(
+            result.attempt,
+            attempt_id=f"{candidate.candidate_id}-{candidate.seed}-{number}",
+            number=number,
+            trial=replace(
+                result.attempt.trial,
+                seed=candidate.seed if candidate.seed is not None else 0,
+                fidelity=candidate.fidelity if candidate.fidelity is not None else 1.0,
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("action", ["complete", "discard"])
+def test_stale_issuance_cannot_release_newer_recipe_lease(action: str) -> None:
+    p, now = lease_portfolio()
+    recipe = Candidate(candidate_id="same-id", text="same recipe", operator="a", seed=1)
+    first = p._reserve(recipe)
+    assert first is not None
+    now[0] = 2.0
+    second = p._reserve(replace(recipe, seed=2))
+    assert second is not None
+    if action == "complete":
+        p.tell(lease_result(first, status="ok"))
+    else:
+        p.discard(first)
+    assert len(p._reservations) == 1
+    assert (candidate_key(second), 2, 1.0) in p._pending_context
+    assert p._reserve(replace(recipe, seed=3)) is None
+    p.discard(second)
+    assert len(p._reservations) == 0
+    assert p._reserve(replace(recipe, seed=3)) is not None
+
+
+@pytest.mark.parametrize("status", ["failed", "lost"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_retryable_attempt_keeps_recipe_lease_until_terminal(status: str, restore: bool) -> None:
+    p, _ = lease_portfolio()
+    candidate = Candidate(candidate_id="retry", text="retry recipe", operator="a", seed=1)
+    first = p._reserve(candidate)
+    assert first is not None
+    retry = lease_result(first, status=status)
+    if restore:
+        p, _ = lease_portfolio()
+        p.tell(retry)
+        p.restore_trials([retry.attempt.trial])
+    else:
+        p.tell(retry)
+    assert len(p._reservations) == 1
+    assert (candidate_key(first), 1, 1.0) in p._pending_context
+    assert p._reserve(replace(candidate, seed=2)) is None
+    p.tell(lease_result(first, status=status, number=2))
+    assert len(p._reservations) == 0
+    assert not p._pending_context
+    assert p._reserve(replace(candidate, seed=2)) is not None

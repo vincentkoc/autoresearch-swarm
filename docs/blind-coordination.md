@@ -96,7 +96,10 @@ directions nor conceal information from a coordinator.
 
 Admission never waits or retries internally. The coordinator processes returned
 proposals in its existing job order; capacity is finite and saturation returns no
-admission. Completion, explicit discard and expiry release leases. Resume
+admission. Terminal completion, explicit discard and expiry release leases.
+Retryable failed/lost attempts retain their lease until a terminal result or expiry.
+Release is fenced by the issued recipe/seed/fidelity identity, so an expired
+issuance cannot remove a newer seed or fidelity's reservation. Resume
 rebuilds leases for restored trials; expired leases are not revived from memory
 checkpoints. Existing durable issued-trial identities still prevent exact trial
 reissue. Expiry is not proof that a workload stopped. This is one coordinator's

@@ -462,12 +462,13 @@ class SearchPortfolio:
 
     def discard(self, candidate: Candidate) -> None:
         """Release transient admission after cancellation or static rejection."""
-        self._reservations.release(candidate)
         seed = self.spec.seed if candidate.seed is None else candidate.seed
         fidelity = (
             self.scheduler.fidelities[0] if candidate.fidelity is None else candidate.fidelity
         )
-        self._pending_context.discard((candidate_key(candidate), seed, fidelity))
+        identity = (candidate_key(candidate), seed, fidelity)
+        self._reservations.release(candidate, owner=identity)
+        self._pending_context.discard(identity)
 
     def _arm_context(self, name: str, parents: list[Candidate]) -> list[Candidate]:
         policy = self._context_policies[name]
@@ -643,7 +644,7 @@ class SearchPortfolio:
             policy = self._context_policies.get(candidate.operator, self.context_policy)
             identity = (candidate_key(candidate), trial.seed, trial.fidelity)
             if policy.coordination and identity in self._pending_context:
-                self._reservations.reserve(candidate, policy)
+                self._reservations.reserve(candidate, policy, owner=identity)
             if candidate.operator == "asha":
                 trajectory = json.dumps([candidate_key(candidate), trial.seed])
                 self.scheduler.restore(trajectory, trial.fidelity, None)
@@ -677,11 +678,12 @@ class SearchPortfolio:
         self._seen.add(result.attempt.attempt_id)
         self._archive.append(result)
         candidate = trial.candidate
-        self._reservations.release(candidate)
         key = candidate_key(candidate)
         self._remember(candidate, trial.seed, trial.fidelity)
         if result.status == "ok" or result.attempt.number >= self.spec.max_attempts:
-            self._pending_context.discard((key, trial.seed, trial.fidelity))
+            identity = (key, trial.seed, trial.fidelity)
+            self._reservations.release(candidate, owner=identity)
+            self._pending_context.discard(identity)
         self._candidates_by_id[candidate.candidate_id] = replace(
             candidate, seed=trial.seed, fidelity=trial.fidelity
         )
@@ -964,7 +966,7 @@ class SearchPortfolio:
         if (
             candidate.operator in self.operators
             and policy.coordination
-            and not self._reservations.reserve(candidate, policy)
+            and not self._reservations.reserve(candidate, policy, owner=identity)
         ):
             return None
         self._remember(candidate, seed, fidelity)
