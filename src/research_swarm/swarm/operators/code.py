@@ -460,6 +460,9 @@ class CodeCrossover(CodeDiff):
             summary_b = self._parent_summary_locked(spec, parent_b, files_b)
             scratchpad = self._scratchpad
             research_program = self._research_program
+            contrastive_pairs = list(self._contrastive_pairs)
+            lineage_trajectories = list(self._lineage_trajectories)
+            adaptive_guidance = dict(self._adaptive_guidance) if self._adaptive_guidance else None
         recent: list[dict[str, Any]] = []
         for row in recent_rows:
             metrics = row["metrics"]
@@ -509,6 +512,12 @@ class CodeCrossover(CodeDiff):
                 context["scratchpad"] = sp_dict
         if research_program:
             context["research_program"] = research_program
+        if contrastive_pairs:
+            context["contrastive_pairs"] = contrastive_pairs
+        if lineage_trajectories:
+            context["lineage_trajectories"] = lineage_trajectories
+        if adaptive_guidance:
+            context["adaptive_search"] = adaptive_guidance
         if rejected_edits:
             context["recent_rejected_edits"] = rejected_edits
         prompt_context = context

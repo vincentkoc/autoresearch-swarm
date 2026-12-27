@@ -32,6 +32,7 @@ from research_swarm.swarm.diff import (
 )
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Result
 from research_swarm.swarm.loop import candidate_key
+from research_swarm.swarm.operators.adaptive import ContrastivePair, LineageTrajectory
 from research_swarm.swarm.operators.novelty import NoveltyFilter
 from research_swarm.swarm.operators.params import child
 from research_swarm.swarm.operators.providers import (
@@ -280,6 +281,9 @@ class TextRewrite:
         self._feedback_by_candidate: dict[str, dict[str, dict[str, Any]]] = {}
         self._scratchpad: Scratchpad | None = None
         self._research_program: str | None = None
+        self._contrastive_pairs: list[dict[str, Any]] = []
+        self._lineage_trajectories: list[dict[str, Any]] = []
+        self._adaptive_guidance: dict[str, Any] | None = None
         self.errors = 0
         self.timeouts = 0
 
@@ -296,6 +300,31 @@ class TextRewrite:
     def set_research_program(self, program: str | None) -> None:
         with self._lock:
             self._research_program = _excerpt(program.strip(), 4000) if program else None
+
+    def set_contrastive_context(
+        self,
+        contrastive_pairs: Sequence[ContrastivePair | Mapping[str, Any]] | None = None,
+        lineage_trajectories: Sequence[LineageTrajectory | Mapping[str, Any]] | None = None,
+        *,
+        adaptive_guidance: Mapping[str, Any] | None = None,
+    ) -> None:
+        formatted_pairs = [
+            item.as_prompt_dict() if isinstance(item, ContrastivePair) else dict(item)
+            for item in (contrastive_pairs or ())
+        ]
+        formatted_trajectories = [
+            item.as_prompt_dict() if isinstance(item, LineageTrajectory) else dict(item)
+            for item in (lineage_trajectories or ())
+        ]
+        guidance = dict(adaptive_guidance) if adaptive_guidance else None
+        with self._lock:
+            self._contrastive_pairs = formatted_pairs
+            self._lineage_trajectories = formatted_trajectories
+            self._adaptive_guidance = guidance
+
+    def rationales_snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._rationales)
 
     def _remember_rationale(self, candidate_id: str, rationale: str) -> None:
         with self._lock:
@@ -494,6 +523,9 @@ class TextRewrite:
             parent_feedback = self._parent_feedback_locked(spec.campaign_id, parent)
             scratchpad = self._scratchpad
             research_program = self._research_program
+            contrastive_pairs = list(self._contrastive_pairs)
+            lineage_trajectories = list(self._lineage_trajectories)
+            adaptive_guidance = dict(self._adaptive_guidance) if self._adaptive_guidance else None
         recent: list[dict[str, Any]] = []
         for row in recent_rows:
             metrics = row["metrics"]
@@ -532,6 +564,12 @@ class TextRewrite:
                 context["scratchpad"] = sp_dict
         if research_program:
             context["research_program"] = research_program
+        if contrastive_pairs:
+            context["contrastive_pairs"] = contrastive_pairs
+        if lineage_trajectories:
+            context["lineage_trajectories"] = lineage_trajectories
+        if adaptive_guidance:
+            context["adaptive_search"] = adaptive_guidance
         if rejected_edits:
             context["recent_rejected_edits"] = rejected_edits
         if diagnoses:

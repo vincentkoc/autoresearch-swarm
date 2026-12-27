@@ -25,6 +25,12 @@ from research_swarm.swarm.archive import (
 )
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Operator, Result, Trial
 from research_swarm.swarm.loop import candidate_key
+from research_swarm.swarm.operators.adaptive import (
+    AdaptiveExplorationState,
+    AdaptiveExplorer,
+    build_contrastive_pairs,
+    build_lineage_trajectories,
+)
 from research_swarm.swarm.operators.bandit import (
     DEFAULT_EXPLORATION,
     OperatorBandit,
@@ -79,6 +85,7 @@ class SearchMemory(BaseModel):
     window_hits: int = Field(ge=0)
     op_window_trials: dict[str, int]
     op_window_hits: dict[str, int]
+    adaptive: AdaptiveExplorationState | None = None
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -250,6 +257,9 @@ class SearchPortfolio:
         evolve_program: bool = False,
         require_confirmation_for_parents: bool | None = None,
         min_improvement_margin: float | None = None,
+        adaptive_explorer: AdaptiveExplorer | None = None,
+        contrastive_pairs_k: int = 3,
+        lineage_trajectories_k: int = 3,
     ) -> None:
         self.spec = spec
         self.operators = dict(operators)
@@ -261,6 +271,7 @@ class SearchPortfolio:
         )
         if self.scheduler.fidelities[-1] != spec.fidelity or family_cap < 1:
             raise ValueError("highest rung must be spec.fidelity and family_cap must be positive")
+        self._base_bandit_exploration = float(exploration)
         self.bandit = OperatorBandit(operators, exploration)
         self.family_cap = family_cap
         if family_trial_limit is not None and family_trial_limit < 1:
@@ -282,7 +293,15 @@ class SearchPortfolio:
             raise ValueError("novelty_threshold must be finite and between 0 and 1")
         if scratchpad_interval is not None and scratchpad_interval < 1:
             raise ValueError("scratchpad_interval must be positive")
+        if contrastive_pairs_k < 0:
+            raise ValueError("contrastive_pairs_k must be nonnegative")
+        if lineage_trajectories_k < 0:
+            raise ValueError("lineage_trajectories_k must be nonnegative")
+        if adaptive_explorer is not None and adaptive_explorer.islands != islands:
+            raise ValueError("adaptive_explorer.islands must match portfolio islands")
         self.family_trial_limit = family_trial_limit
+        self.contrastive_pairs_k = contrastive_pairs_k
+        self.lineage_trajectories_k = lineage_trajectories_k
         self.novelty_threshold = float(novelty_threshold) if novelty_threshold is not None else None
         self.scratchpad_interval = scratchpad_interval
         self.scratchpad: Scratchpad | None = None
@@ -373,8 +392,10 @@ class SearchPortfolio:
         self._arm_jobs: dict[ProposalJob, str] = {}
         self._failed: set[tuple[str, int, float]] = set()
         self._handled_failures: set[str] = set()
+        self._managed_novelty_filters: list[NoveltyFilter] = []
         if self.novelty_threshold is not None:
             shared_text_filter = NoveltyFilter(self.novelty_threshold)
+            shared_used = False
             code_filters: dict[tuple[tuple[str, str], ...], NoveltyFilter] = {}
             for op in self.operators.values():
                 if not isinstance(op, TextRewrite) or op.novelty_filter is not None:
@@ -385,9 +406,23 @@ class SearchPortfolio:
                     if flt is None:
                         flt = NoveltyFilter(self.novelty_threshold, base_files=op.base_files)
                         code_filters[key] = flt
+                        self._managed_novelty_filters.append(flt)
                     op.novelty_filter = flt
                 else:
                     op.novelty_filter = shared_text_filter
+                    shared_used = True
+            if shared_used:
+                self._managed_novelty_filters.append(shared_text_filter)
+        self.adaptive_explorer: AdaptiveExplorer = (
+            adaptive_explorer
+            if adaptive_explorer is not None
+            else AdaptiveExplorer(
+                islands=islands,
+                base_novelty_threshold=self.novelty_threshold,
+                minimize=self.minimize,
+            )
+        )
+        self._sync_adaptive_controls()
         if self.program_evolver is not None:
             self._broadcast_research_program(self.program_evolver.prompt_text())
 
@@ -441,6 +476,15 @@ class SearchPortfolio:
             return key in self._confirmed_keys and key not in self._falsified
         return True
 
+    def _sync_adaptive_controls(self) -> None:
+        self.bandit.exploration = (
+            self._base_bandit_exploration * self.adaptive_explorer.exploration_multiplier
+        )
+        if self.novelty_threshold is not None and self._managed_novelty_filters:
+            adjusted = self.adaptive_explorer.novelty_threshold(self.novelty_threshold)
+            for flt in self._managed_novelty_filters:
+                flt.threshold = adjusted
+
     def checkpoint_state(self) -> dict[str, Any]:
         """Checkpoint memory only; archives/bandits are rebuilt by ordered result replay."""
         return {
@@ -454,6 +498,7 @@ class SearchPortfolio:
             "window_hits": self._window_hits,
             "op_window_trials": dict(self._op_window_trials),
             "op_window_hits": dict(self._op_window_hits),
+            "adaptive": self.adaptive_explorer.checkpoint_state(),
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -472,6 +517,9 @@ class SearchPortfolio:
         self._window_hits = saved.window_hits
         self._op_window_trials = Counter(saved.op_window_trials)
         self._op_window_hits = Counter(saved.op_window_hits)
+        if saved.adaptive is not None:
+            self.adaptive_explorer.restore_state(saved.adaptive)
+            self._sync_adaptive_controls()
         self._broadcast_scratchpad(self.scratchpad)
         if self.program_evolver is not None:
             self._broadcast_research_program(self.program_evolver.prompt_text())
@@ -575,6 +623,8 @@ class SearchPortfolio:
             if trial.fidelity == self.spec.fidelity and candidate.operator == "replicate":
                 self._failed_replicates[key] += 1
         gain = 0.0
+        had_prior_at_rung = any(f == trial.fidelity for _, f in self._at_rung)
+        island = self._assign_island(candidate) if self.islands > 1 else 0
         if value is not None and ok:
             parent_values = [
                 self._at_rung[p, trial.fidelity]
@@ -594,7 +644,6 @@ class SearchPortfolio:
             if self.map_elites is not None and not self._guard_parents:
                 desc = _extract_descriptors(result, self.map_elites.axes)
                 if desc is not None:
-                    island = self._assign_island(candidate)
                     self.map_elites.add(candidate.candidate_id, float(value), desc, island=island)
                     self._map_elites_observations += 1
                     if (
@@ -616,6 +665,14 @@ class SearchPortfolio:
             self._op_window_trials[origin] += 1
             if improved:
                 self._op_window_hits[origin] += 1
+        self.adaptive_explorer.observe(
+            improved=improved,
+            gain=gain,
+            score=float(value) if (value is not None and ok) else None,
+            island=island,
+            is_baseline=ok and not had_prior_at_rung,
+        )
+        self._sync_adaptive_controls()
         self._charge(result, gain)
         for op in self.operators.values():
             observe = getattr(op, "tell", None)
@@ -691,7 +748,11 @@ class SearchPortfolio:
                 if archive_records
                 else None
             )
-            novelty_weight = min(0.25, 1.0 - self.cmp_weight)
+            max_novelty = max(0.0, 1.0 - self.cmp_weight)
+            novelty_weight = self.adaptive_explorer.parent_novelty_weight(
+                min(0.25, max_novelty),
+                max_weight=max_novelty,
+            )
             selected = island_parents(
                 pool,
                 count,
@@ -711,14 +772,29 @@ class SearchPortfolio:
                 )
                 parents = [candidates[cid] for cid in pareto_ids if cid in candidates]
             if not parents:
-                selected = island_parents(pool, count, per_family=self.family_cap)
+                selected = island_parents(
+                    pool,
+                    count,
+                    per_family=self.family_cap,
+                    novelty_weight=self.adaptive_explorer.parent_novelty_weight(
+                        0.25, max_weight=0.75
+                    ),
+                )
                 parents = [candidates[p.candidate_id] for p in selected]
         elif self.parent_selection == "map_elites":
             if self.map_elites is not None and self.map_elites.elites():
                 island_idx: int | None = None
                 if self.islands > 1:
-                    island_idx = self._island_turn % self.islands
-                    self._island_turn += 1
+                    populated = [
+                        idx for idx in range(self.islands) if self.map_elites.elites(island=idx)
+                    ]
+                    if populated:
+                        island_idx = self.adaptive_explorer.select_island(
+                            self._island_rng, eligible=populated
+                        )
+                    else:
+                        island_idx = self._island_turn % self.islands
+                        self._island_turn += 1
                 elite_ids = self.map_elites.sample_parents(
                     count, rng=self._island_rng, island=island_idx
                 )
@@ -740,10 +816,22 @@ class SearchPortfolio:
                     p for p in parents if self._is_parent_eligible(candidate_key(p), p.fidelity)
                 ]
             if not parents:
-                selected = island_parents(pool, count, per_family=self.family_cap)
+                selected = island_parents(
+                    pool,
+                    count,
+                    per_family=self.family_cap,
+                    novelty_weight=self.adaptive_explorer.parent_novelty_weight(
+                        0.25, max_weight=0.75
+                    ),
+                )
                 parents = [candidates[p.candidate_id] for p in selected]
         else:
-            selected = island_parents(pool, count, per_family=self.family_cap)
+            selected = island_parents(
+                pool,
+                count,
+                per_family=self.family_cap,
+                novelty_weight=self.adaptive_explorer.parent_novelty_weight(0.25, max_weight=0.75),
+            )
             parents = [candidates[p.candidate_id] for p in selected]
 
         if not parents and not self._guard_parents:
@@ -879,6 +967,55 @@ class SearchPortfolio:
             if isinstance(op, TextRewrite):
                 op.set_research_program(program)
 
+    def _broadcast_contrastive_context(self) -> None:
+        targets = [
+            op
+            for op in self.operators.values()
+            if callable(getattr(op, "set_contrastive_context", None))
+        ]
+        if not targets:
+            return
+        rationales: dict[str, str] = {}
+        for op in targets:
+            snap = getattr(op, "rationales_snapshot", None)
+            if callable(snap):
+                rationales.update(snap())
+        pairs = (
+            build_contrastive_pairs(
+                self._archive,
+                self._candidates_by_id,
+                metric=self.spec.metric,
+                direction=self.spec.direction,
+                max_pairs=self.contrastive_pairs_k,
+                disqualified_keys=self._constraint_disqualified,
+                rationales=rationales,
+            )
+            if self.contrastive_pairs_k > 0
+            else []
+        )
+        trajectories = (
+            build_lineage_trajectories(
+                self._archive,
+                self._candidates_by_id,
+                metric=self.spec.metric,
+                direction=self.spec.direction,
+                max_trajectories=self.lineage_trajectories_k,
+                disqualified_keys=self._constraint_disqualified,
+                rationales=rationales,
+            )
+            if self.lineage_trajectories_k > 0
+            else []
+        )
+        guidance = (
+            self.adaptive_explorer.summary()
+            if self.adaptive_explorer.total_observations > 0
+            else None
+        )
+        for op in targets:
+            setter = getattr(op, "set_contrastive_context", None)
+            if callable(setter):
+                setter(pairs, trajectories, adaptive_guidance=guidance)
+
     def _meta_result_summary(self, result: Result) -> dict[str, Any]:
         candidate = result.attempt.trial.candidate
         val = result.metrics.get(self.spec.metric)
@@ -1007,6 +1144,7 @@ class SearchPortfolio:
                 return batch
             if (candidate := self._reserve(initial)) is not None:
                 batch.append(candidate)
+        self._broadcast_contrastive_context()
         parents = self._parents()
         eligible = [name for name in self.operators if name not in self._arm_jobs.values()]
         if len(parents) < 2:
