@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Wire the live Overprint Workbench UI onto the shared campaign service (`GET /` shell
+  with project + bearer-token login in JS memory, strict CSP, and authenticated
+  `GET /v1/projects/{project_id}/campaigns/{campaign_id}/report` + Start/Pause/Resume/Cancel
+  controls).
+
 - Add first-class `mistral`, `deepseek`, and `xai` OpenAI-compatible provider presets
   (supporting hosted cross-brand specs like `mistral:deepseek-v4-1-flash-1017`), automatic
   `json_schema` to `json_object` fallback on HTTP 400/422 rejections, and monochrome
