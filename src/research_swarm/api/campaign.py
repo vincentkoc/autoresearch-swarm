@@ -18,6 +18,7 @@ from research_swarm.api.campaign_ui import campaign_shell
 from research_swarm.api.worker import WorkerGrant, worker_router
 from research_swarm.swarm.interfaces import Candidate
 from research_swarm.swarm.loop import _trial
+from research_swarm.swarm.names import AmbiguousCandidateAlias
 from research_swarm.swarm.records import MetricDefinition
 from research_swarm.swarm.report import CampaignReader
 from research_swarm.swarm.report.view import render_report_html
@@ -119,7 +120,13 @@ def campaign_app(
     @app.exception_handler(ValueError)
     async def invalid_request(request: Any, error: ValueError) -> JSONResponse:
         message = str(error)
-        if message.startswith("Unknown campaign "):
+        if isinstance(error, AmbiguousCandidateAlias):
+            return JSONResponse(
+                {"detail": message, "choices": error.choices},
+                status_code=409,
+                headers={"Cache-Control": "no-store"},
+            )
+        if message.startswith(("Unknown campaign ", "Unknown candidate ")):
             status = 404
         elif message == "Trial budget exhausted" or message.startswith("Conflicting "):
             status = 409
@@ -180,6 +187,12 @@ def campaign_app(
     @app.get("/v1/campaigns/{campaign_id:path}/trials", dependencies=protected)
     def trials(campaign_id: str) -> dict[str, Any]:
         return reader.trials(campaign_id)
+
+    @app.get("/v1/campaigns/{campaign_id:path}/candidate", dependencies=protected)
+    def candidate(
+        campaign_id: str, identifier: Annotated[str, Query(min_length=1)]
+    ) -> dict[str, Any]:
+        return reader.candidate(campaign_id, identifier)
 
     @app.post("/v1/campaigns/{campaign_id:path}/candidates", dependencies=protected)
     def candidates(campaign_id: str, body: CandidateSubmission) -> dict[str, Any]:

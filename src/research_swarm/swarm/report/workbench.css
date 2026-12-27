@@ -202,7 +202,9 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-delta[data-tone=good], .wb-delta-value[data-tone=good] { color: var(--op-good); }
 .wb-delta[data-tone=danger], .wb-delta-value[data-tone=danger] { color: var(--op-danger); }
 .op .op-badge.wb-winner {
+  flex: none;
   padding: 1px 6px;
+  white-space: nowrap;
   text-transform: uppercase;
   letter-spacing: .04em;
   color: var(--op-ink);
@@ -331,13 +333,13 @@ body.wb-embedded > .wb-dock { display: none !important; }
   flex-wrap: wrap;
   gap: 2px 8px;
   min-width: 0;
-  white-space: nowrap;
   font: 12px/1.45 var(--op-mono);
   color: var(--op-muted);
 }
 .wb-stat-id strong {
   font: 600 16px/1.3 var(--op-mono);
   color: var(--op-ink);
+  overflow-wrap: anywhere;
 }
 .wb-stat-evidence {
   display: flex;
@@ -612,7 +614,7 @@ body.wb-embedded > .wb-dock { display: none !important; }
 }
 .op .wb-compare-controls select {
   min-height: 30px;
-  max-width: 220px;
+  max-width: 280px;
   padding: 3px 8px;
   border: 1px solid var(--op-edge);
   background: var(--op-panel);
@@ -665,7 +667,7 @@ body.wb-embedded > .wb-dock { display: none !important; }
   min-width: 960px;
 }
 .wb-col-rank { width: 44px; }
-.wb-col-id { width: 196px; }
+.wb-col-id { width: 276px; }
 .wb-col-tests { width: 152px; }
 .wb-col-num { width: 104px; }
 .wb-col-gap { width: 128px; }
@@ -691,6 +693,11 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .op .wb-trials-table tbody tr { background: none; cursor: pointer; outline-offset: -3px; }
 .op .wb-trials-table tbody tr:hover { background: var(--op-well); }
 .wb-trials-table tbody tr[data-unscored] { color: var(--op-muted); }
+.op .wb-trials-table td:nth-child(2) {
+  padding-block: 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .wb-trials-table td code { font: 500 13px var(--op-mono); }
 .wb-trials-table td .op-badge { margin-left: 8px; }
 .wb-trials-table td .wb-ink { margin-right: 8px; }
@@ -1045,6 +1052,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
   .wb-stat:nth-child(odd) { padding-left: 0; }
   .wb-stat:nth-child(even) { padding-right: 0; border-right: 0; }
   .wb-stat:nth-child(n + 3) { border-top: var(--wb-hairline); }
+  .wb-stat-id strong { font-size: 13px; }
+  .wb-rank-id { flex-wrap: wrap; row-gap: 4px; }
   /* Leaderboard first: the ranking is what a phone reader came for. */
   .wb-overview-grid { grid-template-areas: "ranks" "chart" "diff"; }
   .wb-rank-list { max-height: none; }

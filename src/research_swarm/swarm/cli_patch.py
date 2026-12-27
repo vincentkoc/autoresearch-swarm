@@ -24,7 +24,8 @@ from research_swarm.swarm.diff import (
 from research_swarm.swarm.diff import (
     extract_diff_paths,
 )
-from research_swarm.swarm.report import _read
+from research_swarm.swarm.names import resolve_candidate_id
+from research_swarm.swarm.report import _read, read_candidate_aliases
 
 
 def candidate_diff(
@@ -42,7 +43,11 @@ def candidate_diff(
         ).fetchone()
         assert camp_row is not None
 
-        resolved_candidate = candidate_id
+        resolved_candidate = (
+            resolve_candidate_id(candidate_id, read_candidate_aliases(db, resolved_campaign))
+            if candidate_id is not None
+            else None
+        )
         if resolved_candidate is None:
             selected_trial_id: str | None = camp_row["selected_trial_id"]
             if selected_trial_id is not None:

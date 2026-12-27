@@ -15,6 +15,7 @@ from typing import Any
 
 from research_swarm.swarm.db import connection, proposer_usage_totals
 from research_swarm.swarm.kpis import read_kpis
+from research_swarm.swarm.names import candidate_aliases, resolve_candidate_id
 from research_swarm.swarm.resources import PRICE_FIELDS
 
 _MAX_DIFF_CHARS = 12000  # Bounded per candidate; at most 50 candidates per capture.
@@ -271,10 +272,22 @@ def read_meter(database: Path, campaign: str) -> dict[str, Any]:
         return _usage(db, campaign, json.loads(_campaign_row(db, campaign)["spec"]))
 
 
+def read_candidate_aliases(db: sqlite3.Connection, campaign: str) -> dict[str, str]:
+    """Read only IDs for campaign-wide alias collision detection, never recipe payloads."""
+    identifiers = [
+        str(row[0])
+        for row in db.execute(
+            "SELECT candidate_id FROM swarm_candidates WHERE campaign_id=?", (campaign,)
+        )
+    ]
+    return candidate_aliases(identifiers)
+
+
 def capture(database: Path, campaign: str) -> dict[str, Any]:
     with _read(database) as db:
         row = _campaign_row(db, campaign, include_selection=True)
         spec = json.loads(row["spec"])
+        aliases = read_candidate_aliases(db, campaign)
         captured_at = datetime.now(UTC)
         objective = {"name": spec["metric"], "unit": "unspecified", "direction": spec["direction"]}
         declared_fidelity = float(spec.get("fidelity", 1.0))
@@ -324,7 +337,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             (campaign, row["selected_trial_id"]),
         ).fetchall()
         trials = db.execute(
-            "SELECT trial_id AS id,status AS execution_outcome FROM swarm_trials "
+            "SELECT trial_id AS id,candidate_id,status AS execution_outcome FROM swarm_trials "
             "WHERE campaign_id=? ORDER BY rowid DESC LIMIT 50",
             (campaign,),
         ).fetchall()
@@ -356,6 +369,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         {
             "trial_id": fields["trial_id"],
             "candidate_id": fields["candidate_id"],
+            "candidate_alias": aliases[fields["candidate_id"]],
             "comparison_digest": cohorts[fields["fidelity"]],
             "score": fields.get("score"),
             "replicates": fields.get("replicates"),
@@ -375,6 +389,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         obs_data: dict[str, Any] = {
             "trial_id": attempt["trial_id"],
             "candidate_id": attempt["candidate_id"],
+            "candidate_alias": aliases[attempt["candidate_id"]],
             "observed_seed": attempt["seed"],
             "fidelity": attempt["fidelity"],
             "status": result["status"],
@@ -425,6 +440,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         parents = json.loads(candidate["parents"] or "[]")
         entry: dict[str, Any] = {
             "id": candidate["candidate_id"],
+            "candidate_alias": aliases[candidate["candidate_id"]],
             "parent_ids": parents[:64],
             "parent_ids_complete": len(parents) <= 64,
         }
@@ -484,7 +500,9 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
                 "complete": len(family) == candidate_count,
             },
             "trials": {
-                "items": [dict(r) for r in trials],
+                "items": [
+                    {**dict(r), "candidate_alias": aliases[r["candidate_id"]]} for r in trials
+                ],
                 "total": meter["trials"],
                 "complete": len(trials) == meter["trials"],
             },
@@ -543,6 +561,7 @@ class CampaignReader:
             row = _campaign_row(db, campaign_id)
             spec = json.loads(row["spec"])
             metric = spec["metric"]
+            aliases = read_candidate_aliases(db, campaign_id)
             rows = db.execute(
                 "SELECT t.trial_id, t.candidate_id, t.seed, t.fidelity, t.status, "
                 "t.attempt_count, c.payload, ("
@@ -570,6 +589,7 @@ class CampaignReader:
                 {
                     "trial_id": item["trial_id"],
                     "candidate_id": item["candidate_id"],
+                    "candidate_alias": aliases[item["candidate_id"]],
                     "candidate": candidate,
                     "seed": item["seed"],
                     "fidelity": item["fidelity"],
@@ -580,6 +600,24 @@ class CampaignReader:
                 }
             )
         return {"campaign_id": campaign_id, "trials": items}
+
+    def candidate(self, campaign_id: str, identifier: str) -> dict[str, Any]:
+        """Look up an exact ID or human alias without changing the stored recipe."""
+        with _read(self.database) as db:
+            _campaign_row(db, campaign_id)
+            aliases = read_candidate_aliases(db, campaign_id)
+            cid = resolve_candidate_id(identifier, aliases)
+            row = db.execute(
+                "SELECT payload FROM swarm_candidates WHERE campaign_id=? AND candidate_id=?",
+                (campaign_id, cid),
+            ).fetchone()
+            assert row is not None
+            return {
+                "campaign_id": campaign_id,
+                "candidate_id": cid,
+                "candidate_alias": aliases[cid],
+                "candidate": json.loads(row["payload"]),
+            }
 
     def events(
         self, after: int = 0, limit: int = 100, campaign_id: str | None = None

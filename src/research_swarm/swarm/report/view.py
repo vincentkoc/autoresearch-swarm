@@ -6,13 +6,19 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from typing import Any
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from research_swarm.swarm.kpis import KPI_LABELS
+from research_swarm.swarm.names import (
+    candidate_aliases,
+    display_candidate_id,
+    is_three_word_id,
+    legacy_hex_prefix,
+)
 from research_swarm.swarm.records import JsonObject, MetricDefinition
 from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.panel_layout import csp_hash
@@ -542,10 +548,7 @@ def _fmt_unit(unit: str) -> str:
 
 
 def _short_candidate(identifier: str) -> str:
-    raw = identifier.split("-candidate-")[-1]
-    if re.fullmatch(r"[0-9a-f]{24,}", raw):
-        return raw[:8]
-    return raw
+    return display_candidate_id(identifier)
 
 
 def _humanize(name: str) -> str:
@@ -830,6 +833,7 @@ def _build_graph(research: JsonObject) -> _Graph:
 class _Cand:
     cid: str
     short: str
+    alias_scoped: bool = False
     score: float | None = None
     rank: int | None = None
     operator: str = ""
@@ -1355,12 +1359,18 @@ def _lineage(
     unscored = sum(1 for cid in graph.by_id if cands[cid].score is None)
     if unscored:
         key += "<span data-key=unscored>Unscored / failed · no score inferred</span>"
+    # Reserve an untruncated monospace label plus the chip ink, padding and borders.
+    # Short named fixtures retain their original column spacing.
+    name_length = max(
+        (len(cand.short) for cand in cands.values() if is_three_word_id(cand.short)), default=0
+    )
+    column_width = max(200, math.ceil((name_length * 8 + 40) * _COLUMN_UNITS / _NODE_UNITS))
     plane = (
         "<div class='op-network wb-lineage lineage'>"
         "<div class=op-net-viewport tabindex=0 role=group "
         "aria-label='Candidate lineage: generations left to right'>"
-        f"<div class='op-net-plane wb-net-plane' style='min-width:{generations * 200}px;"
-        f"max-width:{generations * 340}px;height:{height}px'>"
+        f"<div class='op-net-plane wb-net-plane' style='min-width:{generations * column_width}px;"
+        f"max-width:{generations * max(340, column_width)}px;height:{height}px'>"
         f"{labels}{tostring(svg, encoding='unicode')}{''.join(nodes)}</div></div></div>"
         if rows
         else "<p class=wb-empty>No captured candidate lineage.</p>"
@@ -1393,7 +1403,54 @@ def _lineage(
 _CLIP = re.compile(r"\s*(?:\.\.\.|…)$")
 
 
-def _prose(text: str, links: dict[str, str]) -> str:
+def _candidate_links(
+    cands: Mapping[str, _Cand], *, complete: bool = True
+) -> dict[str, tuple[str, str]]:
+    """Map recognizable prose candidate tokens to ``(stored_cid, display_label)``."""
+    links: dict[str, tuple[str, str]] = {}
+    ambiguous: set[str] = set()
+
+    def add(token: str, cid: str, label: str) -> None:
+        previous = links.get(token)
+        if previous is not None and previous[0] != cid:
+            ambiguous.add(token)
+        else:
+            links[token] = (cid, label)
+
+    for cid, cand in cands.items():
+        hex_prefix = legacy_hex_prefix(cid)
+        if hex_prefix is not None:
+            raw = cid.split("-candidate-")[-1]
+            tokens = (
+                (cid, raw, hex_prefix, cand.short)
+                if complete
+                else (cid, cand.short)
+                if cand.alias_scoped
+                else (cid,)
+            )
+            for token in tokens:
+                add(token, cid, cand.short)
+            continue
+        # Only link tokens that read as identifiers, never ordinary words.
+        for token in (cid, cand.short) if complete or cand.alias_scoped else (cid,):
+            if is_three_word_id(token) or (
+                len(token) >= 6 and any(char.isdigit() for char in token)
+            ):
+                add(token, cid, token)
+    # Never pick the first candidate when a legacy prefix or display alias is shared.
+    links = {token: entry for token, entry in links.items() if token not in ambiguous}
+    # Exact named IDs always outrank another candidate's derived alias.
+    for cid, cand in cands.items():
+        if (
+            legacy_hex_prefix(cid)
+            or is_three_word_id(cid)
+            or (len(cid) >= 6 and any(char.isdigit() for char in cid))
+        ):
+            links[cid] = (cid, cand.short)
+    return links
+
+
+def _prose(text: str, links: Mapping[str, tuple[str, str]]) -> str:
     """Escape memory prose, link candidate IDs, and mark text that was clipped upstream."""
     clipped = bool(_CLIP.search(text))
     if clipped:
@@ -1405,13 +1462,14 @@ def _prose(text: str, links: dict[str, str]) -> str:
     cursor = 0
     for match in re.finditer(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,}", text):
         token = match.group(0).rstrip(".")
-        target = links.get(token)
-        if target is None:
+        entry = links.get(token)
+        if entry is None:
             continue
+        target, label = entry
         parts.append(_e(text[cursor : match.start()]))
         parts.append(
             f"<button type=button class=wb-cid data-select-candidate='{_e(target)}' "
-            f"title='Open candidate {_e(target)}'>{_e(token)}</button>"
+            f"title='Open candidate {_e(target)}'>{_e(label)}</button>"
         )
         cursor = match.start() + len(token)
     parts.append(_e(text[cursor:]))
@@ -1423,7 +1481,7 @@ def _prose(text: str, links: dict[str, str]) -> str:
     return "".join(parts)
 
 
-def _brain_rows(items: Sequence[str], tone: str, links: dict[str, str]) -> str:
+def _brain_rows(items: Sequence[str], tone: str, links: Mapping[str, tuple[str, str]]) -> str:
     return "".join(
         f"<li class=wb-brain-item data-tone={tone}><i class=wb-tone></i>"
         f"<p>{_prose(item, links)}</p></li>"
@@ -1432,7 +1490,9 @@ def _brain_rows(items: Sequence[str], tone: str, links: dict[str, str]) -> str:
 
 
 def _brain_sections(
-    pad: JsonObject, groups: Sequence[tuple[str, str, str]], links: dict[str, str]
+    pad: JsonObject,
+    groups: Sequence[tuple[str, str, str]],
+    links: Mapping[str, tuple[str, str]],
 ) -> str:
     sections = []
     for key, heading, tone in groups:
@@ -1446,7 +1506,9 @@ def _brain_sections(
     return "".join(sections)
 
 
-def _render_brain_view(brain: JsonObject, links: dict[str, str], inks: dict[str, str]) -> str:
+def _render_brain_view(
+    brain: JsonObject, links: Mapping[str, tuple[str, str]], inks: dict[str, str]
+) -> str:
     if not brain:
         return (
             "<section class=wb-panel><div class=wb-panel-head>"
@@ -1682,6 +1744,9 @@ def render_report_html(
 
         # One record per candidate: everything every view says about it comes from here.
         cands: dict[str, _Cand] = {}
+        display_names = candidate_aliases(
+            [*graph.by_id, *(c for c in scores if c not in graph.by_id)]
+        )
         rank_of = {cid: rank for rank, (cid, _) in enumerate(ordered, 1)}
         for cid in [*graph.by_id, *(c for c in scores if c not in graph.by_id)]:
             crow = graph.by_id.get(cid, {})
@@ -1689,7 +1754,14 @@ def render_report_html(
             operator = str(crow["operator"]) if isinstance(crow.get("operator"), str) else ""
             cand = _Cand(
                 cid=cid,
-                short=_short_candidate(cid),
+                alias_scoped=isinstance(crow.get("candidate_alias"), str)
+                or isinstance(odata.get("candidate_alias"), str),
+                short=str(
+                    crow.get("candidate_alias")
+                    or odata.get("candidate_alias")
+                    or display_names.get(cid)
+                    or _short_candidate(cid)
+                ),
                 score=scores.get(cid),
                 rank=rank_of.get(cid),
                 operator=operator,
@@ -2261,12 +2333,9 @@ def render_report_html(
 
         # --- BRAIN ---
         brain = research.get("brain") if isinstance(research.get("brain"), dict) else {}
-        links: dict[str, str] = {}
-        for cid, cand in cands.items():
-            # Only link tokens that read as identifiers, never ordinary words.
-            for token in {cid, cand.short}:
-                if len(token) >= 6 and any(char.isdigit() for char in token):
-                    links.setdefault(token, cid)
+        links = _candidate_links(
+            cands, complete=bool((research.get("candidates") or {}).get("complete", False))
+        )
         brain_runs.append(
             f"<div class=wb-view data-run='{index}'"
             + (" hidden>" if index else ">")

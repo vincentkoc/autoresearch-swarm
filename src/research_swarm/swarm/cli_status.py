@@ -17,7 +17,7 @@ from research_swarm.swarm.db import read_proposer_usage
 from research_swarm.swarm.events import rejection_counts, search_checkpoint
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.population import Population, Ranked
-from research_swarm.swarm.report import _read
+from research_swarm.swarm.report import _read, read_candidate_aliases
 from research_swarm.swarm.scratchpad import Scratchpad
 
 if TYPE_CHECKING:
@@ -271,6 +271,7 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
         ).fetchone()
         assert row is not None
         spec = _load_saved_spec(row["spec"])
+        aliases = read_candidate_aliases(db, resolved_id)
         selected_trial_id: str | None = row["selected_trial_id"]
         ranking_raw: str | None = row["ranking"]
 
@@ -339,6 +340,7 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
                             break
                 selected_entry = {
                     "candidate_id": sel_candidate.candidate_id,
+                    "candidate_alias": aliases[sel_candidate.candidate_id],
                     "trial_id": str(sel_row["trial_id"]),
                     "score": score,
                     "replicates": replicates,
@@ -368,6 +370,7 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
             {
                 "rank": index,
                 "candidate_id": candidate.candidate_id,
+                "candidate_alias": aliases[candidate.candidate_id],
                 "trial_id": trial.trial_id,
                 "score": item.score,
                 "replicates": item.replicates,
@@ -389,6 +392,7 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
             "operator": top["operator"],
             "fidelity": top["fidelity"],
             "has_diff": top["has_diff"],
+            "candidate_alias": top["candidate_alias"],
         }
 
     return {
@@ -465,7 +469,8 @@ def render_status(data: dict[str, Any]) -> str:
     label = "Selected" if data.get("selected") is not None else "Best"
     if best is not None:
         score_text = _format_score(best["score"]) if best.get("score") is not None else "n/a"
-        lines.append(f"{label}: {best['candidate_id']}  score={score_text}  op={best['operator']}")
+        name = best.get("candidate_alias", best["candidate_id"])
+        lines.append(f"{label}: {name}  score={score_text}  op={best['operator']}")
     else:
         lines.append(f"{label}: none")
 
@@ -484,7 +489,8 @@ def render_status(data: dict[str, Any]) -> str:
     if leaderboard:
         lines.append("")
         lines.append("Top candidates:")
-        id_width = max(len("candidate"), *(len(str(row["candidate_id"])) for row in leaderboard))
+        names = [str(row.get("candidate_alias", row["candidate_id"])) for row in leaderboard]
+        id_width = max(len("candidate"), *(len(name) for name in names))
         score_strings = [_format_score(row["score"]) for row in leaderboard]
         score_width = max(len("score"), *(len(s) for s in score_strings))
         header = (
@@ -492,10 +498,10 @@ def render_status(data: dict[str, Any]) -> str:
             f"{'score':>{score_width}}  {'reps':>4}  operator"
         )
         lines.append(header)
-        for row, score_str in zip(leaderboard, score_strings, strict=True):
+        for row, score_str, name in zip(leaderboard, score_strings, names, strict=True):
             marker = " ★" if row.get("selected") else ""
             lines.append(
-                f"  {row['rank']:>2}  {row['candidate_id']:<{id_width}}  "
+                f"  {row['rank']:>2}  {name:<{id_width}}  "
                 f"{score_str:>{score_width}}  {row['replicates']:>4}  {row['operator']}{marker}"
             )
     else:
@@ -636,6 +642,7 @@ def _client_watch_state(
         raw_diff = cand_info.get("diff")
         selected_entry = {
             "candidate_id": sel_cid,
+            "candidate_alias": rec_sel.get("candidate_alias", sel_cid),
             "trial_id": sel_tid,
             "score": rec_sel.get("score"),
             "replicates": int(rec_sel.get("replicates") or 1),
@@ -658,6 +665,7 @@ def _client_watch_state(
         ranked_rows.append(
             {
                 "candidate_id": cid,
+                "candidate_alias": latest.get("candidate_alias", cid),
                 "trial_id": str(latest["trial_id"]),
                 "score": mean_score,
                 "replicates": len(items),
@@ -696,6 +704,7 @@ def _client_watch_state(
             "operator": top["operator"],
             "fidelity": top["fidelity"],
             "has_diff": top["has_diff"],
+            "candidate_alias": top["candidate_alias"],
         }
 
     raw_proposer = snapshot.get("proposer_usage")

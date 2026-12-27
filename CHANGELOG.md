@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Show readable three-word candidate aliases in reports and CLI status while
+  retaining UUID-backed durable IDs, exact drawer copy values and audit identity.
+  Campaign-scoped CLI diff/apply and authenticated candidate lookup accept aliases;
+  exact named IDs win, collisions get deterministic suffixes, and ambiguous base
+  names return choices instead of silently selecting a candidate. Snapshot and
+  trial metadata include aliases alongside the unchanged canonical IDs.
+
 - Use pinned Overprint native CSS and Geist fonts across the campaign browser,
   offline reports and experiment inventory. Pop/Mono/Night/Ink theme controls
   preserve graph and panel state; refreshed campaign frames inherit the shell

@@ -20,6 +20,38 @@ The pinned revision is recorded with hashes in
 The CSS and font licence notices ship with the Python package. To update assets,
 follow the provenance README beside the manifest; do not patch vendored CSS.
 
+## Candidate names and exact identity
+
+Reports show three-word aliases (for example, `amber-cedar-falcon`) for generated
+hex candidate IDs, including legacy archives. Operators still mint UUID-backed
+IDs: aliases never replace stored candidates, trial IDs, source revisions,
+parent edges, provenance or the drawer Copy value. Explicit names such as
+`baseline`, `manual-1` and `grid-0` remain unchanged.
+
+Aliases use three fixed, disjoint 256-word vocabularies. Collisions are expected
+in a finite display space, not identity failures. The complete campaign ID list
+is used to assign deterministic suffixes (`-2`, `-3`, ...) while reserving explicit
+names. Snapshot and trial metadata expose `candidate_alias` beside canonical IDs.
+Captured reports reuse those campaign-qualified aliases even when their visible
+window is incomplete; older offline exports qualify aliases only within their
+captured candidates. Historical eight-character hex references link only when
+unambiguous in a complete capture. Exact named IDs always take precedence.
+
+Use a displayed name with existing CLI commands:
+
+```sh
+research diff my-campaign --db campaign.sqlite --candidate amber-cedar-falcon > candidate.patch
+research apply my-campaign --db campaign.sqlite --candidate amber-cedar-falcon --dry-run
+```
+
+Authenticated read-only lookup is available at
+`GET /v1/campaigns/{campaign_id}/candidate?identifier=ALIAS_OR_EXACT_ID` and through
+`CampaignReader.candidate(campaign_id, identifier)`. It returns both the canonical ID and alias, plus the unchanged recipe.
+An ambiguous unsuffixed alias returns explicit choices (HTTP 409); it never picks
+the first match. Unknown candidates return HTTP 404. A subsequent campaign
+addition can change collision suffixes, so persist exact IDs for automation and
+audit. There are no alias tables, schema migrations or writes during lookup.
+
 ## Browser qualification
 
 Run the Python report/API tests, then regenerate the synthetic report fixture:

@@ -165,6 +165,15 @@ try {
     await page.locator("iframe:not([hidden])").waitFor();
     const frame = page.frameLocator("iframe");
     await frame.locator(".wb-hero-grid").waitFor();
+    const identities = await frame.locator("[data-record]").evaluateAll(elements =>
+      elements.map(el => ({stored: el.dataset.record, ...JSON.parse(el.dataset.json)})));
+    for (const rec of identities) {
+      assert.equal(rec.id, rec.stored, "Registry retains exact stored identity");
+      if (/^[0-9a-f]{24,}$/.test(rec.id)) {
+        assert.match(rec.short, /^[a-z]{4,8}-[a-z]{4,8}-[a-z]{4,8}(?:-\d+)?$/,
+          "Hex candidates have readable human aliases");
+      }
+    }
     assert.equal(await page.locator("#token").inputValue(), "");
     await page.locator("#auto-refresh").check();
     await page.waitForFunction(() => {
@@ -197,6 +206,10 @@ try {
     await page.screenshot({path: resolve(output, "swarm-run-trials.png")});
     await page.locator("[data-shell-tab=lineage]").click();
     await frame.locator("[data-panel=lineage]:not([hidden])").waitFor();
+    await frame.locator("html").evaluate(() => document.fonts.ready);
+    const clippedNames = await frame.locator(".lineage .op-node b").evaluateAll(elements =>
+      elements.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.textContent));
+    assert.deepEqual(clippedNames, [], "Lineage candidate aliases are never ellipsized");
     await page.screenshot({path: resolve(output, "swarm-run-lineage.png")});
     await page.locator("[data-shell-tab=brain]").click();
     await frame.locator("[data-panel=brain]:not([hidden])").waitFor();
