@@ -421,6 +421,11 @@ class ServiceRegistry:
             if state not in ("paused", "failed"):
                 raise RegistryConflict(f"Cannot resume campaign in state {state!r}")
             now = time.time()
+            lease_exp = row["lease_expires_at"]
+            if row["owner_id"] is not None and (lease_exp is None or float(lease_exp) > now):
+                raise RegistryConflict(
+                    "Campaign is still stopping; wait for the active runner to stop before resuming"
+                )
             gen = int(row["generation"]) + 1
             db.execute(
                 "UPDATE service_campaigns SET desired_state='running', runtime_state='idle', "
@@ -627,6 +632,8 @@ class ServiceRegistry:
                 return
             desired = str(row["desired_state"])
             current_gen = int(row["generation"])
+            if desired == "running" and current_gen != generation:
+                return
             if for_shutdown and desired == "running" and current_gen == generation:
                 db.execute(
                     "UPDATE service_campaigns SET runtime_state='idle', owner_id=NULL, "

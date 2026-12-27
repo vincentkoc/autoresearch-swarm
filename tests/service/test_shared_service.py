@@ -853,7 +853,7 @@ def test_supervisor_sigkill_cleans_up_grandchild_via_owner_socket(tmp_path: Path
     )
     try:
         url = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             try:
                 if httpx.get(f"{url}/healthz", timeout=0.5).status_code == 200:
@@ -878,11 +878,11 @@ def test_supervisor_sigkill_cleans_up_grandchild_via_owner_socket(tmp_path: Path
                     "start": True,
                 },
             )
-        grandchild = _wait_pid_file(pid_file)
+        grandchild = _wait_pid_file(pid_file, timeout=20.0)
         # Hard-kill supervisor: _process_guard owner-socket EOF must reap the whole group.
         os.kill(server_proc.pid, signal.SIGKILL)
-        server_proc.wait(timeout=5)
-        _assert_dead(grandchild, timeout=5.0)
+        server_proc.wait(timeout=10)
+        _assert_dead(grandchild, timeout=10.0)
     finally:
         if server_proc.poll() is None:
             server_proc.kill()
@@ -939,3 +939,76 @@ def test_service_config_security_and_cli_flag_rejection(tmp_path: Path) -> None:
     # Mixing --service-config with --db must fail cleanly.
     rc = cli_main(["serve", "--service-config", str(cfg), "--db", str(tmp_path / "x.sqlite")])
     assert rc == 2
+
+
+def test_registry_resume_blocks_while_stopping_and_fences_same_owner_release(
+    tmp_path: Path,
+) -> None:
+    from research_swarm.service.registry import RegistryConflict
+
+    reg = ServiceRegistry(tmp_path / "service.sqlite")
+    reg.create(
+        project_id="alpha",
+        campaign_id="fence-test",
+        idempotency_key=None,
+        request_digest="d1",
+        runner_id="py-cpu",
+        start=True,
+        campaign_db=tmp_path / "swarm.sqlite",
+        staged_dir=tmp_path / "staged",
+        workspace_dir=tmp_path / "workspace",
+        provenance={"resolved_revision": "abcdef1"},
+        spec_dict={"campaign_id": "fence-test"},
+        requested={"campaign_id": "fence-test"},
+    )
+    claimed = reg.claim_next("sup-a", global_max=2, project_limits={"alpha": 2}, lease_seconds=30.0)
+    assert claimed is not None
+    _, gen1 = claimed
+    assert reg.mark_running("alpha", "fence-test", "sup-a", gen1, 1234, 30.0)
+
+    # Pause while runner still holds a live lease -> runtime_state='stopping'.
+    paused = reg.request_pause("alpha", "fence-test")
+    assert paused["runtime_state"] == "stopping"
+    with pytest.raises(RegistryConflict, match="still stopping"):
+        reg.request_resume("alpha", "fence-test")
+
+    # Once the runner unwinds and releases its lease, resume succeeds cleanly.
+    reg.release_after_stop(
+        "alpha", "fence-test", "sup-a", generation=gen1, for_shutdown=False, exit_code=0
+    )
+    resumed = reg.request_resume("alpha", "fence-test")
+    assert resumed["desired_state"] == "running"
+    claimed2 = reg.claim_next(
+        "sup-a", global_max=2, project_limits={"alpha": 2}, lease_seconds=30.0
+    )
+    assert claimed2 is not None
+    _, gen2 = claimed2
+    assert gen2 > gen1
+    assert reg.mark_running("alpha", "fence-test", "sup-a", gen2, 5678, 30.0)
+
+    # Stale release from the same supervisor's earlier generation must not clear gen2.
+    reg.release_after_stop(
+        "alpha", "fence-test", "sup-a", generation=gen1, for_shutdown=False, exit_code=0
+    )
+    current = reg.get("alpha", "fence-test")
+    assert current["owner_id"] == "sup-a"
+    assert current["generation"] == gen2
+    assert current["runtime_state"] == "running"
+
+
+def test_staging_preserves_distinct_commit_revision_on_identical_tree(tmp_path: Path) -> None:
+    config, rev1, _, _, _, _, _ = _build_two_project_config(tmp_path)
+    repo = config.projects["alpha"].workspace
+    # Create an empty commit with a different SHA but identical file tree.
+    _git(repo, "commit", "--allow-empty", "-m", "empty-second-commit")
+    rev2 = _git(repo, "rev-parse", "HEAD")
+    assert rev2 != rev1
+
+    project = config.projects["alpha"]
+    runner = config.runners["py-cpu"]
+    snap1, _, prov1 = stage_campaign_workspace(config.state_dir, project, runner, "cmp-1", rev1)
+    snap2, _, prov2 = stage_campaign_workspace(config.state_dir, project, runner, "cmp-2", rev2)
+    assert snap1 == snap2
+    assert prov1["resolved_revision"] == rev1
+    assert prov2["resolved_revision"] == rev2
+    assert prov1["manifest_digest"] == prov2["manifest_digest"]

@@ -471,7 +471,7 @@ def stage_campaign_workspace(
                 _remove_tree(temp_snapshot)
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
                     raise
-                manifest = _verify_snapshot(snapshot_dir, digest)
+                _verify_snapshot(snapshot_dir, digest)
             else:
                 os.chmod(snapshot_dir, 0o555)
 

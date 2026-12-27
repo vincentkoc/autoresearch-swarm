@@ -61,7 +61,7 @@ class ResearchClient:
         method: str,
         path: str,
         *,
-        params: Mapping[str, str | int] | None = None,
+        params: Mapping[str, str | int | float] | None = None,
         json_body: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
@@ -82,7 +82,9 @@ class ResearchClient:
         return payload
 
     @classmethod
-    def _get(cls, http: httpx.Client, path: str, **params: str | int | None) -> dict[str, Any]:
+    def _get(
+        cls, http: httpx.Client, path: str, **params: str | int | float | None
+    ) -> dict[str, Any]:
         query = {key: value for key, value in params.items() if value is not None}
         return cls._request(http, "GET", path, params=query)
 
@@ -228,12 +230,18 @@ class ResearchClient:
         *,
         cursor: str | None = None,
         limit: int | None = None,
+        q: str | None = None,
+        status: str | None = None,
+        fidelity: float | None = None,
     ) -> dict[str, Any]:
         return self._get(
             self._http(),
             self._project_campaign_path(project_id, campaign_id, "trials"),
             cursor=cursor,
             limit=limit,
+            q=q,
+            status=status,
+            fidelity=fidelity,
         )
 
     def project_events(
@@ -412,6 +420,59 @@ class AsyncResearchClient:
 
     async def cancel_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.client.cancel_campaign, project_id, campaign_id)
+
+    async def project_snapshot(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.project_snapshot, project_id, campaign_id)
+
+    async def project_budget(self, project_id: str, campaign_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.client.project_budget, project_id, campaign_id)
+
+    async def project_trials(
+        self,
+        project_id: str,
+        campaign_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+        q: str | None = None,
+        status: str | None = None,
+        fidelity: float | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.project_trials,
+            project_id,
+            campaign_id,
+            cursor=cursor,
+            limit=limit,
+            q=q,
+            status=status,
+            fidelity=fidelity,
+        )
+
+    async def project_events(
+        self,
+        project_id: str,
+        campaign_id: str,
+        *,
+        after: int = 0,
+        campaign_after: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.project_events,
+            project_id,
+            campaign_id,
+            after=after,
+            campaign_after=campaign_after,
+            limit=limit,
+        )
+
+    async def submit_project_candidate(
+        self, project_id: str, campaign_id: str, candidate: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.submit_project_candidate, project_id, campaign_id, candidate
+        )
 
     async def campaign_result(self, project_id: str, campaign_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.client.campaign_result, project_id, campaign_id)

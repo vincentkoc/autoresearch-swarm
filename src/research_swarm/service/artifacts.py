@@ -106,7 +106,7 @@ def build_campaign_result(record: dict[str, Any], campaign_db: Path) -> dict[str
             rec_sel.get("trial_id") if isinstance(rec_sel, dict) else None
         )
         if sel_trial_id:
-            trials_payload = reader.trials(record["campaign_id"])
+            trials_payload = reader.trials(record["campaign_id"], limit=25, q=sel_trial_id)
             for item in trials_payload.get("trials", []):
                 if item.get("trial_id") == sel_trial_id:
                     selected = {

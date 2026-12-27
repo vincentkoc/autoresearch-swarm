@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -347,6 +348,7 @@ def service_app(
     app.state.service_config = config
     app.state.service_registry = registry
     app.state.service_supervisor = owned_supervisor
+    create_lock = threading.Lock()
 
     def authorize_project(
         request: Request,
@@ -445,65 +447,70 @@ def service_app(
         )
         request_digest = hashlib.sha256(canonical_bytes(requested)).hexdigest()
 
-        existing = registry.lookup_existing(
-            project.project_id,
-            body.campaign_id,
-            idempotency_key=idempotency_key,
-            request_digest=request_digest,
-        )
-        if existing is not None:
-            response.status_code = 200
-            view = public_campaign_view(existing)
-            view["created"] = False
-            view["idempotent_replay"] = True
-            return view
+        with create_lock:
+            existing = registry.lookup_existing(
+                project.project_id,
+                body.campaign_id,
+                idempotency_key=idempotency_key,
+                request_digest=request_digest,
+            )
+            if existing is not None:
+                response.status_code = 200
+                view = public_campaign_view(existing)
+                view["created"] = False
+                view["idempotent_replay"] = True
+                return view
 
-        runner = config.resolve_runner(project, body.runner_id)
-        # Validate scalar limits/fields before touching workspace staging.
-        _build_campaign_spec(
-            project,
-            body,
-            config=config,
-            workspace_dir=config.state_dir / "pending",
-            resolved_revision=body.revision or "pending",
-        )
-        staged_dir, workspace_dir, provenance = stage_campaign_workspace(
-            config.state_dir,
-            project,
-            runner,
-            body.campaign_id,
-            body.revision,
-        )
-        spec, runner_id = _build_campaign_spec(
-            project,
-            body,
-            config=config,
-            workspace_dir=workspace_dir,
-            resolved_revision=str(provenance["resolved_revision"]),
-        )
-        campaign_db = (
-            config.state_dir / "campaigns" / project.project_id / body.campaign_id / "swarm.sqlite"
-        )
-        with private_state_directory(campaign_db.parent):
-            store = open_store(campaign_db)
-            store.create_campaign(spec)
+            runner = config.resolve_runner(project, body.runner_id)
+            # Validate scalar limits/fields before touching workspace staging.
+            _build_campaign_spec(
+                project,
+                body,
+                config=config,
+                workspace_dir=config.state_dir / "pending",
+                resolved_revision=body.revision or "pending",
+            )
+            staged_dir, workspace_dir, provenance = stage_campaign_workspace(
+                config.state_dir,
+                project,
+                runner,
+                body.campaign_id,
+                body.revision,
+            )
+            spec, runner_id = _build_campaign_spec(
+                project,
+                body,
+                config=config,
+                workspace_dir=workspace_dir,
+                resolved_revision=str(provenance["resolved_revision"]),
+            )
+            campaign_db = (
+                config.state_dir
+                / "campaigns"
+                / project.project_id
+                / body.campaign_id
+                / "swarm.sqlite"
+            )
+            with private_state_directory(campaign_db.parent):
+                store = open_store(campaign_db)
+                store.create_campaign(spec)
 
-        from dataclasses import asdict
+            from dataclasses import asdict
 
-        record, created = registry.create(
-            project_id=project.project_id,
-            campaign_id=body.campaign_id,
-            idempotency_key=idempotency_key,
-            request_digest=request_digest,
-            runner_id=runner_id,
-            start=body.start,
-            campaign_db=campaign_db,
-            staged_dir=staged_dir,
-            workspace_dir=workspace_dir,
-            provenance=provenance,
-            spec_dict=asdict(spec),
-            requested=requested,
-        )
+            record, created = registry.create(
+                project_id=project.project_id,
+                campaign_id=body.campaign_id,
+                idempotency_key=idempotency_key,
+                request_digest=request_digest,
+                runner_id=runner_id,
+                start=body.start,
+                campaign_db=campaign_db,
+                staged_dir=staged_dir,
+                workspace_dir=workspace_dir,
+                provenance=provenance,
+                spec_dict=asdict(spec),
+                requested=requested,
+            )
         if created and body.start:
             owned_supervisor.notify()
         response.status_code = 201 if created else 200
