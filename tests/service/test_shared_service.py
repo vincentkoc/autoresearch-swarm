@@ -176,15 +176,22 @@ def _wait_pid_file(path: Path, timeout: float = 10.0) -> psutil.Process:
         if path.is_file():
             text = path.read_text(encoding="utf-8").strip()
             if text.isdigit():
-                proc = psutil.Process(int(text))
-                if proc.is_running():
-                    return proc
+                try:
+                    proc = psutil.Process(int(text))
+                    if proc.is_running():
+                        proc.create_time()
+                        return proc
+                except psutil.NoSuchProcess:
+                    pass
         time.sleep(0.05)
     raise AssertionError(f"Grandchild PID file {path} never appeared")
 
 
 def _assert_dead(proc: psutil.Process, timeout: float = 5.0) -> None:
-    created = proc.create_time()
+    try:
+        created = proc.create_time()
+    except psutil.NoSuchProcess:
+        return
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:

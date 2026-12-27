@@ -464,16 +464,23 @@ def stage_campaign_workspace(
             os.chmod(manifest_path, 0o444)
             _make_tree_readonly(files_dir)
             snapshot_dir = staged_root / digest
-            try:
-                temp_snapshot.rename(snapshot_dir)
-                sync_directory(staged_root)
-            except OSError as exc:
+            if snapshot_dir.exists():
                 _remove_tree(temp_snapshot)
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise
                 _verify_snapshot(snapshot_dir, digest)
             else:
-                os.chmod(snapshot_dir, 0o555)
+                try:
+                    temp_snapshot.rename(snapshot_dir)
+                    sync_directory(staged_root)
+                except OSError as exc:
+                    _remove_tree(temp_snapshot)
+                    if (
+                        exc.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES)
+                        or not snapshot_dir.is_dir()
+                    ):
+                        raise
+                    _verify_snapshot(snapshot_dir, digest)
+                else:
+                    os.chmod(snapshot_dir, 0o555)
 
         workspace_dir = campaign_root / "workspace"
         _copy_snapshot_to_workspace(snapshot_dir / "files", workspace_dir)
