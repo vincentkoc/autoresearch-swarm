@@ -159,6 +159,36 @@ search looks at dispatch. It compares selection replicates and consults the
 confirmation panel once per candidate recipe. The operator can inspect look
 counts and decisions after the run.
 
+### Constraints, reference baselines and multi-seed confirmation
+
+Campaign specs can enforce hard metric thresholds, named reference baselines,
+and multi-seed confirmation without changing the SQLite queue schema:
+
+~~~yaml
+constraints:
+  - { metric: max_abs_err, op: "<=", threshold: 1.0e-4, required: true }
+  - { metric: peak_vram_gb, op: "<=", threshold: 16.0, required: true }
+reference_baselines:
+  - { name: stock, score: 1.0 }
+  - { name: torch_compile, score: 1.25 }
+baseline_floor: torch_compile
+confirmation_replicates: 3
+min_improvement_margin: 0.05
+require_confirmation_for_parents: true
+~~~
+
+Candidates violating any `required: true` constraint are disqualified from both
+incumbent promotion and elite parent selection, even with a high primary score.
+When `baseline_floor` names a declared reference baseline, promotion requires
+beating that baseline floor (respecting `min_improvement_margin`), while valid
+sub-floor candidates remain eligible as parents so search can climb past it.
+When `confirmation_replicates > 1`, promising single-seed candidates trigger
+prioritized confirmation trials on distinct seeds before promotion; candidates
+that fail paired or mean-and-variance multi-seed comparison are recorded as
+`falsified_multiseed` so they are neither promoted nor re-scheduled. Enabling
+`require_confirmation_for_parents` also prevents unconfirmed or falsified
+candidates from acting as parents or island founders.
+
 ## Compare policies
 
 Use the benchmark CLI for equal-budget experiments. It reports each arm's
