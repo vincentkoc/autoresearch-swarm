@@ -94,5 +94,42 @@ The CLI handles this exchange with:
 research --controller URL --token-file WORKER_TOKEN_FILE swarm worker SPEC --worker-id worker-1
 ~~~
 
+## Opt-in shared campaign service mode
+
+Start the multi-project campaign service with:
+
+~~~sh
+research serve --service-config service.yaml
+~~~
+
+When `--service-config` is passed, `GET /healthz` remains public (returning
+`{"status": "alive", "mode": "service"}`), global `/v1/campaigns` and
+`/v1/events` routes are disabled, and all operations are strictly scoped to
+`/v1/projects/{project_id}/...` using that project's distinct bearer token.
+
+| Method & route | Purpose |
+| --- | --- |
+| `GET /v1/projects/{project_id}` | Safe project metadata and limits (no host paths/secrets) |
+| `POST /v1/projects/{project_id}/campaigns` | Create (and optionally start) a campaign with pinned revision and `Idempotency-Key` |
+| `GET /v1/projects/{project_id}/campaigns` | Paginated list of campaigns in this project |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}` | Lifecycle state, provenance, exit reason and summary |
+| `POST /v1/projects/{project_id}/campaigns/{campaign_id}/start` | Start a created campaign |
+| `POST /v1/projects/{project_id}/campaigns/{campaign_id}/pause` | Gracefully pause a running campaign and flush checkpoints |
+| `POST /v1/projects/{project_id}/campaigns/{campaign_id}/resume` | Resume a paused or failed campaign preserving trial IDs, cost and deadline |
+| `POST /v1/projects/{project_id}/campaigns/{campaign_id}/cancel` | Permanently cancel a campaign |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/snapshot` | Campaign snapshot |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/budget` | Measured cost and dispatch estimates |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/trials` | Paginated trials |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/events` | Scoped lifecycle and campaign events |
+| `POST /v1/projects/{project_id}/campaigns/{campaign_id}/candidates` | Submit a candidate (rejected with `409` once cancelled) |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/result` | Selected candidate, provenance manifest and artifact list |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/artifacts` | List campaign-scoped artifacts |
+| `GET /v1/projects/{project_id}/campaigns/{campaign_id}/artifacts/{artifact_id}` | Stream verified artifact bytes with `X-Artifact-SHA256` |
+
+CLI remote client commands use `--controller URL --token-file FILE service ...`:
+`project`, `create`, `list`, `status`, `start`, `pause`, `resume`, `cancel`,
+`wait`, `result`, `artifacts`, and `download`. See [`docs/service-mode.md`](service-mode.md)
+for security boundaries, workspace staging, recovery semantics, and example systemd deployment.
+
 The retired command-service protocol is documented with its matching
 [controller revision](https://github.com/vincentkoc/autoresearch-swarm/blob/4c4a10ac104243e302bc3eb63b7150f9d9422e99/docs/api.md).

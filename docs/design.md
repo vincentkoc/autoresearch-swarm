@@ -582,6 +582,17 @@ independent measurements for the question being asked.
 | `Meter` | Estimate dispatch cost and price measured usage |
 | `Store` | Persist trials, claims, observations, selection and events |
 
+## Shared campaign service mode
+
+Standalone local execution remains independent and unchanged. An opt-in
+multi-project service mode (`research serve --service-config PATH`) adds a
+separate `service.sqlite` lifecycle registry, project-scoped HTTP APIs, safe
+immutable workspace staging, and a restart-safe supervisor that executes each
+campaign's existing `SwarmLoop` inside a guarded child process
+(`research_swarm.swarm.process.start_group(..., observe_closure=True)`).
+See [shared service mode](service-mode.md) for lifecycle, fencing, provenance,
+trust boundaries, and deployment guidance.
+
 ## Compatibility
 
 For current YAML campaigns, inspect the queue's trials, attempts and events.

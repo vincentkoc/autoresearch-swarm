@@ -177,12 +177,58 @@ def parser() -> argparse.ArgumentParser:
     add_arguments(swarm_commands.add_parser("advise", help="Request campaign advice"))
     commands.add_parser("init", help="Initialize a private campaign database")
     serve = commands.add_parser("serve", help="Serve the authenticated control API")
-    serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--host", default=None)
+    serve.add_argument("--port", type=int, default=None)
     serve.add_argument("--db", type=Path, help="Local swarm campaign database")
+    serve.add_argument(
+        "--service-config",
+        type=Path,
+        help="Opt-in multi-project shared campaign service YAML configuration",
+    )
     serve.add_argument("--worker-campaign", help="Campaign served to the enrolled worker")
     serve.add_argument("--worker-id", help="Identity recorded on this worker's claims")
     serve.add_argument("--worker-token-file", type=Path, help="Private worker bearer file")
+    service = commands.add_parser(
+        "service", help="Manage project-scoped campaigns on a shared campaign service"
+    )
+    service_actions = service.add_subparsers(dest="service_action", required=True)
+    svc_proj = service_actions.add_parser("project", help="Show authorized project profile limits")
+    svc_proj.add_argument("project_id")
+    svc_create = service_actions.add_parser("create", help="Create a campaign from JSON/YAML")
+    svc_create.add_argument("project_id")
+    svc_create.add_argument(
+        "--file", type=Path, required=True, help="Campaign request JSON or YAML"
+    )
+    svc_create.add_argument("--start", action="store_true", help="Start campaign immediately")
+    svc_create.add_argument("--idempotency-key", help="Optional idempotency key")
+    svc_list = service_actions.add_parser("list", help="List campaigns in one project")
+    svc_list.add_argument("project_id")
+    svc_list.add_argument("--cursor")
+    svc_list.add_argument("--limit", type=int, default=100)
+    for action_name, help_text in (
+        ("status", "Read campaign lifecycle status"),
+        ("start", "Start a created campaign"),
+        ("pause", "Pause a running campaign cleanly"),
+        ("resume", "Resume a paused or failed campaign"),
+        ("cancel", "Cancel a campaign permanently"),
+        ("result", "Fetch selected result, provenance and artifact list"),
+        ("artifacts", "List campaign-scoped artifacts"),
+    ):
+        sub = service_actions.add_parser(action_name, help=help_text)
+        sub.add_argument("project_id")
+        sub.add_argument("campaign_id")
+    svc_wait = service_actions.add_parser(
+        "wait", help="Wait for a campaign to reach terminal state"
+    )
+    svc_wait.add_argument("project_id")
+    svc_wait.add_argument("campaign_id")
+    svc_wait.add_argument("--interval", type=float, default=0.5)
+    svc_wait.add_argument("--timeout", type=float, default=300.0)
+    svc_dl = service_actions.add_parser("download", help="Download a verified campaign artifact")
+    svc_dl.add_argument("project_id")
+    svc_dl.add_argument("campaign_id")
+    svc_dl.add_argument("artifact_id")
+    svc_dl.add_argument("destination", type=Path)
     mcp = commands.add_parser("mcp", help="Expose typed agent tools over stdio")
     mcp.add_argument("--db", type=Path, help="Local swarm campaign database")
     reports = commands.add_parser("report", help="Render immutable research reports")
@@ -335,6 +381,30 @@ def _cmd_serve_or_mcp(args: argparse.Namespace) -> int:
 
     if args.controller:
         raise ValueError("This service reads a local campaign database")
+    if args.action == "serve" and args.service_config is not None:
+        if any(
+            (
+                args.db,
+                args.state_dir,
+                args.token_file,
+                args.worker_campaign,
+                args.worker_id,
+                args.worker_token_file,
+            )
+        ):
+            raise ValueError(
+                "--service-config cannot be combined with single-database or worker CLI flags"
+            )
+        import uvicorn
+
+        from research_swarm.service.app import service_app
+        from research_swarm.service.config import load_service_config
+
+        config = load_service_config(args.service_config)
+        host = config.host if args.host is None else args.host
+        port = config.port if args.port is None else args.port
+        uvicorn.run(service_app(config), host=host, port=port)
+        return 0
     reader = CampaignReader(_database(args))
     if args.action == "mcp":
         if args.token_file:
@@ -353,7 +423,72 @@ def _cmd_serve_or_mcp(args: argparse.Namespace) -> int:
         if not (args.worker_campaign and args.worker_token_file):
             raise ValueError("Supply --worker-campaign and --worker-token-file together")
         worker = WorkerGrant(args.worker_campaign, args.worker_id, _token(args.worker_token_file))
-    uvicorn.run(campaign_app(reader, token, worker=worker), host=args.host, port=args.port)
+    host = "127.0.0.1" if args.host is None else args.host
+    port = 8765 if args.port is None else args.port
+    uvicorn.run(campaign_app(reader, token, worker=worker), host=host, port=port)
+    return 0
+
+
+def _cmd_service(args: argparse.Namespace) -> int:
+    import time
+
+    import yaml
+
+    if args.state_dir or not args.controller or not args.token_file:
+        raise ValueError("Service commands require --controller and --token-file")
+    action = args.service_action
+    with ResearchClient.connect(args.controller, _token(args.token_file)) as client:
+        if action == "project":
+            result = client.project_info(args.project_id)
+        elif action == "create":
+            raw_text = args.file.read_text(encoding="utf-8")
+            parsed = yaml.safe_load(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError("Campaign request file must contain a JSON or YAML object")
+            body = dict(parsed)
+            if args.start:
+                body["start"] = True
+            result = client.create_campaign(
+                args.project_id, body, idempotency_key=args.idempotency_key
+            )
+        elif action == "list":
+            result = client.project_campaigns(args.project_id, cursor=args.cursor, limit=args.limit)
+        elif action == "status":
+            result = client.campaign_status(args.project_id, args.campaign_id)
+        elif action == "start":
+            result = client.start_campaign(args.project_id, args.campaign_id)
+        elif action == "pause":
+            result = client.pause_campaign(args.project_id, args.campaign_id)
+        elif action == "resume":
+            result = client.resume_campaign(args.project_id, args.campaign_id)
+        elif action == "cancel":
+            result = client.cancel_campaign(args.project_id, args.campaign_id)
+        elif action == "result":
+            result = client.campaign_result(args.project_id, args.campaign_id)
+        elif action == "artifacts":
+            result = client.campaign_artifacts(args.project_id, args.campaign_id)
+        elif action == "download":
+            result = client.download_campaign_artifact(
+                args.project_id, args.campaign_id, args.artifact_id, args.destination
+            )
+        elif action == "wait":
+            if args.interval <= 0 or args.timeout <= 0:
+                raise ValueError("Wait interval and timeout must be positive")
+            deadline = time.monotonic() + args.timeout
+            terminal = {"completed", "failed", "cancelled"}
+            while True:
+                status = client.campaign_status(args.project_id, args.campaign_id)
+                if status["runtime_state"] in terminal:
+                    result = status
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Campaign {args.campaign_id!r} still in state {status['runtime_state']!r}"
+                    )
+                time.sleep(args.interval)
+        else:
+            raise ValueError(f"Unknown service action {action!r}")
+    _emit_json(result)
     return 0
 
 
@@ -596,6 +731,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 _COMMAND_HANDLERS = {
     "artifact": _cmd_artifact,
     "serve": _cmd_serve_or_mcp,
+    "service": _cmd_service,
     "mcp": _cmd_serve_or_mcp,
     "swarm": _cmd_swarm,
     "new": _cmd_new,

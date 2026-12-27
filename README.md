@@ -146,6 +146,7 @@ target `benchmarks/code_opt_target.py` with `ollama`, `openai`, `anthropic`,
 | Inspect attempts, budgets and panel exposures | [Operator guide](docs/operator-guide.md) |
 | Extend a proposer, backend or evaluator | [Swarm design](docs/design.md) |
 | Read/write HTTP API, MCP tools and worker pools | [HTTP API & MCP](docs/api.md) |
+| Opt-in multi-project shared campaign service mode | [Shared service mode](docs/service-mode.md) |
 | Publish a release | [Release guide](docs/releasing.md) |
 
 ## Explore recorded experiments

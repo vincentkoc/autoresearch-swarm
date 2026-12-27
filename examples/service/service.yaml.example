@@ -1,0 +1,45 @@
+# Example shared campaign service configuration.
+# Copy to a private path (chmod 0600) owned by the dedicated service account.
+# Do NOT commit real tokens or private host paths.
+
+state_dir: /var/lib/autoresearch-swarm/state
+host: 127.0.0.1
+port: 8765
+max_active_campaigns: 4
+poll_interval_seconds: 0.25
+shutdown_grace_seconds: 10.0
+lease_seconds: 30.0
+
+runners:
+  cpu-python:
+    command:
+      - /opt/autoresearch-swarm/venv/bin/python
+      - eval.py
+    resource: cpu
+    evaluation_mode: direct
+    max_workers: 2
+    max_trials: 50
+    max_attempts: 2
+    trial_timeout_seconds: 300.0
+    max_hours: 12.0
+    # Forward only explicitly required non-secret/service variables.
+    env_allowlist: []
+
+projects:
+  example-project:
+    workspace: /var/lib/autoresearch-swarm/repos/example-project
+    token_file: /etc/autoresearch-swarm/tokens/example-project.token
+    allowed_runners:
+      - cpu-python
+    default_runner: cpu-python
+    max_active_campaigns: 2
+    max_trials_limit: 50
+    max_workers_limit: 2
+    max_hours_limit: 12.0
+    max_cost_limit: 10.0
+    allowed_metrics:
+      - score
+    default_metric: score
+    default_direction: maximize
+    require_pinned_revision: true
+    require_git: true
