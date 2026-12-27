@@ -35,6 +35,7 @@ let frame = document.querySelector('iframe');
 const status = document.querySelector('#status');
 const loginStatus = document.querySelector('#login-status');
 let token = '';
+let campaignCursor = null;
 let generation = 0;
 let pollTimer = null;
 let polling = false;
@@ -42,7 +43,56 @@ let lastRevision = null;
 let lastTrialCount = null;
 let lastUpdated = '';
 let activeTab = 'overview';
+let focusCandidate = null;
 const base = new URL('./', location.href);
+
+
+window.addEventListener('message', async event => {
+  if (frame && event.source === frame.contentWindow && token && picker.value &&
+      event.data?.type === 'swarm-focus' && typeof event.data.id === 'string' &&
+      event.data.id.length <= 200) {
+    focusCandidate = event.data.id;
+    activeTab = 'lineage';
+    await showView();
+    return;
+  }
+  if (!frame || event.source !== frame.contentWindow || !token || !picker.value ||
+      event.data?.type !== 'swarm-trials-request') return;
+  const request = event.data;
+  if (!Number.isInteger(request.id) || typeof request.q !== 'string' || request.q.length > 200 ||
+      (request.cursor !== null && typeof request.cursor !== 'string')) return;
+  const owner = frame;
+  const current = generation;
+  const query = new URLSearchParams({limit: '25', q: request.q});
+  if (request.cursor) query.set('cursor', request.cursor);
+  try {
+    const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/trials?' + query;
+    const page = await read(path);
+    if (frame === owner && current === generation) {
+      owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id, page}, '*');
+    }
+  } catch (error) {
+    if (frame === owner && current === generation) {
+      owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id,
+        error: error.message}, '*');
+    }
+  }
+});
+document.querySelector('#more-campaigns').addEventListener('click', async event => {
+  if (!campaignCursor) return;
+  event.target.disabled = true;
+  const current = generation;
+  try {
+    const query = new URLSearchParams({limit: '100', cursor: campaignCursor});
+    const page = await read('v1/campaigns?' + query);
+    if (current !== generation) return;
+    for (const item of page.items) picker.add(new Option(item.data.name, item.id));
+    campaignCursor = page.next_cursor;
+    event.target.hidden = !campaignCursor;
+    picker.hidden = picker.options.length < 2;
+  } catch (error) { status.textContent = error.message; }
+  finally { event.target.disabled = false; }
+});
 
 function timeLabel() {
   return new Date().toLocaleTimeString([], {hour12: false});
@@ -176,6 +226,7 @@ async function showCampaign() {
   clearView();
   cohorts.replaceChildren();
   cohorts.hidden = true;
+  focusCandidate = null;
   lastRevision = null;
   lastTrialCount = null;
   if (!picker.value) return;
@@ -185,6 +236,7 @@ async function showCampaign() {
     const snapshot = await read('v1/campaigns/' + encodeURIComponent(picker.value) + '/snapshot');
     if (current !== generation) return;
     lastRevision = snapshot.campaign_revision ?? null;
+    lastTrialCount = snapshot.meter.trials;
     syncCohorts(snapshot);
     await showView(current);
     if (current !== generation) return;
@@ -197,7 +249,10 @@ async function showView(current = ++generation) {
   clearView();
   status.textContent = 'Loading campaign…';
   try {
-    const query = cohorts.value ? '?comparison_digest=' + encodeURIComponent(cohorts.value) : '';
+    const params = new URLSearchParams();
+    if (cohorts.value) params.set('comparison_digest', cohorts.value);
+    if (focusCandidate) params.set('focus_candidate', focusCandidate);
+    const query = '?' + params;
     const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/view' + query;
     const html = await read(path, true);
     if (current !== generation) return;
@@ -211,6 +266,7 @@ async function showView(current = ++generation) {
     await loaded;
     document.dispatchEvent(new Event('swarm-frame-ready'));
     setActiveTab(activeTab, true);
+    frame.contentWindow.postMessage({type: 'swarm-live'}, '*');
     if (current !== generation) return;
     lastUpdated = timeLabel();
     status.textContent = statusText();
@@ -225,13 +281,10 @@ async function pollOnce() {
   const campaignId = picker.value;
   const encoded = encodeURIComponent(campaignId);
   try {
-    const [snapshot, trialData] = await Promise.all([
-      read('v1/campaigns/' + encoded + '/snapshot'),
-      read('v1/campaigns/' + encoded + '/trials'),
-    ]);
+    const snapshot = await read('v1/campaigns/' + encoded + '/snapshot');
     if (current !== generation || picker.value !== campaignId || !autoRefresh.checked) return;
     const nextRevision = snapshot.campaign_revision ?? null;
-    const nextTrialCount = Array.isArray(trialData.trials) ? trialData.trials.length : null;
+    const nextTrialCount = snapshot.meter.trials;
     const changed = nextRevision !== lastRevision || nextTrialCount !== lastTrialCount;
     lastRevision = nextRevision;
     lastTrialCount = nextTrialCount;
@@ -262,17 +315,18 @@ login.addEventListener('submit', async event => {
   loginStatus.textContent = 'Connecting…';
   status.textContent = 'Loading campaigns…';
   try {
-    let cursor = null;
-    do {
+    campaignCursor = null;
+    {
       const query = new URLSearchParams({limit: '100'});
-      if (cursor) query.set('cursor', cursor);
+      if (campaignCursor) query.set('cursor', campaignCursor);
       const page = await read('v1/campaigns?' + query);
       if (current !== generation) return;
       for (const item of page.items) {
         picker.add(new Option(item.data.name + ' · ' + item.id, item.id));
       }
-      cursor = page.next_cursor;
-    } while (cursor);
+      campaignCursor = page.next_cursor;
+      document.querySelector('#more-campaigns').hidden = !campaignCursor;
+    }
     if (!picker.options.length) {
       loginStatus.textContent = 'No campaigns in this workspace.';
       status.textContent = 'No campaigns in this workspace.';
@@ -441,6 +495,7 @@ def campaign_shell() -> str:
         "<div class=wb-brand>"
         "<h1 id=active-title>Campaigns</h1>"
         "<select id=campaign class=op-input aria-label=Campaign hidden></select>"
+        "<button type=button id=more-campaigns class=op-button hidden>More campaigns</button>"
         "<select id=cohort class=op-input aria-label='Comparison cohort' hidden></select>"
         "<span id=status>Connect to your workspace.</span>"
         "</div>"

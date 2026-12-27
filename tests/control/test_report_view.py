@@ -875,7 +875,8 @@ def test_trials_view_compares_side_by_side_and_lists_every_candidate() -> None:
     pane_a = trials.split("data-compare-diff-a>", 1)[1].split("</pre>", 1)[0]
     assert "No diff recorded: candidate-0 is a root candidate." in pane_a
     assert "+x = 2" in trials.split("data-compare-diff-b>", 1)[1].split("</pre>", 1)[0]
-    # One fixed table, Title Case heads, a quiet chevron, and unscored candidates kept in view.
+    # Captured table retains its exact columns alongside the new paged browser.
+    trials = trials.split("<table class='op-table wb-trials-table'>", 1)[1]
     heads = re.findall(r"<th[^>]*>([^<]*)</th>", trials)
     assert heads == [
         "#",

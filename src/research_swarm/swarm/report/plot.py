@@ -171,7 +171,9 @@ def project_hill_climb(
                 )
             )
         points.sort(key=lambda item: (item.hours, item.event_sequence, item.evaluation_id))
-        baseline = snapshot.research.get("baseline") or {}
+        baseline = (snapshot.research.get("baselines") or {}).get(comparison_digest) or (
+            snapshot.research.get("baseline") or {}
+        )
         if not isinstance(baseline, dict):
             raise ValueError("Baseline must be an object or null")
         if len(snapshot.recent_evaluations) > snapshot.evaluation_count:
