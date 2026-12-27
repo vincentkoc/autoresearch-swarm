@@ -35,12 +35,15 @@ def _bounded_str_list(raw: Any, *, max_items: int = 12, max_chars: int = 400) ->
 
 def _extract_brain(db: sqlite3.Connection, campaign: str) -> dict[str, Any]:
     """Read bounded research memory, evolved program history, and search telemetry."""
-    row = db.execute(
-        "SELECT id, at, payload FROM swarm_events "
-        "WHERE campaign_id=? AND kind='search_checkpoint' AND payload IS NOT NULL "
-        "ORDER BY id DESC LIMIT 1",
-        (campaign,),
-    ).fetchone()
+    try:
+        row = db.execute(
+            "SELECT id, at, payload FROM swarm_events "
+            "WHERE campaign_id=? AND kind='search_checkpoint' AND payload IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (campaign,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return {}
     if row is None:
         return {}
     try:
