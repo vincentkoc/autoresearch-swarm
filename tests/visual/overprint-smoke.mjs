@@ -128,13 +128,22 @@ try {
       await frame.locator("html").evaluate(() => document.fonts.ready);
       assert.ok(await page.locator("iframe").isVisible());
       assert.ok(await frame.locator(".header-meta").isVisible());
+      assert.equal(await frame.locator("#swarm-theme").isVisible(), false,
+        "Embedded report hides duplicate theme selector");
       await noOverflow();
       await page.screenshot({path: resolve(output, "swarm-run-" + name + ".png")});
     }
+    await frame.locator(".leader[data-select-candidate]").first().click();
+    await frame.locator("[data-inspector-body]:not([hidden])").waitFor();
+    await page.screenshot({path: resolve(output, "swarm-run-inspector.png")});
     await frame.locator("[data-tab=lineage]").click();
     await page.screenshot({path: resolve(output, "swarm-run-lineage.png")});
     await page.setViewportSize({width: 390, height: 844});
     await noOverflow();
+    const outerOverflowY = await page.evaluate(
+      () => document.documentElement.scrollHeight > innerHeight + 1
+    );
+    assert.equal(outerOverflowY, false, "Mobile shell avoids double outer vertical scrollbar");
     // The report scrolls inside its frame; full-page capture can resize it when
     // Chromium hides scrollbars, cropping controls against the old capture size.
     await page.screenshot({path: resolve(output, "swarm-run-mobile.png")});

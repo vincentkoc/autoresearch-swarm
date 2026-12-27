@@ -147,6 +147,10 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         )
         candidates = db.execute(
             "SELECT candidate_id, json_extract(payload,'$.parents') AS parents, "
+            "json_extract(payload,'$.operator') AS operator, "
+            "json_extract(payload,'$.family') AS family, "
+            "json_extract(payload,'$.diff') AS diff, "
+            "json_extract(payload,'$.params') AS params, "
             "count(*) OVER () AS total FROM swarm_candidates WHERE campaign_id=? "
             "ORDER BY candidate_id=(SELECT candidate_id FROM swarm_trials WHERE trial_id=?) DESC, "
             "rowid DESC LIMIT 50",
@@ -157,6 +161,11 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             "WHERE campaign_id=? ORDER BY rowid DESC LIMIT 50",
             (campaign,),
         ).fetchall()
+        active_trials = db.execute(
+            "SELECT COUNT(*) FROM swarm_trials WHERE campaign_id=? "
+            "AND status IN ('queued','pending','running','leased')",
+            (campaign,),
+        ).fetchone()[0]
         attempts = db.execute(
             "SELECT a.attempt_id AS id, a.worker_id, t.trial_id FROM swarm_attempts a "
             "JOIN swarm_trials t USING(trial_id) WHERE t.campaign_id=? "
@@ -193,7 +202,33 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
     observations = []
     for attempt in reversed(finished):
         result = json.loads(attempt["observation"])
-        value = result.get("metrics", {}).get(objective["name"])
+        raw_metrics = result.get("metrics") or {}
+        value = raw_metrics.get(objective["name"])
+        obs_data: dict[str, Any] = {
+            "trial_id": attempt["trial_id"],
+            "candidate_id": attempt["candidate_id"],
+            "observed_seed": attempt["seed"],
+            "fidelity": attempt["fidelity"],
+            "status": result["status"],
+        }
+        feedback = result.get("feedback")
+        if isinstance(feedback, dict) and isinstance(feedback.get("summary"), str):
+            summary = feedback["summary"].strip()
+            if summary:
+                obs_data["summary"] = summary[:240]
+        elapsed = result.get("elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            obs_data["elapsed_seconds"] = float(elapsed)
+        if isinstance(raw_metrics, dict):
+            numeric_metrics = {
+                str(k): float(v)
+                for k, v in list(raw_metrics.items())[:12]
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if numeric_metrics:
+                obs_data["metrics"] = numeric_metrics
+        if isinstance(result.get("failure_class"), str) and result["failure_class"]:
+            obs_data["failure_class"] = result["failure_class"]
         observations.append(
             {
                 "id": attempt["attempt_id"],
@@ -201,29 +236,45 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
                 "comparison_digest": cohorts[attempt["fidelity"]],
                 "primary_metric": {**objective, "value": value} if value is not None else None,
                 "commit_event": {"sequence": attempt["id"], "recorded_at": _iso(attempt["at"])},
-                "data": {
-                    "trial_id": attempt["trial_id"],
-                    "candidate_id": attempt["candidate_id"],
-                    "observed_seed": attempt["seed"],
-                    "fidelity": attempt["fidelity"],
-                    "status": result["status"],
-                },
+                "data": obs_data,
             }
         )
     family = []
     for candidate in candidates:
         parents = json.loads(candidate["parents"] or "[]")
-        family.append(
-            {
-                "id": candidate["candidate_id"],
-                "parent_ids": parents[:64],
-                "parent_ids_complete": len(parents) <= 64,
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": candidate["candidate_id"],
+            "parent_ids": parents[:64],
+            "parent_ids_complete": len(parents) <= 64,
+        }
+        if isinstance(candidate["operator"], str) and candidate["operator"].strip():
+            entry["operator"] = candidate["operator"].strip()[:64]
+        if isinstance(candidate["family"], str) and candidate["family"].strip():
+            entry["family"] = candidate["family"].strip()[:64]
+        if isinstance(candidate["diff"], str) and candidate["diff"].strip():
+            entry["diff_preview"] = candidate["diff"][:1600]
+        if isinstance(candidate["params"], str) and candidate["params"] not in ("", "{}"):
+            try:
+                parsed_params = json.loads(candidate["params"])
+                if isinstance(parsed_params, dict) and parsed_params:
+                    entry["params"] = parsed_params
+            except json.JSONDecodeError:
+                pass
+        family.append(entry)
+    max_trials = spec.get("max_trials") or 0
+    if active_trials > 0:
+        campaign_state = "running"
+    elif max_trials > 0 and meter["finished_attempts"] >= max_trials:
+        campaign_state = "completed"
+    elif meter["trials"] > 0:
+        campaign_state = "recorded"
+    else:
+        campaign_state = "idle"
     candidate_count = candidates[0]["total"] if candidates else 0
     return {
         "schema_version": "swarm-campaign-1",
         "campaign_id": campaign,
+        "campaign_state": campaign_state,
         "campaign_revision": events[0],
         "evidence_through": events[0],
         "captured_at": captured_at.isoformat(),

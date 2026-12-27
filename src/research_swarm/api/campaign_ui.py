@@ -123,8 +123,9 @@ async function showView(current = ++generation) {
   clearView();
   status.textContent = 'Loading campaign…';
   try {
-    const query = cohorts.value ? '?comparison_digest=' + encodeURIComponent(cohorts.value) : '';
-    const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/view' + query;
+    const params = new URLSearchParams({embed: '1'});
+    if (cohorts.value) params.set('comparison_digest', cohorts.value);
+    const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/view?' + params;
     const html = await read(path, true);
     if (current !== generation) return;
     const nextFrame = frame.cloneNode(false);
@@ -327,19 +328,25 @@ def campaign_shell() -> str:
         "style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; "
         "frame-src 'self' about:; base-uri 'self'; form-action 'none'\">"
         f"<title>Swarm · campaigns</title><style>{overprint.STYLE}"
-        "body{margin:0;background:#fafaf8;color:#21272a;font:12px system-ui}"
-        "nav{display:flex;align-items:center;gap:10px;padding:8px 16px;flex-wrap:wrap}"
+        "html,body{height:100%;margin:0;overflow:hidden}"
+        "body{background:#fafaf8;color:#21272a;font:12px system-ui;"
+        "display:flex;flex-direction:column}"
+        "nav{flex:none;display:flex;align-items:center;gap:8px;padding:7px 14px;flex-wrap:wrap}"
+        "nav .swarm-theme{margin-left:auto}"
         "input,select,button,textarea{font:inherit;padding:5px;border:1px solid #ddd;"
         "border-radius:4px;background:#fff;color:inherit}"
-        "select{max-width:40vw}#status,#submit-status{color:#7e8588}"
-        "#auto-wrap{display:inline-flex;align-items:center;gap:4px;cursor:pointer}"
-        "#submit-drawer{padding:4px 16px 8px;border-top:1px solid #ecece7}"
+        "select{max-width:40vw}#status,#submit-status{color:#7e8588;font-size:11px}"
+        "#auto-wrap{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}"
+        "#submit-drawer{flex:none;padding:4px 14px 6px;"
+        "border-top:1px solid #ecece7;max-height:42dvh;overflow:auto}"
         "#submit-drawer summary{cursor:pointer;font-weight:600;color:#414a4f}"
         "#submit-form{display:grid;gap:8px;max-width:640px;margin-top:8px}"
         "#submit-form label{display:grid;gap:4px}"
         "#submit-form textarea{font-family:ui-monospace,SFMono-Regular,monospace;resize:vertical}"
         ".submit-actions{display:flex;align-items:center;gap:10px}"
-        "iframe{width:100%;height:calc(100dvh - 82px);border:0;display:block}"
+        "iframe{flex:1 1 0;min-height:0;width:100%;height:auto;border:0;display:block}"
+        "@media(max-width:760px){nav{gap:6px;padding:6px 10px}"
+        "#status{flex-basis:100%;font-size:10px}}"
         "[hidden]{display:none!important}"
         f"{overprint.BRIDGE_STYLE}</style></head>{overprint.BODY}"
         "<nav><strong>Campaigns</strong><form><label>Read credential "

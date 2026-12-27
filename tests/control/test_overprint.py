@@ -50,3 +50,40 @@ def test_theme_messages_only_accept_parent_and_known_themes() -> None:
     assert "innerHTML" not in overprint.SCRIPT
     assert "fetch(" not in overprint.SCRIPT
     assert "localStorage" not in overprint.SCRIPT
+
+
+def test_embedded_mode_and_ui_improvements() -> None:
+    from research_swarm.swarm.records import MetricDefinition
+    from research_swarm.swarm.report.plot import format_duration_hours, nice_axis_bounds
+    from research_swarm.swarm.report.view import render_report_html
+
+    snap = evidence()
+    metric = MetricDefinition(name="score", unit="unspecified", direction="maximize")
+    for obs in snap["recent_evaluations"]:
+        obs["primary_metric"].update(name="score", unit="unspecified", direction="maximize")
+    # Reverse candidate storage order to mimic SQLite rowid DESC; lineage must still flow L->R.
+    snap["research"]["candidates"]["items"].reverse()
+    snap["campaign_state"] = "completed"
+
+    embedded_html = render_report_html(
+        [snap], comparison_digest="synthetic-cohort", metric=metric, embedded=True
+    )
+    assert "class=embedded-header" in embedded_html
+    assert "data-embedded=true" in embedded_html
+    assert "class=kpi-strip" in embedded_html
+    assert "data-inspector-body" in embedded_html
+    assert "score [unspecified]" not in embedded_html
+    assert "Unscored / failed · no score inferred" not in embedded_html
+    assert "Audit &amp; provenance" in embedded_html
+
+    # Verify root candidate-0 is placed to the left of its child candidate-1 in lineage SVG.
+    lineage_part = embedded_html.split("<div data-panel=lineage", 1)[1]
+    assert lineage_part.index('data-candidate="candidate-0"') < lineage_part.index(
+        'data-candidate="candidate-1"'
+    )
+
+    # Human duration formatting and clean axis ticks.
+    assert format_duration_hours(0.0384) == "2m 18s"
+    assert format_duration_hours(0.005) == "18s"
+    _, _, ticks = nice_axis_bounds(0.1, 4.9, 1.0)
+    assert ticks[0] == 0.0 and ticks[-1] == 5.0
