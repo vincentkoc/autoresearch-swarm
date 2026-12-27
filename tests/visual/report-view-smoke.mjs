@@ -18,6 +18,7 @@ const output = process.env.REPORT_VIEW_OUTPUT_DIR
 const title = 'SYNTHETIC DEMO · campaign cockpit';
 const controller = new AbortController();
 const { signal } = controller;
+let viewportWidth = 1440;
 const deadline = setTimeout(() => controller.abort(new Error('Browser smoke exceeded 90s')), 90_000);
 const interrupt = () => controller.abort(new Error('Browser smoke interrupted'));
 process.once('SIGINT', interrupt);
@@ -125,7 +126,18 @@ async function assertPanel(cdp, panel, width) {
         .map(element => [element.dataset.panel, visible(element)])),
       selected: [...document.querySelectorAll('[data-tab][aria-selected="true"]')]
         .map(element => element.dataset.tab),
-      nodes: document.querySelectorAll('.lineage svg g').length,
+      nodes: document.querySelectorAll('.lineage [data-candidate]').length,
+      svgText: document.querySelectorAll('svg text').length,
+      // Every visible run of text is set at 12px or larger, charts and lineage included.
+      smallType: [...document.querySelectorAll('body *')].filter(element => {
+        if (!element.checkVisibility() || element.closest('[hidden]')) return false;
+        const own = [...element.childNodes].some(node => node.nodeType === 3 && node.data.trim());
+        return own && parseFloat(getComputedStyle(element).fontSize) < 12;
+      }).map(element => element.className + ':' + element.textContent.trim().slice(0, 24)),
+      primary: [...document.querySelectorAll('[data-tone=primary]')]
+        .filter(element => element.checkVisibility()).length,
+      menuOpen: document.querySelector('details.wb-more').open,
+      dock: getComputedStyle(document.querySelector('.wb-dock')).display,
       greyEdges: document.querySelectorAll('.lineage path[stroke="#bbc1bd"]').length,
       tealEdges: document.querySelectorAll('.lineage path[stroke="#168273"]').length,
       failed: document.body.textContent.includes('synthetic-run-A-trial-failed'),
@@ -136,10 +148,18 @@ async function assertPanel(cdp, panel, width) {
   assert.equal(state.title, title);
   assert.equal(state.background, 'rgb(250, 250, 248)', 'Off-white body background');
   assert.equal(state.width, width);
+  assert.ok(state.headerHeight <= 60, 'One-row header bar at every width');
   if (width === 1440) {
-    assert.ok(state.headerHeight <= 60, 'Compact unified header bar');
     assert.ok(state.links.includes('https://github.com/vincentkoc/autoresearch-swarm'));
+    assert.equal(state.menuOpen, true, 'Secondary actions sit inline on desktop');
+    assert.equal(state.dock, 'none', 'No dock on desktop');
+  } else {
+    assert.equal(state.menuOpen, false, 'Secondary actions fold into the overflow menu on mobile');
+    assert.equal(state.dock, 'grid', 'Mobile dock visible');
   }
+  assert.equal(state.svgText, 0, 'No scaled SVG text: axis and node labels are HTML type');
+  assert.deepEqual(state.smallType, [], 'Nothing is set below 12px');
+  assert.ok(state.primary <= 1, 'At most one primary call to action on screen');
   assert.ok(state.documentWidth <= width, `Document overflow: ${JSON.stringify(state)}`);
   assert.ok(state.bodyWidth <= width, `Body overflow: ${JSON.stringify(state)}`);
   assert.deepEqual(state.panels, {
@@ -154,6 +174,105 @@ async function assertPanel(cdp, panel, width) {
   assert.ok(state.greyEdges > 0 && state.tealEdges > 0, 'Muted branches and highlighted ancestry');
   assert.ok(state.failed && state.unscored, 'Failed and unscored trials remain visible in evidence');
   assert.deepEqual(cdp.errors, [], 'No page exceptions, CSP violations or browser log errors');
+}
+
+async function key(cdp, name, text) {
+  const code = name.length === 1 ? 'Key' + name.toUpperCase() : name;
+  const windowsVirtualKeyCode = name === 'Enter' ? 13 : name.toUpperCase().charCodeAt(0);
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown', key: name, code, windowsVirtualKeyCode, ...(text ? {text} : {}),
+  });
+  await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: name, code, windowsVirtualKeyCode});
+}
+
+// The progress chart is the native Overprint plot: HTML ticks and a stretched, text-free SVG.
+async function testChart(cdp, width) {
+  const chart = await cdp.evaluate(`(() => {
+    const plot = document.querySelector('.score .op-plot');
+    const svg = plot.querySelector('.op-graph > svg');
+    const box = svg.getBoundingClientRect();
+    const graph = plot.querySelector('.op-graph').getBoundingClientRect();
+    const dots = [...plot.querySelectorAll('[data-dot=mark]')].map(dot => dot.getBoundingClientRect());
+    const size = selector => parseFloat(getComputedStyle(plot.querySelector(selector)).fontSize);
+    return {
+      aspect: svg.getAttribute('preserveAspectRatio'),
+      fills: Math.abs(box.width - graph.width) < 1 && Math.abs(box.height - graph.height) < 1,
+      height: box.height,
+      round: dots.every(dot => Math.abs(dot.width - dot.height) < 1 && dot.width >= 7),
+      yTick: size('.op-scale span'), xTick: size('.op-ticks span'),
+      yTicks: plot.querySelectorAll('.op-scale span').length,
+      xTicks: [...plot.querySelectorAll('.op-ticks span')].map(tick => tick.textContent),
+      labels: [...plot.querySelectorAll('.wb-plot-label')].map(label => label.textContent),
+      inside: [...plot.querySelectorAll('.op-ticks span, .wb-plot-label')].every(label => {
+        const rect = label.getBoundingClientRect();
+        return rect.left >= -1 && rect.right <= innerWidth + 1;
+      }),
+      nonScaling: [...svg.querySelectorAll('path, line')]
+        .every(stroke => stroke.getAttribute('vector-effect') === 'non-scaling-stroke'),
+      key: [...document.querySelectorAll('[data-panel=overview] .chart-key span')]
+        .map(item => item.textContent),
+      selection: plot.querySelectorAll('[data-series=recorded-selection]').length,
+    };
+  })()`);
+  assert.equal(chart.aspect, 'none');
+  assert.ok(chart.fills, 'SVG fills the plot box with no letterboxed gutters');
+  assert.ok(chart.height >= 180 && chart.height <= 280, 'Plot height follows the clamp');
+  assert.ok(chart.round, 'Dots stay circular when the plot is stretched');
+  assert.ok(chart.yTick >= 12 && chart.xTick >= 12, `Axis type is legible at ${width}px`);
+  assert.ok(chart.yTicks >= 3 && chart.xTicks.length >= 3);
+  assert.ok(chart.xTicks.every(tick => /^\d+:\d\d$/.test(tick)), 'Clock ticks');
+  assert.deepEqual(chart.labels.map(label => label.split(' ')[0]), ['best', 'baseline']);
+  assert.ok(chart.inside, 'Axis and series labels stay inside the viewport');
+  assert.ok(chart.nonScaling, 'Strokes keep their width when the plot stretches');
+  assert.deepEqual(chart.key, ['Best observed', 'Baseline'], 'Key in the chart head');
+  assert.equal(chart.selection, 0, 'No selection trace without recorded selections');
+}
+
+// Candidate drawer: opens from the leaderboard, steps with Next/Prev and J/K, follows parents.
+async function testCandidateDrawer(cdp) {
+  const read = () => cdp.evaluate(`(() => {
+    const drawer = document.querySelector('#candidate-drawer');
+    const body = drawer.querySelector('.wb-drawer-body').getBoundingClientRect();
+    const diff = drawer.querySelector('[data-drawer-diff]').getBoundingClientRect();
+    return {
+      open: drawer.open,
+      title: drawer.querySelector('[data-drawer-title]').textContent,
+      id: drawer.querySelector('[data-drawer-id]').textContent,
+      pos: drawer.querySelector('[data-drawer-pos]').textContent,
+      prev: drawer.querySelector('[data-drawer-prev]').disabled,
+      parents: [...drawer.querySelectorAll('.wb-chip-link')].map(chip => chip.dataset.selectCandidate),
+      width: drawer.getBoundingClientRect().width,
+      gap: Math.round(body.bottom - diff.bottom),
+    };
+  })()`);
+  const order = await cdp.evaluate(`[...document.querySelectorAll('[data-registry="0"] [data-record]')]
+    .map(record => record.dataset.record)`);
+  assert.equal(order.length, 50, 'One registry record per captured candidate');
+  await cdp.evaluate("document.querySelector('.wb-rank-row').click()");
+  let state = await read();
+  assert.equal(state.open, true, 'Leaderboard row opens the candidate drawer');
+  assert.equal(state.id, order[0]);
+  assert.match(state.title, /^47 · 2\.567 · -0\.003 vs parent$/, 'Short ID, score and change in the title');
+  assert.equal(state.pos, '1 / 50');
+  assert.equal(state.prev, true, 'No previous candidate before the leader');
+  assert.ok(state.width <= Math.min(viewportWidth, 36 * 16) + 1, 'Drawer width is bounded');
+  await key(cdp, 'j', 'j');
+  state = await read();
+  assert.equal(state.id, order[1], 'J steps to the next candidate in leaderboard order');
+  assert.equal(state.pos, '2 / 50');
+  await key(cdp, 'k', 'k');
+  assert.equal((await read()).id, order[0], 'K steps back');
+  await cdp.evaluate("document.querySelector('#candidate-drawer [data-drawer-next]').click()");
+  assert.equal((await read()).id, order[1], 'Next button matches J');
+  await cdp.evaluate("document.querySelector('#candidate-drawer [data-drawer-prev]').click()");
+  state = await read();
+  assert.equal(state.parents.length, 1, 'Captured parent offered as a chip');
+  await cdp.evaluate("document.querySelector('#candidate-drawer .wb-chip-link').click()");
+  const parent = await read();
+  assert.equal(parent.id, state.parents[0], 'Parent chip jumps straight to the parent');
+  assert.equal(parent.open, true);
+  await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
+  assert.equal((await read()).open, false);
 }
 
 async function testDrawers(cdp) {
@@ -239,6 +358,7 @@ async function main() {
       addEventListener('securitypolicyviolation', event => window.__smokeErrors.push(event.violatedDirective));
     ` });
     for (const [width, height] of [[1440, 1000], [1440, 700], [390, 844]]) {
+      viewportWidth = width;
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width, height, deviceScaleFactor: 1, mobile: width === 390,
       });
@@ -249,7 +369,21 @@ async function main() {
       await settle(cdp);
       await assertPanel(cdp, 'overview', width);
       await testDrawers(cdp);
+      await testChart(cdp, width);
+      await testCandidateDrawer(cdp);
       await assertPanel(cdp, 'overview', width);
+      if (width === 390) {
+        // Mobile reading order is hero, leaderboard, chart, then the diff.
+        const tops = await cdp.evaluate(`['.wb-hero-grid', '.wb-ranks', '.wb-chart-panel', '.wb-diff-panel']
+          .map(selector => document.querySelector(selector).getBoundingClientRect().top)`);
+        assert.deepEqual(tops, [...tops].sort((a, b) => a - b), 'Hero, leaderboard, chart, diff');
+        const current = await cdp.evaluate(`(() => {
+          const style = getComputedStyle(document.querySelector('.wb-dock [aria-current]'));
+          return [style.borderTopWidth, style.backgroundColor, style.borderLeftWidth];
+        })()`);
+        assert.deepEqual(current, ['2px', 'rgba(0, 0, 0, 0)', '0px'],
+          'Active dock tab is a top rule, not a box');
+      }
       assert.equal(await cdp.evaluate("document.querySelectorAll('.score [data-series=best-observed]').length"), 1);
       assert.equal(await cdp.evaluate("document.querySelectorAll('.score [data-observation]').length"), 48);
       await screenshot(cdp, height === 700 ? 'score-short-desktop.png' :
@@ -265,15 +399,27 @@ async function main() {
         await cdp.evaluate("document.querySelector('[data-dock-tab=lineage]').click()");
       }
       await assertPanel(cdp, 'lineage', width);
-      assert.ok(await cdp.evaluate(`[...document.querySelectorAll('[data-parent]')].every(edge => {
-        const id = edge.getAttribute('marker-end').slice(5, -1);
-        return document.getElementById(id) && edge.querySelector('title').textContent.includes('opacity');
-      })`), 'Directed arrows resolve and expose parent/child opacity tooltips');
+      assert.ok(await cdp.evaluate(`[...document.querySelectorAll('[data-parent]')].every(edge =>
+        !edge.hasAttribute('marker-end') && /^M [\\d.]+ [\\d.]+( [HV] [\\d.]+)+$/.test(edge.getAttribute('d'))
+          && edge.querySelector('title').textContent.includes('opacity'))`),
+        'Orthogonal connectors without arrowheads expose parent/child opacity tooltips');
+      // Generation is the X axis: every captured parent chip sits wholly left of its child.
+      assert.ok(await cdp.evaluate(`(() => {
+        const box = id => [...document.querySelectorAll('.lineage [data-candidate]')]
+          .find(node => node.dataset.candidate === id).getBoundingClientRect();
+        return [...document.querySelectorAll('[data-parent]')].every(edge =>
+          box(edge.dataset.parent).right <= box(edge.dataset.child).left);
+      })()`), 'Parents are left of their children');
+      const chips = await cdp.evaluate(`[...document.querySelectorAll('.lineage [data-candidate]')].map(node => {
+        const rect = node.getBoundingClientRect();
+        return [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)];
+      })`);
+      assert.equal(new Set(chips.map(chip => chip[0] + ':' + chip[1])).size, 50, 'No two chips overlap');
+      assert.ok(chips.every(chip => chip[2] >= 120 && chip[3] >= 40), 'Chips are legible, not a squashed cluster');
       const decay = await cdp.evaluate("[...document.querySelectorAll('[data-parent]')].filter(e=>e.dataset.highlighted==='false').map(e=>+e.dataset.opacity)");
       assert.ok(new Set(decay).size > 1, 'Older nonselected generations have distinct faded opacity');
       await cdp.evaluate("document.querySelector('.chart-node').focus()");
-      await cdp.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Enter', code: 'Enter'});
-      await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter'});
+      await key(cdp, 'Enter', '\r');
       assert.match(await cdp.evaluate("document.querySelector('.graph-selection').textContent"),
         /synthetic-run-A-candidate-0/, 'Keyboard point inspection shows exact candidate');
       assert.equal(await cdp.evaluate("document.querySelector('#candidate-drawer').open"), true,
@@ -281,13 +427,25 @@ async function main() {
       await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
       assert.equal(await cdp.evaluate("document.querySelectorAll('[data-highlighted=true]').length"), 0,
         'Selecting root highlights no unrelated edges');
-      await cdp.evaluate("document.querySelectorAll('.chart-node')[3].dispatchEvent(new MouseEvent('click'))");
+      await cdp.evaluate(`[...document.querySelectorAll('.chart-node')]
+        .find(node => node.dataset.candidate === 'synthetic-run-A-candidate-3')
+        .dispatchEvent(new MouseEvent('click'))`);
       await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
       const inspected = await cdp.evaluate(`[...document.querySelectorAll('[data-highlighted=true]')]
         .map(edge => [edge.dataset.parent, edge.dataset.child, +edge.getAttribute('stroke-opacity')])`);
       assert.ok(inspected.length > 0 && inspected.every(edge => edge[2] === .95),
         'Inspected ancestry stays bright');
       assert.ok(inspected.some(edge => edge[1] === 'synthetic-run-A-candidate-3'));
+      // The ancestry rail lists the same chain, root first, with a change on every step.
+      const rail = await cdp.evaluate(`[...document.querySelectorAll('[data-panel=lineage] [data-rail-list] .wb-rail-btn')]
+        .map(step => [step.dataset.selectCandidate, step.querySelector('.wb-delta').textContent])`);
+      assert.equal(rail.length, inspected.length + 1, 'One rail step per traced candidate');
+      assert.equal(rail[0][0], 'synthetic-run-A-candidate-0');
+      assert.equal(rail[0][1], 'root');
+      assert.equal(rail.at(-1)[0], 'synthetic-run-A-candidate-3');
+      assert.ok(rail.slice(1).every(step => /^[+-]\d/.test(step[1])), 'Signed parent → child change');
+      assert.equal(await cdp.evaluate(`document.querySelector('.lineage [aria-pressed=true]').dataset.candidate`),
+        'synthetic-run-A-candidate-3');
       await cdp.evaluate("document.activeElement.blur()");
       if (height !== 700) {
         await screenshot(cdp, width === 1440 ? 'lineage-desktop.png' : 'lineage-mobile.png');

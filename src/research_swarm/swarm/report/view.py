@@ -1,11 +1,13 @@
-"""Overprint 4-view research workbench (offline HTML report + embedded live canvas)."""
+"""Overprint Press research workbench (offline HTML report + embedded live canvas)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from html import escape
 from typing import Any
 from xml.etree.ElementTree import Element, SubElement, tostring
@@ -17,11 +19,11 @@ from research_swarm.swarm.report.panel_layout import csp_hash
 from research_swarm.swarm.report.plot import (
     MAX_OBSERVATIONS,
     PlotRun,
-    _draw_time_chart,
     _validate_labels,
+    build_time_plot,
     cohort_selection,
-    format_duration_hours,
-    nice_axis_bounds,
+    format_clock,
+    format_number,
     project_hill_climb,
 )
 
@@ -41,6 +43,64 @@ _SCRIPT = (
   const candDrawer = document.querySelector('#candidate-drawer');
   const auditDrawer = document.querySelector('#audit-drawer');
 
+  function make(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+  function inkSquare(ink) {
+    const square = make('i', 'wb-ink');
+    square.dataset.ink = ink || 'none';
+    return square;
+  }
+
+  // One record per captured candidate, held in leaderboard order.
+  const registries = new Map();
+  document.querySelectorAll('[data-registry]').forEach(registry => {
+    const byId = new Map();
+    const order = [];
+    registry.querySelectorAll('[data-record]').forEach(el => {
+      let rec = null;
+      try { rec = JSON.parse(el.dataset.json || 'null'); } catch {}
+      if (rec && typeof rec.id === 'string') {
+        byId.set(rec.id, rec);
+        order.push(rec.id);
+      }
+    });
+    registries.set(registry.dataset.registry, {byId, order});
+  });
+  function activeRun() {
+    const view = document.querySelector('[data-panel]:not([hidden]) [data-run]:not([hidden])');
+    return view ? view.dataset.run : '0';
+  }
+  function runOf(node) {
+    const scope = node ? node.closest('[data-run]') : null;
+    return scope ? scope.dataset.run : activeRun();
+  }
+  function record(run, cid) {
+    const registry = registries.get(run);
+    return registry ? registry.byId.get(cid) || null : null;
+  }
+  function runView(panel, run) {
+    return [...document.querySelectorAll('[data-panel=' + panel + '] [data-run]')]
+      .find(el => el.dataset.run === run) || null;
+  }
+
+  function centerLineage() {
+    document.querySelectorAll('[data-panel=lineage] [data-run]:not([hidden]) .op-net-viewport')
+      .forEach(viewport => {
+        if (viewport.dataset.centered || !viewport.clientWidth) return;
+        const node = viewport.querySelector('[aria-pressed=true]');
+        if (node) {
+          viewport.scrollLeft = Math.max(
+            0, node.offsetLeft + node.offsetWidth + 32 - viewport.clientWidth);
+          viewport.scrollTop = Math.max(0, node.offsetTop - 64);
+        }
+        viewport.dataset.centered = 'true';
+      });
+  }
+
   function activateTab(tabName) {
     if (!panels.some(p => p.dataset.panel === tabName)) return;
     navTabs.forEach(btn => {
@@ -55,6 +115,7 @@ _SCRIPT = (
     panels.forEach(panel => {
       panel.hidden = panel.dataset.panel !== tabName;
     });
+    if (tabName === 'lineage') centerLineage();
     if (parent !== window) {
       parent.postMessage({type: 'swarm-tab-active', tab: tabName}, '*');
     }
@@ -111,38 +172,67 @@ _SCRIPT = (
     }
   });
 
-  function renderDiffInto(pre, diffText) {
+  function renderDiffInto(pre, diffText, emptyText, omitted) {
     pre.replaceChildren();
+    pre.classList.toggle('is-empty', !diffText);
     if (!diffText) {
-      const empty = document.createElement('span');
-      empty.className = 'wb-diff-line';
-      empty.textContent = 'No unified diff captured for this candidate.';
-      pre.append(empty);
+      pre.append(make('span', 'wb-diff-line diff-note',
+        emptyText || 'No unified diff captured for this candidate.'));
       return;
     }
     for (const line of diffText.split(String.fromCharCode(10))) {
-      const span = document.createElement('span');
       let cls = 'wb-diff-line';
       if (line.startsWith('+++') || line.startsWith('---')) cls += ' diff-file';
       else if (line.startsWith('@@')) cls += ' diff-hunk';
       else if (line.startsWith('+')) cls += ' diff-add';
       else if (line.startsWith('-')) cls += ' diff-del';
-      span.className = cls;
-      span.textContent = line;
-      pre.append(span);
+      pre.append(make('span', cls, line));
     }
+    if (omitted) pre.append(make('span', 'wb-diff-line diff-note', omitted));
+    pre.scrollTop = 0;
   }
 
-  function highlightLineageById(candidateId, sourceNode) {
-    const graph = sourceNode?.closest('.lineage') ||
-      document.querySelector('[data-panel=lineage] [data-run]:not([hidden]) .lineage');
-    if (!graph || !candidateId || graph.querySelector('[data-cyclic=true]')) return;
-    const target = [...graph.querySelectorAll('[data-candidate]')]
-      .find(el => el.dataset.candidate === candidateId);
+  // Lineage: trace explicit parent edges back from one candidate, then list the chain.
+  function railStep(rec) {
+    const item = make('li', 'wb-rail-step');
+    const btn = make('button', 'wb-rail-btn');
+    btn.type = 'button';
+    btn.dataset.selectCandidate = rec.id;
+    const delta = make('span', 'wb-delta', rec.step ? rec.step.text : '');
+    delta.dataset.tone = rec.step ? rec.step.tone : 'neutral';
+    btn.append(
+      inkSquare(rec.ink),
+      make('span', 'wb-rail-id', rec.short),
+      make('strong', 'number', rec.score || 'unscored'),
+      make('span', 'wb-rail-meta', (rec.operator || 'no operator') + ' · gen ' + rec.gen),
+      delta,
+    );
+    item.append(btn);
+    return item;
+  }
+  function renderRail(view, run, cid) {
+    const list = view.querySelector('[data-rail-list]');
+    if (!list) return;
+    const chain = [];
+    const seen = new Set();
+    let cursor = record(run, cid);
+    while (cursor && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      chain.unshift(cursor);
+      cursor = cursor.primary ? record(run, cursor.primary) : null;
+    }
+    list.replaceChildren(...chain.map(railStep));
+  }
+  function traceLineage(run, cid) {
+    const view = runView('lineage', run);
+    const graph = view ? view.querySelector('.lineage') : null;
+    if (!graph || !cid || graph.querySelector('[data-cyclic=true]')) return;
+    const nodes = [...graph.querySelectorAll('[data-candidate]')];
+    const target = nodes.find(el => el.dataset.candidate === cid);
     if (!target) return;
-    const ancestors = new Set([candidateId]);
+    const ancestors = new Set([cid]);
     const edges = [...graph.querySelectorAll('[data-parent]')];
-    for (let i = 0; i < graph.querySelectorAll('[data-candidate]').length; i++) {
+    for (let i = 0; i < nodes.length; i++) {
       edges.forEach(edge => {
         if (ancestors.has(edge.dataset.child)) ancestors.add(edge.dataset.parent);
       });
@@ -150,97 +240,159 @@ _SCRIPT = (
     edges.forEach(edge => {
       const active = ancestors.has(edge.dataset.parent) && ancestors.has(edge.dataset.child);
       edge.setAttribute('stroke', active ? '#168273' : '#bbc1bd');
-      edge.setAttribute('stroke-width', active ? '2' : '1');
+      edge.setAttribute('stroke-width', active ? '2.5' : '1');
       edge.setAttribute('stroke-opacity', active ? '.95' : edge.dataset.opacity);
       edge.dataset.highlighted = String(active);
+      if (active) edge.parentNode.append(edge);
     });
-    graph.querySelectorAll('[data-candidate]').forEach(point => {
-      const active = ancestors.has(point.dataset.candidate);
-      const circle = point.querySelector('circle');
-      circle.setAttribute('fill', active ? '#348a92' : '#b9c4c3');
-      circle.setAttribute('fill-opacity', active ? '1' : '.4');
-      circle.setAttribute('r', active ? '5.5' : '3.5');
-      point.setAttribute('aria-pressed', String(point === target));
+    nodes.forEach(node => {
+      node.dataset.onPath = String(ancestors.has(node.dataset.candidate));
+      node.setAttribute('aria-pressed', String(node === target));
     });
-    const claim = graph.closest('[data-run]')?.querySelector('[data-lineage-claim]');
+    const claim = view.querySelector('[data-lineage-claim]');
     if (claim) claim.textContent = 'Inspected candidate ancestry · not a promotion or winner claim';
+    renderRail(view, run, cid);
   }
 
-  function openCandidateDrawer(node) {
-    const title = node.dataset.detailTitle || node.getAttribute('aria-label') || 'Candidate';
-    if (selHeadline) selHeadline.textContent = title;
-    const cid = node.dataset.selectCandidate || node.dataset.candidate
-      || node.dataset.detailCandidate || '';
-    if (cid) highlightLineageById(cid, node);
-    if (!candDrawer) return;
-    const heading = candDrawer.querySelector('[data-drawer-title]');
+  // Candidate slide-over.
+  const drawer = {run: '0', cid: ''};
+  function fill(selector, text) {
+    const el = candDrawer.querySelector(selector);
+    el.textContent = text || '';
+    el.hidden = !text;
+  }
+  function showCandidate(run, cid) {
+    const rec = record(run, cid);
+    if (!rec || !candDrawer) return false;
+    drawer.run = run;
+    drawer.cid = cid;
+    if (selHeadline) selHeadline.textContent = rec.sr;
+    candDrawer.querySelector('[data-drawer-title]').textContent = rec.title;
+    candDrawer.querySelector('[data-drawer-id]').textContent = rec.id;
+    candDrawer.querySelector('[data-copy-status]').textContent = '';
     const chips = candDrawer.querySelector('[data-drawer-chips]');
-    const kvs = candDrawer.querySelector('[data-drawer-kvs]');
-    const summaryEl = candDrawer.querySelector('[data-drawer-summary]');
-    const failEl = candDrawer.querySelector('[data-drawer-failing]');
-    const diffPre = candDrawer.querySelector('[data-drawer-diff]');
-    const paramsEl = candDrawer.querySelector('[data-drawer-params]');
-    heading.textContent = cid || title;
     chips.replaceChildren();
-    for (const piece of (node.dataset.detailMeta || '').split(' · ').filter(Boolean)) {
-      const span = document.createElement('span');
-      span.className = 'op-badge';
-      span.textContent = piece;
-      chips.append(span);
+    if (rec.operator) {
+      const chip = make('span', 'wb-chip');
+      chip.append(inkSquare(rec.ink), rec.operator);
+      chips.append(chip);
     }
-    kvs.replaceChildren();
-    let metricsObj = {};
-    try { metricsObj = JSON.parse(node.dataset.detailMetricsJson || '{}'); } catch {}
-    const entries = Object.entries(metricsObj);
-    if (entries.length) {
-      for (const [k, v] of entries) {
-        const box = document.createElement('div');
-        box.className = 'wb-kv';
-        const lbl = document.createElement('span');
-        lbl.textContent = k;
-        const val = document.createElement('strong');
-        val.textContent = typeof v === 'number'
-          ? Number(v).toPrecision(5).replace(/\.?0+$/, '') : String(v);
-        box.append(lbl, val);
-        kvs.append(box);
+    for (const text of rec.chips || []) chips.append(make('span', 'wb-chip', text));
+    for (const parentRef of rec.parents || []) {
+      const chip = make('button', 'wb-chip wb-chip-link', 'parent ' + parentRef.short + ' ›');
+      chip.type = 'button';
+      chip.dataset.selectCandidate = parentRef.id;
+      chip.title = 'Open parent ' + parentRef.id;
+      chips.append(chip);
+    }
+    const metrics = candDrawer.querySelector('[data-drawer-kvs]');
+    metrics.replaceChildren();
+    for (const metric of rec.metrics || []) {
+      const row = make('div', 'wb-metric');
+      const delta = make('span', 'wb-delta', metric.delta || '');
+      delta.dataset.tone = metric.tone || 'neutral';
+      row.append(
+        make('span', 'wb-metric-label', metric.label),
+        make('strong', 'number', metric.text),
+        delta,
+      );
+      metrics.append(row);
+    }
+    metrics.hidden = !(rec.metrics || []).length;
+    const tests = candDrawer.querySelector('[data-drawer-tests]');
+    tests.replaceChildren();
+    if (rec.tests) {
+      const strip = make('span', 'wb-tests');
+      for (const [name, passed] of rec.tests.cases) {
+        const square = make('i');
+        square.dataset.pass = String(Boolean(passed));
+        square.title = name + (passed ? ' · passed' : ' · failed');
+        strip.append(square);
       }
-      kvs.hidden = false;
-    } else {
-      kvs.hidden = true;
+      strip.append(make('span', 'wb-tests-count',
+        rec.tests.passed + '/' + rec.tests.total + ' tests passed'));
+      tests.append(strip);
     }
-    const summary = node.dataset.detailSummary || '';
-    summaryEl.textContent = summary;
-    summaryEl.hidden = !summary;
-    const failing = node.dataset.detailFailing || '';
-    failEl.textContent = failing ? 'Failing checks: ' + failing : '';
-    failEl.hidden = !failing;
-    const params = node.dataset.detailParams || '';
-    paramsEl.textContent = params;
-    paramsEl.hidden = !params;
-    renderDiffInto(diffPre, node.dataset.detailDiff || '');
-    openDialog(candDrawer);
+    tests.hidden = !rec.tests;
+    fill('[data-drawer-summary]', rec.summary);
+    fill('[data-drawer-failing]', rec.failing ? 'Failing checks: ' + rec.failing : '');
+    fill('[data-drawer-params]', rec.params);
+    renderDiffInto(
+      candDrawer.querySelector('[data-drawer-diff]'), rec.diff || '', rec.nodiff, rec.omitted);
+    const order = registries.get(run).order;
+    const index = order.indexOf(cid);
+    candDrawer.querySelector('[data-drawer-pos]').textContent = (index + 1) + ' / ' + order.length;
+    candDrawer.querySelector('[data-drawer-prev]').disabled = index <= 0;
+    candDrawer.querySelector('[data-drawer-next]').disabled = index >= order.length - 1;
+    candDrawer.querySelector('.wb-drawer-body').scrollTop = 0;
+    return true;
   }
-
-  document.querySelectorAll(
-    '[data-select-candidate], [data-candidate], [data-observation]'
-  ).forEach(node => {
-    const handle = event => {
-      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
-      if (event.type === 'keydown') event.preventDefault();
-      if (node.hasAttribute('data-open-drawer') || node.hasAttribute('data-select-candidate')) {
-        openCandidateDrawer(node);
+  function stepCandidate(offset) {
+    const registry = registries.get(drawer.run);
+    if (!registry) return;
+    const next = registry.order[registry.order.indexOf(drawer.cid) + offset];
+    if (registry.order.indexOf(drawer.cid) < 0 || next === undefined) return;
+    traceLineage(drawer.run, next);
+    showCandidate(drawer.run, next);
+  }
+  if (candDrawer) {
+    candDrawer.querySelector('[data-drawer-prev]')
+      .addEventListener('click', () => stepCandidate(-1));
+    candDrawer.querySelector('[data-drawer-next]')
+      .addEventListener('click', () => stepCandidate(1));
+    candDrawer.querySelector('[data-copy-id]').addEventListener('click', () => {
+      const idEl = candDrawer.querySelector('[data-drawer-id]');
+      const status = candDrawer.querySelector('[data-copy-status]');
+      const selectId = () => {
+        const range = document.createRange();
+        range.selectNodeContents(idEl);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        status.textContent = 'Selected · press Ctrl/Cmd+C';
+      };
+      const clip = navigator.clipboard;
+      if (clip && typeof clip.writeText === 'function') {
+        clip.writeText(idEl.textContent).then(() => { status.textContent = 'Copied'; }, selectId);
       } else {
-        const headline = node.dataset.detailTitle || node.getAttribute('aria-label') || '';
-        if (selHeadline) selHeadline.textContent = headline;
-        const cid = node.dataset.candidate || node.dataset.detailCandidate || '';
-        if (cid) highlightLineageById(cid, node);
+        selectId();
       }
-    };
-    node.addEventListener('click', handle);
-    node.addEventListener('keydown', handle);
+    });
+  }
+  // J / K step through the leaderboard while the candidate drawer is open.
+  document.addEventListener('keydown', event => {
+    if (!candDrawer || !candDrawer.open || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target instanceof Element && event.target.closest('input, select, textarea')) return;
+    const key = event.key.toLowerCase();
+    if (key !== 'j' && key !== 'k') return;
+    event.preventDefault();
+    stepCandidate(key === 'j' ? 1 : -1);
   });
 
-  // Ranked list status filters
+  const pickable = '[data-select-candidate], [data-candidate], [data-observation]';
+  function activate(node) {
+    const cid = node.dataset.selectCandidate || node.dataset.candidate
+      || node.dataset.detailCandidate || '';
+    if (!cid) return;
+    const run = node.closest('#candidate-drawer') ? drawer.run : runOf(node);
+    traceLineage(run, cid);
+    if (showCandidate(run, cid)) openDialog(candDrawer);
+    else if (selHeadline) selHeadline.textContent = node.getAttribute('aria-label') || cid;
+  }
+  // Capture phase: synthetic clicks that do not bubble still reach the workbench.
+  document.addEventListener('click', event => {
+    const node = event.target instanceof Element ? event.target.closest(pickable) : null;
+    if (node) activate(node);
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const node = event.target instanceof Element ? event.target.closest(pickable) : null;
+    if (!node || node !== event.target || node.tagName === 'BUTTON') return;
+    event.preventDefault();
+    activate(node);
+  });
+
+  // Leaderboard status filters.
   document.querySelectorAll('[data-filter-group]').forEach(group => {
     const buttons = [...group.querySelectorAll('[data-filter]')];
     const list = group.closest('.wb-panel')?.querySelector('.wb-rank-list');
@@ -258,58 +410,80 @@ _SCRIPT = (
     }));
   });
 
-  // Side-by-side compare in Trials & Diffs
+  // Trials & diffs: directional delta strip plus A and B diffs side by side.
+  function fmt(value) {
+    if (!Number.isFinite(value)) return '—';
+    if (value === 0) return '0';
+    const magnitude = Math.abs(value);
+    if (magnitude >= 1e-4 && magnitude < 1e6) {
+      const decimals = Math.max(0, 3 - Math.floor(Math.log10(magnitude)));
+      const text = value.toFixed(decimals);
+      return text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
+    }
+    return value.toPrecision(4);
+  }
+  function signed(value, text) {
+    return (value > 0 ? '+' : '') + text;
+  }
+  function deltaCell(from, to) {
+    const cell = make('div', 'wb-delta-cell');
+    const change = to.v - from.v;
+    let main = to.v === from.v ? 'no change' : '—';
+    let tone = 'neutral';
+    if (Number.isFinite(change) && Math.abs(change) > 1e-12) {
+      const percent = Math.abs(from.v) > 1e-12 ? change / Math.abs(from.v) * 100 : null;
+      if (to.fmt === 'pct') main = signed(change, (change * 100).toFixed(1)) + ' pts';
+      else if (Number.isFinite(percent) && Math.abs(percent) < 10000) {
+        main = signed(percent, percent.toFixed(1)) + '%';
+      } else main = signed(change, fmt(change));
+      if (to.dir === 'max') tone = change > 0 ? 'good' : 'danger';
+      else if (to.dir === 'min') tone = change < 0 ? 'good' : 'danger';
+    }
+    const value = make('strong', 'wb-delta-value', main);
+    value.dataset.tone = tone;
+    cell.append(
+      make('span', 'wb-stat-label', to.label), value,
+      make('span', 'wb-delta-detail', from.text + ' → ' + to.text),
+    );
+    return cell;
+  }
   document.querySelectorAll('[data-compare-root]').forEach(root => {
+    const run = runOf(root);
     const selA = root.querySelector('[data-compare-a]');
     const selB = root.querySelector('[data-compare-b]');
-    const tbody = root.querySelector('[data-compare-metrics]');
-    const diffPre = root.querySelector('[data-compare-diff]');
-    const diffLabel = root.querySelector('[data-compare-diff-label]');
-    function updateCompare() {
-      const optA = selA?.selectedOptions[0];
-      const optB = selB?.selectedOptions[0];
-      if (!optA || !optB || !tbody || !diffPre) return;
-      let mA = {}, mB = {};
-      try { mA = JSON.parse(optA.dataset.metricsJson || '{}'); } catch {}
-      try { mB = JSON.parse(optB.dataset.metricsJson || '{}'); } catch {}
-      const keys = [...new Set([...Object.keys(mA), ...Object.keys(mB)])];
-      tbody.replaceChildren();
-      for (const key of keys) {
-        const tr = document.createElement('tr');
-        const vA = mA[key], vB = mB[key];
-        const tdK = document.createElement('td');
-        tdK.className = 'op-key';
-        tdK.textContent = key;
-        const fmtN = x => Number(x).toPrecision(5).replace(/\.?0+$/, '');
-        const tdA = document.createElement('td');
-        tdA.className = 'op-number';
-        tdA.textContent = typeof vA === 'number' ? fmtN(vA) : '—';
-        const tdB = document.createElement('td');
-        tdB.className = 'op-number';
-        tdB.textContent = typeof vB === 'number' ? fmtN(vB) : '—';
-        const tdD = document.createElement('td');
-        tdD.className = 'op-number';
-        if (typeof vA === 'number' && typeof vB === 'number') {
-          const d = vB - vA;
-          const sign = d > 0 ? '+' : '';
-          const pct = Math.abs(vA) > 1e-12
-            ? ' (' + sign + ((d / Math.abs(vA)) * 100).toFixed(1) + '%)' : '';
-          tdD.textContent = sign + Number(d).toPrecision(4).replace(/\.?0+$/, '') + pct;
-        } else {
-          tdD.textContent = '—';
-        }
-        tr.append(tdK, tdA, tdB, tdD);
-        tbody.append(tr);
+    const strip = root.querySelector('[data-compare-strip]');
+    function pane(side, rec) {
+      const label = root.querySelector('[data-compare-label-' + side + ']');
+      const pre = root.querySelector('[data-compare-diff-' + side + ']');
+      if (label) {
+        label.textContent = side.toUpperCase() + ' · ' + rec.short
+          + (rec.score ? ' · ' + rec.score : ' · unscored');
       }
-      if (diffLabel) diffLabel.textContent = 'Unified diff · ' + optB.textContent;
-      renderDiffInto(diffPre, optB.dataset.diff || '');
+      if (pre) renderDiffInto(pre, rec.diff || '', rec.nodiff, rec.omitted);
+    }
+    function updateCompare() {
+      const a = record(run, selA.value);
+      const b = record(run, selB.value);
+      if (!a || !b || !strip) return;
+      const cells = [];
+      for (const to of b.metrics || []) {
+        const from = (a.metrics || []).find(metric => metric.k === to.k);
+        if (from) cells.push(deltaCell(from, to));
+        if (cells.length === 3) break;
+      }
+      if (!cells.length) {
+        cells.push(make('div', 'wb-delta-cell wb-delta-none',
+          'No shared metrics recorded for A and B.'));
+      }
+      strip.replaceChildren(...cells);
+      pane('a', a);
+      pane('b', b);
     }
     if (selA) selA.addEventListener('change', updateCompare);
     if (selB) selB.addEventListener('change', updateCompare);
-    updateCompare();
   });
 
-  // Evolved program.md version switcher in Brain view
+  // Evolved program.md version switcher in the Brain view.
   document.querySelectorAll('[data-program-switcher]').forEach(wrap => {
     const btns = [...wrap.querySelectorAll('[data-prog-ver]')];
     const ratEl = wrap.querySelector('[data-prog-rationale]');
@@ -321,18 +495,41 @@ _SCRIPT = (
     }));
   });
 
-  // Multi-campaign selector
+  // Multi-campaign selector.
   const runSelector = document.querySelector('[data-run-selector]');
   if (runSelector) {
     runSelector.addEventListener('change', () => {
       document.querySelectorAll('[data-run]').forEach(run => {
         run.hidden = run.dataset.run !== runSelector.value;
       });
+      centerLineage();
     });
   }
 })();
 """
 )
+
+_INKS = ("blue", "orange", "lilac", "yellow", "green")
+# The built-in operators keep one spot ink in every report; other names hash to one.
+_KNOWN_INKS = {
+    "llm-code-diff": "blue",
+    "llm-code-crossover": "orange",
+    "crossover": "orange",
+    "llm-text-rewrite": "lilac",
+    "llm-choice-rewrite": "lilac",
+    "param-random-mutate": "lilac",
+    "seed": "yellow",
+    "params": "green",
+    "param-mutate": "green",
+    "optuna": "green",
+}
+
+_Contour = dict[int, int]  # generation -> row
+_NODE_HEIGHT = 46
+_ROW_PITCH = 58
+_PLANE_TOP = 28
+_COLUMN_UNITS = 1000.0
+_NODE_UNITS = 760.0
 
 
 def _e(value: object) -> str:
@@ -351,26 +548,77 @@ def _short_candidate(identifier: str) -> str:
     return raw
 
 
-def _delta_parts(value: float, reference: float | None, direction: str) -> tuple[str, str, str]:
-    """Return (compact_pct_or_diff, full_delta_label, tone: good|danger|neutral)."""
-    if reference is None or not (math.isfinite(value) and math.isfinite(reference)):
+def _humanize(name: str) -> str:
+    words = name.replace("_", " ").replace("-", " ").split()
+    return " ".join(words).capitalize() if words else name
+
+
+def _signed(value: float) -> str:
+    text = format_number(value)
+    return f"+{text}" if value > 0 else text
+
+
+def _milliseconds(value: float) -> str:
+    decimals = 2 if value < 10 else 1 if value < 100 else 0
+    return f"{value:.{decimals}f} ms"
+
+
+def _percent(fraction: float) -> str:
+    return f"{fraction * 100:.0f}%"
+
+
+def _change(
+    value: float | None, reference: float | None, direction: str | None
+) -> tuple[str, str, str]:
+    """Return (signed change, signed percent change, tone) of a value against a reference.
+
+    The change keeps its real sign. Tone alone says whether that direction is an
+    improvement, so a lower latency reads as a green negative number.
+    """
+    if (
+        value is None
+        or reference is None
+        or not (math.isfinite(value) and math.isfinite(reference))
+    ):
         return "", "", "neutral"
-    gain = (reference - value) if direction == "minimize" else (value - reference)
-    if abs(gain) < 1e-12:
-        return "base", "base", "neutral"
-    tone = "good" if gain > 0 else "danger"
-    sign = "+" if gain > 0 else ""
+    scale = max(abs(value), abs(reference)) or 1.0
+    step = value / scale - reference / scale
+    if abs(step) < 1e-12:
+        return "0", "", "neutral"
+    tone = (
+        "neutral"
+        if direction not in ("minimize", "maximize")
+        else "good"
+        if (step < 0) == (direction == "minimize")
+        else "danger"
+    )
+    amount = step * scale
+    amount_text = ""
+    if math.isfinite(amount):
+        if 1e-4 <= scale < 1e6:
+            # Same decimal places as the scores being compared: 4.909 - 4.844 reads +0.065.
+            decimals = max(0, 3 - math.floor(math.log10(scale)))
+            amount_text = f"{amount:+.{decimals}f}"
+            if "." in amount_text:
+                amount_text = amount_text.rstrip("0").rstrip(".")
+            if amount_text in ("+0", "-0"):
+                amount_text = _signed(amount)
+        else:
+            amount_text = _signed(amount)
+    percent_text = ""
     if abs(reference) > 1e-12:
-        pct = (gain / abs(reference)) * 100.0
-        if math.isfinite(pct) and abs(pct) < 10000:
-            pct_str = f"{sign}{pct:.1f}%"
-            return pct_str, f"{sign}{gain:.4g} ({pct_str})", tone
-    return f"{sign}{gain:.4g}", f"{sign}{gain:.4g}", tone
+        percent = step * (scale / abs(reference)) * 100.0
+        if math.isfinite(percent) and abs(percent) < 10000:
+            percent_text = f"{percent:+.1f}%"
+    return amount_text, percent_text, tone
 
 
-def _render_diff_html(diff_text: str, *, max_lines: int | None = None) -> str:
+def _render_diff_html(diff_text: str, *, max_lines: int | None = None, note: str = "") -> str:
     if not diff_text.strip():
-        return "<span class=wb-diff-line>No unified diff captured for this candidate.</span>"
+        return (
+            "<span class='wb-diff-line diff-note'>"
+            f"{_e(note or 'No unified diff captured for this candidate.')}</span>"
+        )
     lines = diff_text.splitlines()
     truncated = max_lines is not None and len(lines) > max_lines
     shown = lines[:max_lines] if max_lines is not None else lines
@@ -388,9 +636,11 @@ def _render_diff_html(diff_text: str, *, max_lines: int | None = None) -> str:
         rendered.append(f"<span class='{cls}'>{_e(line)}</span>")
     if truncated:
         rendered.append(
-            f"<span class='wb-diff-line diff-hunk'>… {len(lines) - len(shown)} more lines "
-            "(click Inspect full diff to read all)</span>"
+            f"<span class='wb-diff-line diff-note'>… {len(lines) - len(shown)} more lines "
+            "in the candidate drawer</span>"
         )
+    elif note:
+        rendered.append(f"<span class='wb-diff-line diff-note'>{_e(note)}</span>")
     return "".join(rendered)
 
 
@@ -483,18 +733,52 @@ def _leaders(
     )
 
 
-def _lineage(
-    research: JsonObject,
-    metric: MetricDefinition,
-    run_index: int,
-    values: dict[str, float],
-    selected: set[str],
-    claim: str,
-    *,
-    first_seq: dict[str, int] | None = None,
-    detail_map: dict[str, dict[str, str]] | None = None,
-) -> tuple[str, str]:
-    """Return (lineage_panel_html, lineage_audit_html)."""
+def _operator_inks(names: Iterable[str]) -> dict[str, str]:
+    """Map each operator to one Overprint spot ink, the same in every view of a report.
+
+    Built-in operators keep a fixed ink. Any other name prefers the ink its hash
+    picks and falls through to the next free one; beyond five operators inks repeat.
+    """
+    inks: dict[str, str] = {}
+    for name in sorted(set(names)):
+        preferred = _KNOWN_INKS.get(name)
+        start = (
+            _INKS.index(preferred)
+            if preferred is not None
+            else hashlib.sha256(name.encode("utf-8")).digest()[0] % len(_INKS)
+        )
+        taken = set(inks.values())
+        inks[name] = next(
+            (
+                _INKS[(start + step) % len(_INKS)]
+                for step in range(len(_INKS))
+                if _INKS[(start + step) % len(_INKS)] not in taken
+            ),
+            _INKS[start],
+        )
+    return inks
+
+
+def _ink_square(ink: str, title: str = "") -> str:
+    label = f" title='{_e(title)}'" if title else ""
+    return f"<i class=wb-ink data-ink={ink}{label}></i>"
+
+
+@dataclass
+class _Graph:
+    """Captured parent relationships only; nothing here is inferred from scores."""
+
+    rows: list[JsonObject]
+    scope: str
+    by_id: dict[str, JsonObject]
+    known: list[tuple[str, str]]
+    missing: list[tuple[str, str]]
+    depth: dict[str, int]
+    cyclic: bool
+    primary: dict[str, str]
+
+
+def _build_graph(research: JsonObject) -> _Graph:
     rows, scope = _page(research, "candidates")
     by_id: dict[str, JsonObject] = {}
     for row in rows:
@@ -514,9 +798,6 @@ def _lineage(
     )
     missing = [(parent, child) for parent, child in edges if parent not in by_id]
     known = [(parent, child) for parent, child in edges if parent in by_id]
-    highlighted = set(selected)
-    for _ in rows:
-        highlighted.update(parent for parent, child in known if child in highlighted)
     depth: dict[str, int] = {}
     pending = set(by_id)
     for _ in rows:
@@ -532,311 +813,248 @@ def _lineage(
                 (depth[parent] + 1 for parent, child in known if child == identifier), default=0
             )
             pending.remove(identifier)
-    if pending:
-        highlighted.clear()
-        claim = "Cyclic captured lineage; selection path unavailable"
-        depth.update(dict.fromkeys(pending, 0))
-    if not pending and rows:
-        seq_map = first_seq or {}
-        ordered_rows = [
-            row
-            for _, row in sorted(
-                enumerate(rows),
-                key=lambda item: (
-                    depth.get(item[1]["id"], 0),
-                    seq_map.get(item[1]["id"], 10**12),
-                    item[0],
-                ),
-            )
-        ]
-    else:
-        ordered_rows = list(rows)
-    has_unscored = any(row["id"] not in values for row in ordered_rows)
-    scale = max((abs(value) for value in values.values()), default=1.0) or 1.0
-    normalized = [value / scale for value in values.values()]
-    low, high = min(normalized, default=0.0), max(normalized, default=1.0)
-    span = high - low or 0.1
-    low, high, y_ticks = nice_axis_bounds(
-        low - span * 0.12, high + span * 0.12, scale, target_ticks=5
+    cyclic = bool(pending)
+    depth.update(dict.fromkeys(pending, 0))
+    # A candidate's layout parent is its deepest captured parent, so a tree edge
+    # always spans exactly one generation; other parents are drawn as cross links.
+    primary: dict[str, str] = {}
+    if not cyclic:
+        for row in rows:
+            captured = [p for p in dict.fromkeys(row.get("parent_ids", [])) if p in by_id]
+            if captured:
+                primary[row["id"]] = max(captured, key=lambda parent: depth[parent])
+    return _Graph(rows, scope, by_id, known, missing, depth, cyclic, primary)
+
+
+@dataclass
+class _Cand:
+    cid: str
+    short: str
+    score: float | None = None
+    rank: int | None = None
+    operator: str = ""
+    ink: str = "none"
+    state: str = ""
+    status: str = "ok"
+    selected: bool = False
+    gen: int = 0
+    primary: str | None = None
+    parents: list[str] = field(default_factory=list)
+    has_parents: bool = False
+    summary: str = ""
+    failing: list[str] = field(default_factory=list)
+    cases: list[tuple[str, bool]] = field(default_factory=list)
+    median_ms: float | None = None
+    pass_rate: float | None = None
+    extra: dict[str, float] = field(default_factory=dict)
+    exec_seconds: float | None = None
+    trial_no: int | None = None
+    hours: float | None = None
+    diff: str = ""
+    diff_omitted: int = 0
+    params: str = ""
+
+    @property
+    def score_text(self) -> str:
+        return format_number(self.score) if self.score is not None else ""
+
+    @property
+    def tests(self) -> tuple[int, int] | None:
+        if not self.cases:
+            return None
+        return sum(1 for _, passed in self.cases if passed), len(self.cases)
+
+
+def _tests_strip(cand: _Cand) -> str:
+    """Filled squares for passed cases, hollow for failed, in the evaluator's order."""
+    counts = cand.tests
+    if counts is None:
+        if cand.pass_rate is None:
+            return ""
+        return (
+            "<span class=wb-tests><span class=wb-tests-count>"
+            f"{_percent(cand.pass_rate)}</span></span>"
+        )
+    passed, total = counts
+    failing = [name for name, ok in cand.cases if not ok]
+    label = f"{passed}/{total} tests passed" + (
+        "; failing: " + ", ".join(failing[:8]) if failing else ""
     )
-    positions: dict[str, tuple[float, float]] = {}
-    for index, row in enumerate(ordered_rows):
-        identifier = row["id"]
-        x = 64 + index * 626 / max(1, len(ordered_rows) - 1)
-        value = values.get(identifier)
-        if value is None:
-            y = 586.0
+    squares = "".join(f"<i data-pass={'true' if ok else 'false'}></i>" for _, ok in cand.cases[:24])
+    more = f"<span class=wb-tests-count>+{total - 24}</span>" if total > 24 else ""
+    return (
+        f"<span class=wb-tests role=img aria-label='{_e(label)}' title='{_e(label)}'>"
+        f"{squares}{more}<span class=wb-tests-count>{passed}/{total}</span></span>"
+    )
+
+
+def _metric_rows(
+    cand: _Cand,
+    reference: _Cand | None,
+    kind: str,
+    metric: MetricDefinition,
+    unit: str,
+) -> list[dict[str, Any]]:
+    """Humanized metric rows with a signed change against the candidate's reference."""
+    rows: list[dict[str, Any]] = []
+
+    def add(
+        key: str,
+        label: str,
+        value: float | None,
+        text: str,
+        direction: str | None,
+        other: float | None,
+        style: str = "",
+    ) -> None:
+        if value is None or not math.isfinite(value):
+            return
+        amount, percent, tone = _change(value, other, direction)
+        if not amount and not percent:
+            delta = ""
+        elif amount == "0":
+            delta = f"no change vs {kind}"
+        elif style == "pct" and other is not None:
+            delta = f"{(value - other) * 100:+.1f} pts vs {kind}"
+        elif key == metric.name:
+            delta = f"{amount or percent} vs {kind}"
         else:
-            fraction = (value / scale - low) / (high - low)
-            y = 42 + (fraction if metric.direction == "minimize" else 1 - fraction) * 478
-        positions[identifier] = (x, y)
-    svg = Element(
-        "svg",
-        {
-            "xmlns": "http://www.w3.org/2000/svg",
-            "viewBox": "0 0 740 640" if has_unscored else "0 0 740 590",
-            "role": "img",
-            "aria-label": "Captured candidate parent relationships positioned by observed score",
-            "data-cyclic": str(bool(pending)).lower(),
-        },
-    )
-    marker = SubElement(
-        SubElement(svg, "defs"),
-        "marker",
-        {
-            "id": f"parent-arrow-{run_index}",
-            "viewBox": "0 0 10 10",
-            "refX": "14",
-            "refY": "5",
-            "markerWidth": "5",
-            "markerHeight": "5",
-            "orient": "auto",
-        },
-    )
-    SubElement(marker, "path", {"d": "M 0 0 L 10 5 L 0 10 z", "fill": "context-stroke"})
-    for norm_val in y_ticks:
-        fraction = (norm_val - low) / (high - low)
-        y = 42 + (fraction if metric.direction == "minimize" else 1 - fraction) * 478
-        tick_val = norm_val * scale
-        SubElement(
-            svg,
-            "line",
-            {
-                "x1": "60",
-                "x2": "702",
-                "y1": str(y),
-                "y2": str(y),
-                "stroke": "#f0f1ee",
-                "stroke-dasharray": "2 5",
-            },
-        )
-        SubElement(
-            svg,
-            "text",
-            {
-                "x": "49",
-                "y": str(y + 4),
-                "text-anchor": "end",
-                "font-size": "10",
-                "fill": "#909799",
-            },
-        ).text = f"{tick_val:.4g}" if math.isfinite(tick_val) else ""
-    for tick in range(min(len(ordered_rows), 8)):
-        index = round(tick * max(0, len(ordered_rows) - 1) / max(1, min(len(ordered_rows), 8) - 1))
-        x = 64 + index * 626 / max(1, len(ordered_rows) - 1)
-        SubElement(
-            svg,
-            "text",
-            {
-                "x": str(x),
-                "y": "550",
-                "text-anchor": "middle",
-                "font-size": "10",
-                "fill": "#909799",
-            },
-        ).text = str(index + 1)
-    SubElement(
-        svg,
-        "text",
-        {"x": "375", "y": "572", "text-anchor": "middle", "font-size": "10", "fill": "#909799"},
-    ).text = "Experiment · captured candidate order"
-    unit_clean = _fmt_unit(metric.unit)
-    SubElement(
-        svg,
-        "text",
-        {
-            "x": "14",
-            "y": "285",
-            "transform": "rotate(-90 14 285)",
-            "text-anchor": "middle",
-            "font-size": "10",
-            "fill": "#909799",
-        },
-    ).text = f"{metric.name} [{unit_clean}]" if unit_clean else metric.name
-    if has_unscored:
-        SubElement(
-            svg, "text", {"x": "64", "y": "613", "font-size": "10", "fill": "#909799"}
-        ).text = "Unscored / failed · no score inferred"
-    latest_generation = max(depth.values(), default=0)
-    for parent, child in known:
-        age = latest_generation - depth[child] if not pending else 0
-        opacity = max(0.08, 0.5 * 0.8**age)
-        x1, y1 = positions[parent]
-        x2, y2 = positions[child]
-        active = parent in highlighted and child in highlighted
-        edge = SubElement(
-            svg,
-            "path",
-            {
-                "d": f"M {x1:.2f} {y1:.2f} L {x2:.2f} {y2:.2f}",
-                "fill": "none",
-                "stroke": "#168273" if active else "#bbc1bd",
-                "stroke-width": "2" if active else "1",
-                "stroke-opacity": "0.95" if active else f"{opacity:.4f}",
-                "data-parent": parent,
-                "data-child": child,
-                "data-generation-age": str(age),
-                "data-opacity": f"{opacity:.4f}",
-                "data-highlighted": str(active).lower(),
-                "marker-end": f"url(#parent-arrow-{run_index})",
-                "stroke-dasharray": "3 4"
-                if parent not in values or child not in values
-                else "none",
-            },
-        )
-        SubElement(edge, "title").text = (
-            f"Parent {parent} → child {child}; captured generation age {age}; "
-            f"muted opacity {opacity:.4f}; highlighted opacity 0.95"
-            if not pending
-            else f"Parent {parent} → child {child}; cyclic lineage; age unavailable"
-        )
-    for row in ordered_rows:
-        identifier = row["id"]
-        x, y = positions[identifier]
-        value = values.get(identifier)
-        unit_suffix = f" {unit_clean}" if unit_clean else ""
-        description = f"{identifier} · {row.get('state', 'recorded')} · " + (
-            f"{metric.name}={value:.6g}{unit_suffix}" if value is not None else "unscored"
-        )
-        detail = (detail_map or {}).get(identifier, {})
-        node_attrs = {
-            "class": "chart-node",
-            "data-candidate": identifier,
-            "data-open-drawer": "1",
-            "aria-label": description,
-            "role": "button",
-            "tabindex": "0",
+            delta = f"{percent or amount} vs {kind}"
+        row: dict[str, Any] = {
+            "k": key,
+            "label": label,
+            "v": value,
+            "text": text,
+            "dir": {"maximize": "max", "minimize": "min"}.get(direction or "", ""),
+            "delta": delta,
+            "tone": tone,
         }
-        for key, attr in (
-            ("title", "data-detail-title"),
-            ("meta", "data-detail-meta"),
-            ("summary", "data-detail-summary"),
-            ("metrics_json", "data-detail-metrics-json"),
-            ("failing", "data-detail-failing"),
-            ("params", "data-detail-params"),
-            ("diff", "data-detail-diff"),
-        ):
-            if detail.get(key):
-                node_attrs[attr] = detail[key]
-        node = SubElement(svg, "g", node_attrs)
-        SubElement(node, "title").text = description
-        SubElement(
-            node,
-            "circle",
-            {
-                "cx": str(x),
-                "cy": str(y),
-                "r": "5.5" if identifier in highlighted else "3.5",
-                "fill": "#348a92" if identifier in highlighted else "#b9c4c3",
-                "fill-opacity": "1" if identifier in highlighted else "0.4",
-                "stroke": "#fafaf8",
-                "stroke-width": "1.2",
-            },
-        )
-    omitted = sum(row.get("parent_ids_complete") is False for row in rows)
-    missing_list = "".join(
-        f"<li><code>{_e(parent)}</code> → <code>{_e(child)}</code></li>"
-        for parent, child in missing
+        if style:
+            row["fmt"] = style
+        rows.append(row)
+
+    suffix = f" {unit}" if unit else ""
+    add(
+        metric.name,
+        _humanize(metric.name),
+        cand.score,
+        f"{cand.score_text}{suffix}",
+        metric.direction,
+        reference.score if reference else None,
     )
-    audit_block = (
-        f"<p class=wb-panel-sub>{_e(scope)}. All {len(rows)} captured candidates shown; "
-        f"{len(known)} captured parent edges, {len(missing)} missing-parent references; "
-        f"{omitted} truncated parent lists.</p>"
-        "<p class=wb-panel-sub>Arrows: explicit parent → child only. Older generations fade; "
-        "highlighted ancestry stays visible.</p>"
-        + (
-            "<details class=op-details><summary>Missing parents (not invented)</summary>"
-            f"<ul>{missing_list}</ul></details>"
-            if missing
-            else ""
+    if cand.median_ms is not None:
+        add(
+            "median_ms",
+            "Median latency",
+            cand.median_ms,
+            _milliseconds(cand.median_ms),
+            "minimize",
+            reference.median_ms if reference else None,
         )
-    )
-    panel_html = (
-        "<div class=wb-panel><div class=wb-panel-head>"
-        f"<h2 class=wb-panel-title>Lineage &amp; evolution</h2>"
-        f"<span class=wb-panel-sub data-lineage-claim>{_e(claim)}</span></div>"
-        + (
-            "<div class='wb-lineage-box lineage'>" + tostring(svg, encoding="unicode") + "</div>"
-            if rows
-            else (
-                "<div class=wb-panel-body>"
-                "<p class=wb-empty>No captured candidate lineage.</p></div>"
-            )
+    if cand.pass_rate is not None:
+        counts = cand.tests
+        text = _percent(cand.pass_rate) + (f" ({counts[0]}/{counts[1]})" if counts else "")
+        add(
+            "pass_rate",
+            "Pass rate",
+            cand.pass_rate,
+            text,
+            "maximize",
+            reference.pass_rate if reference else None,
+            "pct",
         )
-        + f"<div class=wb-chart-foot><span>{len(rows)} candidates · {len(known)} parent edges · "
-        "click any node to trace ancestry and inspect diff</span>"
-        "<button type=button class=op-button data-tone=quiet data-open-audit>Provenance</button>"
-        "</div></div>"
-    )
-    return panel_html, audit_block
+    for key, value in cand.extra.items():
+        base, _, tail = key.rpartition("_")
+        unit_tail = {"ms": " ms", "s": " s", "seconds": " s"}.get(tail, "") if base else ""
+        add(
+            key,
+            _humanize(base if unit_tail else key),
+            value,
+            f"{format_number(value)}{unit_tail}",
+            None,
+            reference.extra.get(key) if reference else None,
+        )
+    return rows
+
+
+def _reference(
+    cand: _Cand, cands: dict[str, _Cand], reference_cid: str | None, reference_kind: str
+) -> tuple[_Cand | None, str]:
+    """A candidate is compared with its layout parent, else with the baseline or first receipt."""
+    parent = cands.get(cand.primary) if cand.primary else None
+    if parent is not None and parent.score is not None:
+        return parent, "parent"
+    base = cands.get(reference_cid) if reference_cid else None
+    if base is not None and base is not cand and base.score is not None:
+        return base, reference_kind
+    return None, reference_kind
+
+
+def _track_at(value: float, scale: float, low: float, span: float) -> float:
+    """Percent along a zero-based score track; values are normalized first to avoid overflow."""
+    return max(0.0, min(100.0, (value / scale - low) / span * 100.0))
 
 
 def _xml_lines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _page_title(kicker: str, title: str, meta: str) -> str:
+    return (
+        "<div class=wb-page-title><div>"
+        f"<div class=op-meta>{kicker}</div><h1>{_e(title)}</h1></div>"
+        f"<div class='op-meta wb-page-meta'>{_e(meta)}</div></div>"
+    )
+
+
 def _hill_climb_panel(
     run: PlotRun,
     metric: MetricDefinition,
     *,
-    obs_details: dict[str, dict[str, str]] | None = None,
+    cands: dict[str, _Cand],
+    inks: dict[str, str],
     crop_idle_tail: bool = False,
 ) -> tuple[str, str]:
-    """Return (hill_climb_panel_html, hill_climb_audit_html)."""
-    svg = Element(
-        "svg",
-        {
-            "viewBox": "0 0 740 420",
-            "role": "img",
-            "aria-label": "Trial scores and best observed over elapsed time",
-            "xmlns": "http://www.w3.org/2000/svg",
-        },
-    )
-    group = SubElement(svg, "g", {"fill": "#627280"})
-    _draw_time_chart(
-        group, [run], metric, bounds=(82.0, 718.0, 18.0, 352.0), crop_idle_tail=crop_idle_tail
-    )
-    for dot in svg.iter("circle"):
+    """Return (progress panel, provenance text). The plot is the native Overprint layout."""
+    plot = build_time_plot(run, metric, crop_idle_tail=crop_idle_tail)
+    for dot in plot.svg.iter("g"):
+        eval_id = dot.attrib.get("data-evaluation")
+        if eval_id is None:
+            continue
         label = dot.findtext("title") or "Observation"
-        eval_id = dot.attrib["data-evaluation"]
+        point = next(p for p in run.points if p.evaluation_id == eval_id)
+        cand = cands.get(point.candidate_id)
         dot.set("data-observation", eval_id)
-        dot.set("data-open-drawer", "1")
+        dot.set("data-detail-candidate", point.candidate_id)
+        dot.set("data-ink", cand.ink if cand else "none")
         dot.set("tabindex", "0")
         dot.set("role", "button")
         dot.set("aria-label", _xml_lines(label))
-        detail = (obs_details or {}).get(eval_id, {})
-        for key, attr in (
-            ("candidate", "data-detail-candidate"),
-            ("title", "data-detail-title"),
-            ("meta", "data-detail-meta"),
-            ("summary", "data-detail-summary"),
-            ("metrics_json", "data-detail-metrics-json"),
-            ("failing", "data-detail-failing"),
-            ("params", "data-detail-params"),
-            ("diff", "data-detail-diff"),
-        ):
-            if detail.get(key):
-                dot.set(attr, _xml_lines(detail[key]))
-    chart = _xml_lines(tostring(svg, encoding="unicode"))
-    status = "complete" if run.history_complete else "INCOMPLETE"
+    chart = _xml_lines(tostring(plot.svg, encoding="unicode"))
     unit_clean = _fmt_unit(metric.unit)
     unit_suffix = f" {unit_clean}" if unit_clean else ""
+    status = "complete" if run.history_complete else "INCOMPLETE"
     baseline = (
         f"Original baseline: {run.baseline.value:.6g}{unit_suffix} (dashed)."
         if run.baseline
         else "Original baseline unavailable for this cohort/time window."
     )
+    if not run.selections:
+        selection_note = ""
+    elif plot.selection_drawn:
+        selection_note = (
+            "<p class=wb-panel-sub>Dotted line: recorded selection score "
+            "at each selection event.</p>"
+        )
+    else:
+        selection_note = (
+            "<p class=wb-panel-sub>Every recorded selection scored the best observed value "
+            "at its selection time, so no separate selection trace is drawn.</p>"
+        )
     audit_html = (
         "<p class=wb-panel-sub>Dots: chronological evaluation receipts. Steps: running best "
         "observed for this campaign only, not a confirmed winner or parent relationship.</p>"
-        + (
-            (
-                "<p class=wb-panel-sub>Dotted line: recorded selection score "
-                "at each selection event.</p>"
-            )
-            if run.selections
-            else ""
-        )
+        + selection_note
         + "<p class=wb-panel-sub>Last best held to capture time; "
         "idle tail is not a new observation.</p>"
         f"<p class=wb-panel-sub>{_e(baseline)}</p>"
@@ -847,181 +1065,519 @@ def _hill_climb_panel(
         f"captured {_e(run.captured_at)}; revision {run.revision}; "
         f"event {run.evidence_through}.</p>"
     )
+    key = ["<span data-key=best>Best observed</span>"]
+    if plot.baseline:
+        key.append("<span data-key=baseline>Baseline</span>")
+    if plot.selection_drawn:
+        key.append("<span data-key=selection>Recorded selection</span>")
+    plotted_operators = sorted(
+        {
+            cands[point.candidate_id].operator
+            for point in run.points
+            if point.candidate_id in cands and cands[point.candidate_id].operator
+        }
+    )
+    key.extend(
+        f"<span>{_ink_square(inks.get(name, 'none'))}{_e(name)}</span>"
+        for name in plotted_operators
+    )
+    labels = ""
+    if plot.best is not None:
+        best_value, best_at = plot.best
+        place = "below" if best_at < 9 else "above"
+        labels += (
+            f"<span class=wb-plot-label data-label=best data-place={place} "
+            f"style='top:{best_at:.2f}%'>best {format_number(best_value)}</span>"
+        )
+        if plot.baseline is not None and abs(plot.baseline[1] - best_at) > 1e-6:
+            base_value, base_at = plot.baseline
+            # Keep the two direct labels apart when the lines run close together.
+            base_place = "below" if 0 <= base_at - best_at < 14 or base_at < 9 else "above"
+            if place == "below" and 0 <= best_at - base_at < 14:
+                base_place = "above"
+            labels += (
+                f"<span class=wb-plot-label data-label=baseline data-place={base_place} "
+                f"style='top:{base_at:.2f}%'>baseline {format_number(base_value)}</span>"
+            )
+    width = max((len(label) for label, _ in plot.y_ticks), default=1)
+    y_ticks = "".join(
+        f"<span style='top:{at:.2f}%'>{_e(label)}</span>" for label, at in plot.y_ticks
+    )
+    x_ticks = "".join(
+        f"<span style='left:{at:.2f}%'"
+        + (" data-edge=end" if at > 96 else " data-edge=start" if at < 4 else "")
+        + f">{_e(label)}</span>"
+        for label, at in plot.x_ticks
+    )
     metric_hdr = (
         f"{metric.name} [{unit_clean}] · {metric.direction}"
         if unit_clean
         else f"{metric.name} · {metric.direction}"
     )
+    body = (
+        "<div class='op-plot wb-plot'>"
+        f"<div class='op-scale wb-scale' aria-hidden=true style='min-width:{width}ch'>"
+        f"{y_ticks}</div>"
+        f"<div class='op-graph wb-graph'>{chart}{labels}</div>"
+        "<span></span>"
+        f"<div class='op-ticks wb-xticks' aria-hidden=true>{x_ticks}</div></div>"
+        if plot.plotted
+        else "<p class=wb-empty>No eligible timed observations in the selected cohort</p>"
+    )
     panel_html = (
-        "<div class=wb-panel><div class=wb-panel-head>"
+        "<section class='wb-panel wb-chart-panel'><div class=wb-panel-head>"
         "<h2 class=wb-panel-title>Progress over time</h2>"
-        f"<span class=wb-panel-sub>{_e(metric_hdr)}</span></div>"
-        f"<div class='wb-chart-box score time-plot'>{chart}</div>"
-        f"<div class=wb-chart-foot><span>{run.included}/{run.total} receipts · "
-        "click any dot to inspect diff &amp; metrics</span>"
-        "<button type=button class=op-button data-tone=quiet data-open-audit>Audit</button>"
-        "</div></div>"
+        f"<div class='chart-key wb-chart-key'>{''.join(key)}</div></div>"
+        f"<figure class='op-chart wb-chart score time-plot'>{body}"
+        "<figcaption class=wb-chart-foot>"
+        f"<span>{_e(metric_hdr)} · elapsed {plot.x_caption} since campaign creation</span>"
+        f"<span>{run.included}/{run.total} receipts · select a dot to inspect</span>"
+        "<button type=button class=wb-link data-open-audit>Audit</button>"
+        "</figcaption></figure></section>"
     )
     return panel_html, audit_html
 
 
-def _render_brain_view(brain: JsonObject) -> str:
+def _lineage_rows(
+    graph: _Graph, highlighted: set[str], first_seq: dict[str, int]
+) -> dict[str, int]:
+    """Assign rows so each generation column stays compact and no tree edge crosses another.
+
+    A parent shares the row of its first child; highlighted candidates sort first,
+    so the traced ancestry runs along the top as a straight spine. Every further
+    child subtree drops just far enough to clear what is already placed in the
+    generations they share, so a long chain with short side branches needs two
+    rows, not one row per leaf.
+    """
+    index_of = {row["id"]: index for index, row in enumerate(graph.rows)}
+
+    def order(cid: str) -> tuple[bool, int, int]:
+        return cid not in highlighted, first_seq.get(cid, 10**12), index_of[cid]
+
+    children: dict[str, list[str]] = {}
+    for cid in sorted(graph.by_id, key=order):
+        parent = graph.primary.get(cid)
+        if parent is not None:
+            children.setdefault(parent, []).append(cid)
+
+    def merge(
+        rows: dict[str, int],
+        top: _Contour,
+        bottom: _Contour,
+        block: tuple[dict[str, int], _Contour, _Contour],
+        *,
+        first: bool,
+    ) -> None:
+        block_rows, block_top, block_bottom = block
+        shift = 0
+        if not first:
+            shift = max(
+                [1] + [bottom[gen] - block_top[gen] + 1 for gen in block_top if gen in bottom]
+            )
+        for cid, row in block_rows.items():
+            rows[cid] = row + shift
+        for gen, row in block_top.items():
+            top[gen] = min(top.get(gen, row + shift), row + shift)
+        for gen, row in block_bottom.items():
+            bottom[gen] = max(bottom.get(gen, row + shift), row + shift)
+
+    def place(cid: str) -> tuple[dict[str, int], _Contour, _Contour]:
+        gen = graph.depth[cid]
+        rows, top, bottom = {cid: 0}, {gen: 0}, {gen: 0}
+        for position, kid in enumerate(children.get(cid, [])):
+            merge(rows, top, bottom, place(kid), first=position == 0)
+        return rows, top, bottom
+
+    row_of: dict[str, int] = {}
+    forest_top: _Contour = {}
+    forest_bottom: _Contour = {}
+    roots = sorted((cid for cid in graph.by_id if cid not in graph.primary), key=order)
+    for position, root in enumerate(roots):
+        merge(row_of, forest_top, forest_bottom, place(root), first=position == 0)
+    return row_of
+
+
+def _rail_step(cand: _Cand, step: dict[str, str]) -> str:
+    return (
+        "<li class=wb-rail-step><button type=button class=wb-rail-btn "
+        f"data-select-candidate='{_e(cand.cid)}'>{_ink_square(cand.ink)}"
+        f"<span class=wb-rail-id>{_e(cand.short)}</span>"
+        f"<strong class=number>{_e(cand.score_text or 'unscored')}</strong>"
+        f"<span class=wb-rail-meta>{_e(cand.operator or 'no operator')} · gen {cand.gen}</span>"
+        f"<span class=wb-delta data-tone={step['tone']}>{_e(step['text'])}</span>"
+        "</button></li>"
+    )
+
+
+def _lineage(
+    graph: _Graph,
+    cands: dict[str, _Cand],
+    steps: dict[str, dict[str, str]],
+    descriptions: dict[str, str],
+    selected: set[str],
+    claim: str,
+    focus: str,
+    *,
+    first_seq: dict[str, int],
+    inks: dict[str, str],
+) -> tuple[str, str]:
+    """Return (lineage body, provenance text): generations on X, branches on Y."""
+    rows, known = graph.rows, graph.known
+    highlighted = set(selected)
+    for _ in rows:
+        highlighted.update(parent for parent, child in known if child in highlighted)
+    if graph.cyclic:
+        highlighted.clear()
+        claim = "Cyclic captured lineage; selection path unavailable"
+        focus = ""
+    row_of = _lineage_rows(graph, highlighted, first_seq)
+    generations = max(graph.depth.values(), default=0) + 1
+    lanes = max(row_of.values(), default=0) + 1
+    height = _PLANE_TOP + lanes * _ROW_PITCH
+
+    def left(cid: str) -> float:
+        return graph.depth[cid] * _COLUMN_UNITS
+
+    def middle(cid: str) -> float:
+        return _PLANE_TOP + row_of[cid] * _ROW_PITCH + _NODE_HEIGHT / 2
+
+    svg = Element(
+        "svg",
+        {
+            "xmlns": "http://www.w3.org/2000/svg",
+            "class": "wb-net-edges",
+            "viewBox": f"0 0 {generations * _COLUMN_UNITS:g} {height}",
+            "preserveAspectRatio": "none",
+            "aria-hidden": "true",
+            "data-cyclic": str(graph.cyclic).lower(),
+        },
+    )
+    gap = (_COLUMN_UNITS - _NODE_UNITS) / 2
+    latest_generation = generations - 1
+    drawn = []
+    for parent, child in known:
+        age = latest_generation - graph.depth[child] if not graph.cyclic else 0
+        opacity = max(0.45, 0.9 * 0.85**age)
+        x1, y1 = left(parent) + _NODE_UNITS, middle(parent)
+        x2, y2 = left(child), middle(child)
+        if graph.primary.get(child) == parent or x2 - x1 <= _COLUMN_UNITS:
+            # One generation apart: a single elbow through the gap between columns.
+            turn = x2 - gap if x2 > x1 else x1 + gap
+            path = f"M {x1:.2f} {y1:.2f} H {turn:.2f} V {y2:.2f} H {x2:.2f}"
+        else:
+            # A cross link over several generations runs between rows, never through a chip.
+            lane = y2 - _ROW_PITCH / 2
+            path = (
+                f"M {x1:.2f} {y1:.2f} H {x1 + gap:.2f} V {lane:.2f} "
+                f"H {x2 - gap:.2f} V {y2:.2f} H {x2:.2f}"
+            )
+        active = parent in highlighted and child in highlighted
+        attributes = {
+            "d": path,
+            "fill": "none",
+            "stroke": "#168273" if active else "#bbc1bd",
+            "stroke-width": "2.5" if active else "1",
+            "stroke-opacity": "0.95" if active else f"{opacity:.4f}",
+            "vector-effect": "non-scaling-stroke",
+            "data-parent": parent,
+            "data-child": child,
+            "data-generation-age": str(age),
+            "data-opacity": f"{opacity:.4f}",
+            "data-highlighted": str(active).lower(),
+        }
+        scored = cands[parent].score is not None and cands[child].score is not None
+        if not scored:
+            attributes["stroke-dasharray"] = "3 4"
+        title = (
+            f"Parent {parent} → child {child}; captured generation age {age}; "
+            f"muted opacity {opacity:.4f}; highlighted opacity 0.95"
+            if not graph.cyclic
+            else f"Parent {parent} → child {child}; cyclic lineage; age unavailable"
+        )
+        drawn.append((active, attributes, title))
+    # Paint the traced ancestry last so it stays on top of muted branches.
+    for _, attributes, title in sorted(drawn, key=lambda item: item[0]):
+        SubElement(SubElement(svg, "path", attributes), "title").text = title
+    nodes = []
+    for cid in sorted(graph.by_id, key=lambda item: (graph.depth[item], row_of[item])):
+        cand = cands[cid]
+        top = _PLANE_TOP + row_of[cid] * _ROW_PITCH
+        step = steps[cid]
+        detail = cand.score_text or "unscored"
+        if cand.score is not None and step["tone"] != "neutral":
+            detail += f" · {step['text'].split(' ', 1)[0]}"
+        nodes.append(
+            "<button type=button class='op-node chart-node' "
+            f"data-candidate='{_e(cid)}' data-open-drawer=1 data-gen={graph.depth[cid]} "
+            f"data-on-path={'true' if cid in highlighted else 'false'} "
+            f"data-unscored={'true' if cand.score is None else 'false'} "
+            f"aria-pressed={'true' if cid == focus else 'false'} "
+            f"aria-label='{_e(descriptions[cid])}' title='{_e(descriptions[cid])}' "
+            f"style='left:calc(100% * {graph.depth[cid]} / {generations});top:{top}px;"
+            f"width:calc({_NODE_UNITS / _COLUMN_UNITS * 100:g}% / {generations})'>"
+            f"<span class=wb-ink data-ink={cand.ink}></span>"
+            f"<b>{_e(cand.short)}</b><small>{_e(detail)}</small></button>"
+        )
+    labels = "".join(
+        f"<span class='op-meta wb-gen-label' "
+        f"style='left:calc(100% * {generation} / {generations})'>"
+        f"Gen {generation}{' · root' if generation == 0 else ''}</span>"
+        for generation in range(generations)
+    )
+    omitted = sum(row.get("parent_ids_complete") is False for row in rows)
+    missing_list = "".join(
+        f"<li><code>{_e(parent)}</code> → <code>{_e(child)}</code></li>"
+        for parent, child in graph.missing
+    )
+    audit_block = (
+        f"<p class=wb-panel-sub>{_e(graph.scope)}. All {len(rows)} captured candidates shown; "
+        f"{len(known)} captured parent edges, {len(graph.missing)} missing-parent references; "
+        f"{omitted} truncated parent lists.</p>"
+        "<p class=wb-panel-sub>Connectors: explicit parent → child only, parent on the left. "
+        "Older generations fade; highlighted ancestry stays visible.</p>"
+        + (
+            "<details class=op-details><summary>Missing parents (not invented)</summary>"
+            f"<ul>{missing_list}</ul></details>"
+            if graph.missing
+            else ""
+        )
+    )
+    chain: list[str] = []
+    cursor: str | None = focus if focus in graph.by_id else None
+    while cursor is not None and cursor not in chain:
+        chain.insert(0, cursor)
+        cursor = graph.primary.get(cursor)
+    rail = "".join(_rail_step(cands[cid], steps[cid]) for cid in chain)
+    operators = sorted({cands[cid].operator for cid in graph.by_id if cands[cid].operator})
+    key = "".join(
+        f"<span>{_ink_square(inks.get(name, 'none'))}{_e(name)}</span>" for name in operators
+    )
+    unscored = sum(1 for cid in graph.by_id if cands[cid].score is None)
+    if unscored:
+        key += "<span data-key=unscored>Unscored / failed · no score inferred</span>"
+    plane = (
+        "<div class='op-network wb-lineage lineage'>"
+        "<div class=op-net-viewport tabindex=0 role=group "
+        "aria-label='Candidate lineage: generations left to right'>"
+        f"<div class='op-net-plane wb-net-plane' style='min-width:{generations * 200}px;"
+        f"max-width:{generations * 340}px;height:{height}px'>"
+        f"{labels}{tostring(svg, encoding='unicode')}{''.join(nodes)}</div></div></div>"
+        if rows
+        else "<p class=wb-empty>No captured candidate lineage.</p>"
+    )
+    body = (
+        "<div class=wb-lineage-grid>"
+        "<section class=wb-panel><div class=wb-panel-head>"
+        "<h2 class=wb-panel-title>Generations</h2>"
+        f"<div class='chart-key wb-chart-key'><span data-key=best>Traced ancestry</span>{key}"
+        "</div></div>"
+        f"{plane}"
+        f"<div class=wb-chart-foot><span>{len(rows)} candidates · {len(known)} parent edges · "
+        f"{generations if rows else 0} generations · select a chip to trace its ancestry</span>"
+        "<button type=button class=wb-link data-open-audit>Provenance</button></div></section>"
+        "<aside class='wb-panel wb-rail' aria-label='Ancestry rail'><div class=wb-panel-head>"
+        "<h2 class=wb-panel-title>Ancestry</h2></div>"
+        f"<p class=wb-panel-sub data-lineage-claim>{_e(claim)}</p>"
+        f"<ol class=wb-rail-list data-rail-list>{rail}</ol>"
+        + (
+            ""
+            if rail
+            else "<p class=wb-panel-sub>Select a candidate chip to list each parent → "
+            "child step and its score change.</p>"
+        )
+        + "</aside></div>"
+    )
+    return body, audit_block
+
+
+_CLIP = re.compile(r"\s*(?:\.\.\.|…)$")
+
+
+def _prose(text: str, links: dict[str, str]) -> str:
+    """Escape memory prose, link candidate IDs, and mark text that was clipped upstream."""
+    clipped = bool(_CLIP.search(text))
+    if clipped:
+        # The stored note ends inside a word; end on the last whole word instead.
+        text = _CLIP.sub("", text)
+        head, _, _ = text.rpartition(" ")
+        text = (head or text).rstrip(" (,;:-")
+    parts = []
+    cursor = 0
+    for match in re.finditer(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,}", text):
+        token = match.group(0).rstrip(".")
+        target = links.get(token)
+        if target is None:
+            continue
+        parts.append(_e(text[cursor : match.start()]))
+        parts.append(
+            f"<button type=button class=wb-cid data-select-candidate='{_e(target)}' "
+            f"title='Open candidate {_e(target)}'>{_e(token)}</button>"
+        )
+        cursor = match.start() + len(token)
+    parts.append(_e(text[cursor:]))
+    if clipped:
+        parts.append(
+            " <span class=wb-clipped title='This note was clipped when the search memory "
+            "was recorded; the report cannot recover the rest.'>… clipped at capture</span>"
+        )
+    return "".join(parts)
+
+
+def _brain_rows(items: Sequence[str], tone: str, links: dict[str, str]) -> str:
+    return "".join(
+        f"<li class=wb-brain-item data-tone={tone}><i class=wb-tone></i>"
+        f"<p>{_prose(item, links)}</p></li>"
+        for item in items
+    )
+
+
+def _brain_sections(
+    pad: JsonObject, groups: Sequence[tuple[str, str, str]], links: dict[str, str]
+) -> str:
+    sections = []
+    for key, heading, tone in groups:
+        items = [item for item in pad.get(key) or [] if isinstance(item, str)]
+        if items:
+            sections.append(
+                f"<h3 class=wb-section-kicker>{heading} "
+                f"<span class=op-meta>{len(items)}</span></h3>"
+                f"<ul class=wb-brain-list>{_brain_rows(items, tone, links)}</ul>"
+            )
+    return "".join(sections)
+
+
+def _render_brain_view(brain: JsonObject, links: dict[str, str], inks: dict[str, str]) -> str:
     if not brain:
         return (
-            "<div class=wb-panel><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>Research brain</h2>"
-            "<span class=wb-panel-sub>No search checkpoints recorded yet</span></div>"
-            "<div class=wb-panel-body><div class=wb-empty>"
+            "<section class=wb-panel><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>No search checkpoints recorded yet</h2></div>"
+            "<p class=wb-empty>"
             "This capture does not contain distilled scratchpad memory, evolved program history, "
             "or adaptive search telemetry yet. Enable scratchpad refresh, program evolution, or "
             "adaptive exploration in your campaign spec to populate this view."
-            "</div></div></div>"
+            "</p></section>"
         )
-    cards: list[str] = []
+    pad = brain.get("scratchpad") if isinstance(brain.get("scratchpad"), dict) else None
+    primary = ""
+    negative = ""
+    if pad:
+        primary = _brain_sections(
+            pad,
+            (
+                ("confirmed_insights", "Confirmed insights", "good"),
+                ("working_hypotheses", "Working hypotheses", "open"),
+                ("next_directions", "Next directions", "next"),
+            ),
+            links,
+        )
+        negative = _brain_sections(
+            pad,
+            (
+                ("pivot_directives", "Roofline &amp; architecture pivots", "open"),
+                ("killed_hypotheses", "Killed hypotheses (do not retry)", "danger"),
+                ("dead_ends", "Confirmed dead ends", "danger"),
+                ("prior_kb_notes", "Cross-run KB findings", "good"),
+            ),
+            links,
+        )
+    side: list[str] = []
 
-    # 1. Evolved program.md card
     prog = brain.get("program") if isinstance(brain.get("program"), dict) else None
     if prog and prog.get("history"):
         history = prog["history"]
         active_ver = prog.get("active_version")
         best_ver = prog.get("best_version")
         best_hr = prog.get("best_hit_rate")
+        # Open on the version the search is actually running, not the newest draft.
+        default_entry = next(
+            (entry for entry in history if entry.get("version", 0) == active_ver), history[-1]
+        )
         ver_btns = []
-        default_entry = history[-1]
         for entry in history:
             ver = entry.get("version", 0)
             hr = entry.get("hit_rate")
-            hr_txt = f"{hr * 100:.0f}% hit" if isinstance(hr, (int, float)) else "unrated"
-            tags = []
+            tags = [_percent(hr) if isinstance(hr, (int, float)) else "unrated"]
             if ver == active_ver:
                 tags.append("active")
             if ver == best_ver:
                 tags.append("best")
-            tag_suffix = f" · {'/'.join(tags)}" if tags else ""
-            is_default = entry is default_entry
             ver_btns.append(
-                f"<button type=button class=op-button data-prog-ver='{ver}' "
-                f"aria-pressed='{'true' if is_default else 'false'}' "
+                f"<button type=button class=op-button data-prog-ver='{_e(ver)}' "
+                f"aria-pressed='{'true' if entry is default_entry else 'false'}' "
                 f"data-prog-rationale='{_e(entry.get('rationale', ''))}' "
                 f"data-prog-content='{_e(entry.get('content', ''))}'>"
-                f"v{ver} ({hr_txt}{tag_suffix})</button>"
+                f"v{_e(ver)} · {' · '.join(tags)}</button>"
             )
-        best_hr_pct = f"{best_hr * 100:.1f}%" if isinstance(best_hr, (int, float)) else "—"
-        cards.append(
-            "<div class=wb-panel data-program-switcher><div class=wb-panel-head>"
+        best_txt = f" at {_percent(best_hr)} hit rate" if isinstance(best_hr, (int, float)) else ""
+        side.append(
+            "<section class=wb-panel data-program-switcher><div class=wb-panel-head>"
             "<h2 class=wb-panel-title>Evolved program.md</h2>"
-            f"<span class=wb-panel-sub>active v{_e(active_ver)} · best v{_e(best_ver)} "
-            f"({best_hr_pct} hit rate)</span></div>"
-            "<div class=wb-panel-body>"
+            f"<span class=wb-panel-sub>active v{_e(active_ver)} · best v{_e(best_ver)}"
+            f"{best_txt}</span></div>"
             f"<div class=wb-prog-versions>{''.join(ver_btns)}</div>"
-            f"<div class=wb-prog-meta data-prog-rationale>"
-            f"{_e(default_entry.get('rationale', ''))}</div>"
+            f"<p class=wb-prog-meta data-prog-rationale>"
+            f"{_e(default_entry.get('rationale', ''))}</p>"
             f"<pre class=op-log data-prog-content>{_e(default_entry.get('content', ''))}</pre>"
-            "</div></div>"
+            "</section>"
+        )
+    if negative:
+        side.append(
+            "<section class=wb-panel><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>Dead ends, kills &amp; pivots</h2>"
+            "<span class=wb-panel-sub>Negative memory &amp; guardrails</span></div>"
+            f"{negative}</section>"
         )
 
-    # 2. Scratchpad card (insights, hypotheses, next directions)
-    pad = brain.get("scratchpad") if isinstance(brain.get("scratchpad"), dict) else None
-    if pad:
-        pad_sections = []
-        for key, heading, tone in (
-            ("confirmed_insights", "Confirmed insights", "good"),
-            ("working_hypotheses", "Working hypotheses", "active"),
-            ("next_directions", "Next directions", "muted"),
-        ):
-            items = pad.get(key) or []
-            if items:
-                li_html = "".join(
-                    f"<li class=wb-brain-item data-tone={tone}>{_e(item)}</li>" for item in items
-                )
-                pad_sections.append(
-                    f"<div class=wb-section-kicker>{heading} ({len(items)})</div>"
-                    f"<ul class=wb-brain-list>{li_html}</ul>"
-                )
-        if pad_sections:
-            cards.append(
-                "<div class=wb-panel><div class=wb-panel-head>"
-                "<h2 class=wb-panel-title>Research scratchpad</h2>"
-                f"<span class=wb-panel-sub>{brain.get('scratchpad_rounds', 0)} refresh rounds · "
-                f"{brain.get('result_count', 0)} observations</span></div>"
-                f"<div class=wb-panel-body>{''.join(pad_sections)}</div></div>"
-            )
-
-        # 3. Dead Ends, Killed Hypotheses & Roofline Pivots card
-        kill_sections = []
-        for key, heading, tone in (
-            ("pivot_directives", "Roofline & architecture pivots", "active"),
-            ("killed_hypotheses", "Killed hypotheses (Do Not Retry)", "danger"),
-            ("dead_ends", "Confirmed dead ends", "danger"),
-            ("prior_kb_notes", "Cross-run KB findings", "good"),
-        ):
-            items = pad.get(key) or []
-            if items:
-                li_html = "".join(
-                    f"<li class=wb-brain-item data-tone={tone}>{_e(item)}</li>" for item in items
-                )
-                kill_sections.append(
-                    f"<div class=wb-section-kicker>{heading} ({len(items)})</div>"
-                    f"<ul class=wb-brain-list>{li_html}</ul>"
-                )
-        if kill_sections:
-            cards.append(
-                "<div class=wb-panel><div class=wb-panel-head>"
-                "<h2 class=wb-panel-title>Dead ends, kills &amp; pivots</h2>"
-                "<span class=wb-panel-sub>Negative memory &amp; guardrails</span></div>"
-                f"<div class=wb-panel-body>{''.join(kill_sections)}</div></div>"
-            )
-
-    # 4. Operators & Adaptive Search card
     ops = brain.get("operators") or []
     adaptive = brain.get("adaptive") if isinstance(brain.get("adaptive"), dict) else None
     if ops or adaptive:
-        tel_parts = []
-        if adaptive:
-            exp = adaptive.get("exploration_rate")
-            stag = adaptive.get("stagnation_count", 0)
-            vel = adaptive.get("velocity")
-            exp_pct = f"{exp * 100:.0f}%" if isinstance(exp, (int, float)) else "—"
-            vel_str = f"{vel:+.4g}" if isinstance(vel, (int, float)) else "—"
-            tel_parts.append(
-                "<div class=wb-kv-grid>"
-                f"<div class=wb-kv><span>Exploration</span><strong>{exp_pct}</strong></div>"
-                f"<div class=wb-kv><span>Stagnation</span><strong>{stag}</strong></div>"
-                f"<div class=wb-kv><span>Velocity</span><strong>{vel_str}</strong></div></div>"
-            )
+        telemetry = []
         if ops:
             op_rows = []
             for op in ops:
-                name = op.get("name", "unknown")
+                name = str(op.get("name", "unknown"))
                 hits = int(op.get("hits", 0))
                 trials = max(1, int(op.get("trials", 1)))
                 pct = round(100.0 * hits / trials)
                 op_rows.append(
-                    f"<div class=wb-op-row><code>{_e(name)}</code>"
-                    f"<div class=op-meter><span style='width:{pct}%'></span></div>"
-                    f"<span class=wb-panel-sub>{hits}/{trials} ({pct}%)</span></div>"
+                    f"<div class=wb-op-row>{_ink_square(inks.get(name, 'none'))}"
+                    f"<span class=wb-op-name>{_e(name)}</span>"
+                    f"<span class=op-track><b style='width:{pct}%'></b></span>"
+                    f"<span class=number>{hits}/{trials}</span>"
+                    f"<strong class=number>{pct}%</strong></div>"
                 )
-            tel_parts.append(
-                "<div class=wb-section-kicker>Operator hit rates (recent window)</div>"
-                + "".join(op_rows)
+            telemetry.append(
+                "<h3 class=wb-section-kicker>Operator hit rates "
+                "<span class=op-meta>recent window</span></h3>"
+                f"<div class=wb-op-list>{''.join(op_rows)}</div>"
             )
-        cards.append(
-            "<div class=wb-panel><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>Search telemetry &amp; operators</h2>"
-            "<span class=wb-panel-sub>Bandit &amp; adaptive control</span></div>"
-            f"<div class=wb-panel-body>{''.join(tel_parts)}</div></div>"
-        )
-
-    left_cards = [c for i, c in enumerate(cards) if i != 1]
-    right_cards = [c for i, c in enumerate(cards) if i == 1]
-    if not right_cards:
-        return f"<div class=wb-brain-grid>{''.join(cards)}</div>"
-    return (
-        "<div class=wb-brain-grid>"
-        f"<div class=wb-brain-col>{''.join(left_cards)}</div>"
-        f"<div class=wb-brain-col>{''.join(right_cards)}</div>"
-        "</div>"
+        if adaptive:
+            exp = adaptive.get("exploration_rate")
+            vel = adaptive.get("velocity")
+            cells = (
+                ("Exploration", _percent(exp) if isinstance(exp, (int, float)) else "—"),
+                ("Stagnation", str(adaptive.get("stagnation_count", 0))),
+                ("Velocity", f"{vel:+.4g}" if isinstance(vel, (int, float)) else "—"),
+            )
+            telemetry.append(
+                "<h3 class=wb-section-kicker>Adaptive search</h3><div class=wb-delta-strip>"
+                + "".join(
+                    f"<div class=wb-delta-cell><span class=wb-stat-label>{label}</span>"
+                    f"<strong class='wb-delta-value number'>{_e(value)}</strong></div>"
+                    for label, value in cells
+                )
+                + "</div>"
+            )
+        side.append(f"<div class=wb-ops>{''.join(telemetry)}</div>")
+    scratch = (
+        "<section class='wb-panel wb-scratch'><div class=wb-panel-head>"
+        "<h2 class=wb-panel-title>Research scratchpad</h2>"
+        f"<span class=wb-panel-sub>{_e(brain.get('scratchpad_rounds', 0))} refresh rounds · "
+        f"{_e(brain.get('result_count', 0))} observations</span></div>"
+        + (primary or "<p class=wb-empty>No distilled insights recorded yet.</p>")
+        + "</section>"
     )
+    return f"<div class=wb-brain-grid>{scratch}<div class=wb-brain-col>{''.join(side)}</div></div>"
 
 
 def render_report_html(
@@ -1034,7 +1590,7 @@ def render_report_html(
     project_repository: str | None = None,
     embedded: bool = False,
 ) -> str:
-    """Render the unified 4-view Overprint research workbench."""
+    """Render the unified four-view Overprint research workbench."""
     project_link = ""
     if project_repository is not None:
         match = re.fullmatch(
@@ -1053,48 +1609,59 @@ def render_report_html(
         )
     runs = project_hill_climb(snapshots, comparison_digest=comparison_digest, metric=metric)
     _validate_labels(labels, len(runs))
-    overview_runs, trials_runs, lineage_runs, brain_runs, audit_runs = [], [], [], [], []
-    all_workers: set[str] = set()
-    total_trials = 0
-    has_brain_any = False
-    primary_state = "recorded"
-    unit_clean = _fmt_unit(metric.unit)
+    graphs = [_build_graph(snapshot["research"]) for snapshot in snapshots]
+    operator_names: set[str] = set()
+    for snapshot, graph in zip(snapshots, graphs, strict=True):
+        operator_names.update(
+            row["operator"]
+            for row in graph.rows
+            if isinstance(row.get("operator"), str) and row["operator"]
+        )
+        brain_ops = (snapshot["research"].get("brain") or {}).get("operators") or []
+        operator_names.update(str(op.get("name")) for op in brain_ops if isinstance(op, dict))
+    inks = _operator_inks(operator_names)
 
-    for index, (snapshot, run) in enumerate(zip(snapshots, runs, strict=True)):
+    overview_runs, trials_runs, lineage_runs, brain_runs, audit_runs = [], [], [], [], []
+    registries = []
+    total_trials = 0
+    unit_clean = _fmt_unit(metric.unit)
+    unit_suffix = f" {unit_clean}" if unit_clean else ""
+    metric_label = _humanize(metric.name)
+    metric_hdr = (
+        f"{metric.name} [{unit_clean}] · {metric.direction}"
+        if unit_clean
+        else f"{metric.name} · {metric.direction}"
+    )
+
+    for index, (snapshot, run, graph) in enumerate(zip(snapshots, runs, graphs, strict=True)):
         label = labels[index] if labels is not None else str(snapshot["campaign_id"])
         research = snapshot["research"]
         selection = cohort_selection(snapshot, comparison_digest)
         view = {**snapshot, "_view_comparison": comparison_digest, "recorded_selection": selection}
-        candidates: dict[str, float] = {}
+        scores: dict[str, float] = {}
         extremum = min if metric.direction == "minimize" else max
         for point in run.points:
-            candidates[point.candidate_id] = extremum(
-                candidates.get(point.candidate_id, point.value), point.value
+            scores[point.candidate_id] = extremum(
+                scores.get(point.candidate_id, point.value), point.value
             )
         ordered = sorted(
-            candidates.items(),
+            scores.items(),
             key=lambda item: (item[1] if metric.direction == "minimize" else -item[1], item[0]),
         )
         selected, claim = _leaders(view, ordered, metric)
+        is_selection = not claim.startswith(("Best observed", "No eligible"))
         attempts, attempt_scope = _page(research, "attempts")
         workers = {row["worker_id"] for row in attempts if row.get("worker_id")}
-        all_workers.update(workers)
-        cand_rows, _ = _page(research, "candidates")
-        cand_by_id = {row["id"]: row for row in cand_rows if isinstance(row.get("id"), str)}
         trials, trial_scope = _page(research, "trials")
         total_trials += len(trials)
 
         first_seq: dict[str, int] = {}
         trial_ordinal: dict[str, int] = {}
-        obs_by_eval: dict[str, JsonObject] = {}
         latest_obs_by_cand: dict[str, JsonObject] = {}
         point_by_cand: dict[str, Any] = {}
         for eval_item in snapshot.get("recent_evaluations") or []:
             if not isinstance(eval_item, dict):
                 continue
-            eval_id = eval_item.get("id")
-            if isinstance(eval_id, str):
-                obs_by_eval[eval_id] = eval_item
             data = eval_item.get("data") or {}
             cid = data.get("candidate_id")
             seq = (eval_item.get("commit_event") or {}).get("sequence")
@@ -1106,109 +1673,200 @@ def render_report_html(
             trial_ordinal.setdefault(point.candidate_id, pos)
             point_by_cand[point.candidate_id] = point
 
-        reference_score = (
-            run.baseline.value
-            if run.baseline is not None
-            else (run.points[0].value if run.points else None)
-        )
-        reference_kind = "baseline" if run.baseline is not None else "first"
         reference_cid = (
             run.baseline.candidate_id
             if run.baseline is not None
             else (run.points[0].candidate_id if run.points else None)
         )
+        reference_kind = "baseline" if run.baseline is not None else "first"
 
-        # Build rich detail map per candidate
-        detail_map: dict[str, dict[str, str]] = {}
-        for cid, crow in cand_by_id.items():
-            obs = latest_obs_by_cand.get(cid) or {}
-            odata = obs.get("data") or {}
-            score_val = candidates.get(cid)
-            parents = [p for p in crow.get("parent_ids") or [] if isinstance(p, str)]
-            meta_parts = []
-            if cid in trial_ordinal:
-                meta_parts.append(f"trial #{trial_ordinal[cid]}")
-            if isinstance(crow.get("operator"), str):
-                meta_parts.append(f"op {crow['operator']}")
-            meta_parts.append(
-                "root"
-                if not parents
-                else f"{len(parents)} {'parent' if len(parents) == 1 else 'parents'}"
+        # One record per candidate: everything every view says about it comes from here.
+        cands: dict[str, _Cand] = {}
+        rank_of = {cid: rank for rank, (cid, _) in enumerate(ordered, 1)}
+        for cid in [*graph.by_id, *(c for c in scores if c not in graph.by_id)]:
+            crow = graph.by_id.get(cid, {})
+            odata = (latest_obs_by_cand.get(cid) or {}).get("data") or {}
+            operator = str(crow["operator"]) if isinstance(crow.get("operator"), str) else ""
+            cand = _Cand(
+                cid=cid,
+                short=_short_candidate(cid),
+                score=scores.get(cid),
+                rank=rank_of.get(cid),
+                operator=operator,
+                ink=inks.get(operator, "none"),
+                state=str(crow.get("state") or ""),
+                # An eligible score is itself the evidence that the evaluation succeeded.
+                status=str(
+                    odata.get("status")
+                    or ("ok" if cid in scores else crow.get("state") or "unscored")
+                ),
+                selected=cid in selected,
+                gen=graph.depth.get(cid, 0),
+                primary=graph.primary.get(cid),
+                parents=[
+                    parent
+                    for parent in dict.fromkeys(crow.get("parent_ids") or [])
+                    if parent in graph.by_id
+                ],
+                has_parents=bool(crow.get("parent_ids")),
+                summary=str(odata.get("summary") or ""),
+                trial_no=trial_ordinal.get(cid),
+                diff=str(crow.get("diff_preview") or "").strip(),
             )
-            if isinstance(odata.get("elapsed_seconds"), (int, float)):
-                meta_parts.append(f"exec {odata['elapsed_seconds']:.2f}s")
-            if cid in selected:
-                meta_parts.append("selected")
-            _, full_delta, _ = (
-                _delta_parts(score_val, reference_score, metric.direction)
-                if score_val is not None
-                else ("", "", "neutral")
+            omitted = crow.get("diff_omitted_chars")
+            if type(omitted) is int and omitted > 0:
+                cand.diff_omitted = omitted
+            if isinstance(odata.get("failing_tests"), list):
+                cand.failing = [str(item) for item in odata["failing_tests"][:8]]
+            if isinstance(odata.get("case_scores"), dict):
+                cand.cases = [
+                    (str(name), float(value) >= 1.0 - 1e-9)
+                    for name, value in list(odata["case_scores"].items())[:64]
+                    if isinstance(value, (int, float)) and not isinstance(value, bool)
+                ]
+            for attr in ("median_ms", "pass_rate", "elapsed_seconds"):
+                value = odata.get(attr)
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                ):
+                    target = "exec_seconds" if attr == "elapsed_seconds" else attr
+                    setattr(cand, target, float(value))
+            if cand.pass_rate is None and cand.tests is not None:
+                cand.pass_rate = cand.tests[0] / cand.tests[1]
+            if isinstance(odata.get("metrics"), dict):
+                for key, value in odata["metrics"].items():
+                    if (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and math.isfinite(value)
+                        and key not in (metric.name, "pass_rate")
+                        and not (key == "elapsed_ms" and cand.median_ms is not None)
+                    ):
+                        cand.extra[str(key)] = float(value)
+            if isinstance(crow.get("params"), dict) and crow["params"]:
+                cand.params = "Params: " + ", ".join(
+                    f"{key}={value}" for key, value in list(crow["params"].items())[:12]
+                )
+            timed = point_by_cand.get(cid)
+            if timed is not None:
+                cand.hours = timed.hours
+            cands[cid] = cand
+
+        steps: dict[str, dict[str, str]] = {}
+        descriptions: dict[str, str] = {}
+        records: dict[str, JsonObject] = {}
+        registry_order = [cid for cid, _ in ordered] + [c for c in cands if c not in scores]
+        for cid in registry_order:
+            cand = cands[cid]
+            reference, kind = _reference(cand, cands, reference_cid, reference_kind)
+            amount, percent, tone = _change(
+                cand.score, reference.score if reference else None, metric.direction
             )
-            unit_suffix = f" {unit_clean}" if unit_clean else ""
-            score_str = (
-                f"{metric.name}={score_val:.6g}{unit_suffix}"
-                if score_val is not None
+            parent = cands.get(cand.primary) if cand.primary else None
+            if cand.score is None:
+                step = {"text": "unscored", "tone": "neutral"}
+            elif parent is None:
+                step = {
+                    "text": "parent not captured" if cand.has_parents else "root",
+                    "tone": "neutral",
+                }
+            elif parent.score is None:
+                step = {"text": "parent unscored", "tone": "neutral"}
+            else:
+                p_amount, p_percent, p_tone = _change(cand.score, parent.score, metric.direction)
+                text = "no change" if p_amount == "0" else p_amount or p_percent
+                if p_amount not in ("", "0") and p_percent:
+                    text += f" ({p_percent})"
+                step = {"text": text or "—", "tone": p_tone}
+            steps[cid] = step
+            descriptions[cid] = f"{cid} · {cand.state or 'recorded'} · " + (
+                f"{metric.name}={cand.score:.6g}{unit_suffix}"
+                if cand.score is not None
                 else "unscored"
             )
-            title_parts = [cid, score_str]
-            if full_delta and full_delta != "base":
-                title_parts.append(f"{full_delta} vs {reference_kind}")
-            metrics_dict: dict[str, float] = {}
-            if score_val is not None and math.isfinite(score_val):
-                metrics_dict[metric.name] = score_val
-            if isinstance(odata.get("metrics"), dict):
-                for mk, mv in odata["metrics"].items():
-                    if (
-                        isinstance(mv, (int, float))
-                        and not isinstance(mv, bool)
-                        and math.isfinite(mv)
-                    ):
-                        metrics_dict[str(mk)] = float(mv)
-            params_str = ""
-            if isinstance(crow.get("params"), dict) and crow["params"]:
-                params_str = "Params: " + ", ".join(
-                    f"{k}={v}" for k, v in list(crow["params"].items())[:12]
-                )
-            failing_list = odata.get("failing_tests") or []
-            failing_str = (
-                ", ".join(str(x) for x in failing_list[:8])
-                if isinstance(failing_list, list)
-                else ""
-            )
-            detail_map[cid] = {
-                "candidate": cid,
+            title_parts = [cand.short, cand.score_text or "unscored"]
+            if amount == "0":
+                title_parts.append(f"no change vs {kind}")
+            elif amount or percent:
+                title_parts.append(f"{amount or percent} vs {kind}")
+            chips = []
+            if cand.trial_no is not None:
+                chips.append(f"trial #{cand.trial_no}")
+            if cand.rank is not None:
+                chips.append(f"rank {cand.rank} of {len(ordered)}")
+            chips.append(f"gen {cand.gen}")
+            if cand.exec_seconds is not None:
+                chips.append(f"exec {cand.exec_seconds:.2f}s")
+            if cand.hours is not None:
+                chips.append(f"t+{format_clock(cand.hours * 3600)}")
+            if cand.selected:
+                chips.append("selected" if is_selection else "best observed")
+            if cand.status not in ("ok", "evaluated", ""):
+                chips.append(cand.status)
+            if not cand.parents:
+                chips.append("parent not captured" if cand.has_parents else "root")
+            counts = cand.tests
+            record: JsonObject = {
+                "id": cid,
+                "short": cand.short,
                 "title": " · ".join(title_parts),
-                "meta": " · ".join(meta_parts),
-                "summary": str(odata.get("summary") or ""),
-                "metrics_json": json.dumps(metrics_dict),
-                "failing": failing_str,
-                "params": params_str,
-                "diff": str(crow.get("diff_preview") or "").strip(),
-                "operator": str(crow.get("operator") or ""),
-                "status": str(odata.get("status") or crow.get("state") or "ok"),
+                "sr": descriptions[cid],
+                "score": cand.score_text,
+                "operator": cand.operator,
+                "ink": cand.ink,
+                "gen": cand.gen,
+                "primary": cand.primary or "",
+                "parents": [{"id": p, "short": cands[p].short} for p in cand.parents],
+                "chips": chips,
+                "step": step,
+                "metrics": _metric_rows(cand, reference, kind, metric, unit_clean),
+                "summary": cand.summary,
+                "failing": ", ".join(cand.failing),
+                "params": cand.params,
+                "diff": cand.diff,
+                "nodiff": (
+                    f"No diff recorded: {cand.short} is a root candidate."
+                    if not cand.has_parents
+                    else "No unified diff captured for this candidate."
+                ),
+                "omitted": (
+                    f"… diff preview ends here; {cand.diff_omitted:,} more characters were "
+                    "recorded for this candidate"
+                    if cand.diff_omitted
+                    else ""
+                ),
             }
-
-        obs_details: dict[str, dict[str, str]] = {}
-        for point in run.points:
-            base_detail = dict(
-                detail_map.get(point.candidate_id, {"candidate": point.candidate_id})
+            if counts is not None:
+                record["tests"] = {
+                    "passed": counts[0],
+                    "total": counts[1],
+                    "cases": [[name, passed] for name, passed in cand.cases],
+                }
+            records[cid] = record
+        registries.append(
+            f"<div hidden data-registry='{index}'>"
+            + "".join(
+                f"<i data-record='{_e(cid)}' "
+                f"data-json='{_e(json.dumps(records[cid], allow_nan=False))}'></i>"
+                for cid in registry_order
             )
-            obs = obs_by_eval.get(point.evaluation_id) or {}
-            odata = obs.get("data") or {}
-            if isinstance(odata.get("summary"), str) and odata["summary"]:
-                base_detail["summary"] = odata["summary"]
-            obs_details[point.evaluation_id] = base_detail
+            + "</div>"
+        )
 
         campaign_state = str(snapshot.get("campaign_state") or "recorded")
-        if index == 0:
-            primary_state = campaign_state
-        winner_cid = next(iter(selected), ordered[0][0] if ordered else "")
-        winner_score = candidates.get(winner_cid) if winner_cid else None
-        winner_detail = detail_map.get(winner_cid, {})
-        best_pct, best_full_delta, best_tone = (
-            _delta_parts(winner_score, reference_score, metric.direction)
-            if winner_score is not None
-            else ("", "", "neutral")
+        state_tone = "good" if campaign_state == "completed" else "active"
+        state_html = f"<span class=wb-state data-tone={state_tone}>{_e(campaign_state)}</span>"
+        winner_cid = next(
+            (cid for cid, _ in ordered if cid in selected), next(iter(selected), "")
+        ) or (ordered[0][0] if ordered else "")
+        winner = cands.get(winner_cid)
+        baseline_cand = cands.get(reference_cid) if reference_cid else None
+        best_amount, best_percent, best_tone = _change(
+            winner.score if winner else None,
+            baseline_cand.score if baseline_cand and baseline_cand is not winner else None,
+            metric.direction,
         )
         meter = snapshot.get("meter")
         max_trials = (
@@ -1219,323 +1877,414 @@ def render_report_html(
         kpi_data = snapshot.get("kpis") or {}
         ttft = (kpi_data.get("time_to_first_trial") or {}).get("value")
         tph = (kpi_data.get("trials_per_hour") or {}).get("value")
-        ttft_str = f"{ttft:.3g}s" if isinstance(ttft, (int, float)) else "—"
-        dur_str = format_duration_hours(run_span_hours) if run_span_hours > 0 else "—"
-        tph_str = f"{tph:.3g}/h" if isinstance(tph, (int, float)) and tph > 0 else ""
 
-        # --- OVERVIEW VIEW ---
+        # --- OVERVIEW ---
         hill_panel_html, hill_audit_html = _hill_climb_panel(
             run,
             metric,
-            obs_details=obs_details,
+            cands=cands,
+            inks=inks,
             crop_idle_tail=(campaign_state == "completed"),
         )
-        # Hero 4 cards
-        best_val_txt = f"{winner_score:.6g}" if winner_score is not None else "—"
-        delta_pill_html = (
-            f"<span class=wb-delta data-tone={best_tone} "
-            f"title='{_e(best_full_delta)} vs {_e(reference_kind)}'>"
-            f"{_e(best_pct)}</span>"
-            if best_pct and best_pct != "base"
-            else ""
+        best_delta = (
+            f"<span class=wb-delta data-tone={best_tone}>{_e(best_percent or best_amount)}</span>"
+            f" vs {_e(reference_kind)} {_e(baseline_cand.score_text if baseline_cand else '')}"
+            if (best_percent or best_amount) and best_amount != "0"
+            else _e(claim)
         )
-        winner_diff_btn = (
+        elapsed_sub = [
+            f"first trial {ttft:.3g}s" if isinstance(ttft, (int, float)) else "",
+            f"{len(workers)} {'worker' if len(workers) == 1 else 'workers'}" if workers else "",
+            f"{tph:.3g} trials/h" if isinstance(tph, (int, float)) and tph > 0 else "",
+        ]
+        winner_has_diff = bool(winner and winner.diff)
+        winner_cta = (
             f"<button type=button class=op-button data-tone=primary "
-            f"data-select-candidate='{_e(winner_cid)}' "
-            f"data-detail-title='{_e(winner_detail.get('title', winner_cid))}' "
-            f"data-detail-meta='{_e(winner_detail.get('meta', ''))}' "
-            f"data-detail-summary='{_e(winner_detail.get('summary', ''))}' "
-            f"data-detail-metrics-json='{_e(winner_detail.get('metrics_json', '{}'))}' "
-            f"data-detail-failing='{_e(winner_detail.get('failing', ''))}' "
-            f"data-detail-params='{_e(winner_detail.get('params', ''))}' "
-            f"data-detail-diff='{_e(winner_detail.get('diff', ''))}'>"
-            "Inspect diff →</button>"
-            if winner_cid
+            f"data-select-candidate='{_e(winner_cid)}'>"
+            f"{'Inspect diff' if winner_has_diff else 'Inspect candidate'} →</button>"
+            if winner
             else ""
         )
-        win_sum = winner_detail.get("summary") or _short_candidate(winner_cid) or "No candidate"
-        hero_html = (
-            "<div class=wb-hero-grid>"
-            "<div class=wb-hero-card data-accent=true>"
-            f"<div class=wb-hero-head><span class=wb-hero-label>Best {_e(metric.name)}</span>"
-            f"{delta_pill_html}</div>"
-            f"<div class='wb-hero-value is-accent'>{_e(best_val_txt)}</div>"
-            f"<div class=wb-hero-sub>"
-            f"{_e(_short_candidate(winner_cid) if winner_cid else 'none')} · "
-            f"{_e(claim)}</div></div>"
-            "<div class=wb-hero-card>"
-            "<div class=wb-hero-head><span class=wb-hero-label>Progress</span>"
-            f"<span class=wb-panel-sub>{progress_pct}%</span></div>"
-            f"<div class=wb-hero-value>{run.included}/{max_trials}</div>"
-            f"<div class=op-meter><span style='width:{progress_pct}%'></span></div>"
-            f"<div class=wb-hero-sub>Span {dur_str} · TTFT {ttft_str}"
-            + (f" · {tph_str}" if tph_str else "")
-            + "</div></div>"
-            "<div class=wb-hero-card>"
-            "<div class=wb-hero-head><span class=wb-hero-label>Run health</span>"
-            f"<span class=wb-status-pill "
-            f"data-tone={'good' if campaign_state == 'completed' else 'active'}>"
-            f"{_e(campaign_state)}</span></div>"
-            f"<div class=wb-hero-value>{len(ordered)}/{len(cand_rows)}</div>"
-            f"<div class=wb-hero-sub>Scored candidates · {len(workers) or 0} "
-            f"{'worker' if len(workers) == 1 else 'workers'} · rev {run.revision}</div></div>"
-            "<div class=wb-hero-card>"
-            "<div class=wb-hero-head><span class=wb-hero-label>Selected candidate</span>"
-            f"<span class=wb-panel-sub>"
-            f"{_e(winner_detail.get('operator') or 'recorded')}</span></div>"
-            f"<div class=wb-winner-summary>{_e(win_sum)}</div>"
-            f"<div class=wb-winner-foot><code class=wb-panel-sub>"
-            f"{_e(_short_candidate(winner_cid) if winner_cid else '—')}</code>"
-            f"{winner_diff_btn}</div></div></div>"
-        )
-
-        # Inline winning diff panel right below Hill Climb
-        winner_diff_text = winner_detail.get("diff", "")
-        if winner_diff_text:
-            winner_code_panel = (
-                "<div class=wb-panel><div class=wb-panel-head>"
-                f"<h2 class=wb-panel-title>Winning diff · {_e(_short_candidate(winner_cid))}</h2>"
-                f"{winner_diff_btn}</div>"
-                f"<div class=wb-panel-body><pre class=wb-diff>"
-                f"{_render_diff_html(winner_diff_text, max_lines=26)}</pre></div></div>"
-            )
-        else:
-            params_or_note = (
-                winner_detail.get("params")
-                or winner_detail.get("summary")
-                or ("No code diff recorded for the current selection (parameter or synthetic run).")
-            )
-            winner_code_panel = (
-                "<div class=wb-panel><div class=wb-panel-head>"
-                f"<h2 class=wb-panel-title>Selected candidate · "
-                f"{_e(_short_candidate(winner_cid) if winner_cid else 'none')}</h2>"
-                f"{winner_diff_btn}</div>"
-                f"<div class=wb-panel-body><p class=wb-panel-sub>{_e(params_or_note)}</p>"
-                "</div></div>"
-            )
-
-        # Ranked trials list with horizontal score tracks
-        score_vals = [v for _, v in ordered if math.isfinite(v)]
-        bar_scale = max((abs(v) for v in score_vals), default=1.0) or 1.0
-        norm_scores = [v / bar_scale for v in score_vals]
-        min_s = min(norm_scores, default=0.0)
-        max_s = max(norm_scores, default=1.0)
-        span_s = max_s - min_s
-        rank_rows_html = []
-        for rank, (cid, val) in enumerate(ordered, 1):
-            short_name = _short_candidate(cid)
-            d_pct, d_full, d_tone = _delta_parts(val, reference_score, metric.direction)
-            det = detail_map.get(cid, {})
-            is_sel = cid in selected
-            if is_sel:
-                badge = "★"
-            elif cid == "baseline":
-                badge = "B"
-            elif cid in trial_ordinal:
-                badge = f"T{trial_ordinal[cid]}"
-            else:
-                badge = f"{rank:02d}"
-            if span_s > 1e-12 and math.isfinite(val):
-                nv = val / bar_scale
-                frac = (
-                    (max_s - nv) / span_s
-                    if metric.direction == "minimize"
-                    else (nv - min_s) / span_s
-                )
-                bar_w = max(8, min(100, round(frac * 100))) if math.isfinite(frac) else 100
-            else:
-                bar_w = 100
-            pt = point_by_cand.get(cid)
-            dur_lbl = format_duration_hours(pt.hours) if pt is not None else ""
-            row_status = det.get("status", "ok")
-            op_pill = (
-                f"<span class=wb-rank-op>{_e(det['operator'])}</span>"
-                if det.get("operator")
+        winner_evidence = ""
+        if winner:
+            strip = _tests_strip(winner)
+            latency = (
+                f"<span>{_milliseconds(winner.median_ms)} median</span>"
+                if winner.median_ms is not None
                 else ""
             )
-            delta_span = (
-                f"<span class=wb-delta data-tone={d_tone}>{_e(d_pct)}</span>" if d_pct else ""
+            winner_evidence = (
+                f"<div class=wb-stat-evidence>{strip}{latency}</div>"
+                if strip or latency
+                else f"<p class=wb-stat-note>{_e(winner.summary or claim)}</p>"
+            )
+        hero_html = (
+            "<div class=wb-hero-grid>"
+            f"<div class=wb-stat><span class=wb-stat-label>Best {_e(metric.name)}</span>"
+            "<strong class=wb-stat-value>"
+            f"{_e((winner.score_text if winner else '') or '—')}</strong>"
+            f"<span class=wb-stat-sub>{best_delta}</span></div>"
+            "<div class=wb-stat><span class=wb-stat-label>Trials</span>"
+            f"<strong class=wb-stat-value>{run.included}/{max_trials}</strong>"
+            f"<span class=wb-meter role=img aria-label='{progress_pct}% of the trial budget'>"
+            f"<i style='width:{progress_pct}%'></i></span>"
+            f"<span class=wb-stat-sub>{len(ordered)} of {len(graph.rows)} candidates scored"
+            "</span></div>"
+            "<div class=wb-stat><span class=wb-stat-label>Elapsed</span>"
+            "<strong class=wb-stat-value>"
+            f"{format_clock(run_span_hours * 3600) if run_span_hours > 0 else '—'}</strong>"
+            f"<span class=wb-stat-sub>{_e(' · '.join(part for part in elapsed_sub if part))}"
+            "</span></div>"
+            "<div class='wb-stat wb-stat-pick'><span class=wb-stat-label>"
+            f"{'Selected candidate' if is_selection else 'Best observed candidate'}</span>"
+            "<div class=wb-stat-id>"
+            + (
+                f"{_ink_square(winner.ink, winner.operator)}"
+                f"<strong title='{_e(winner.cid)}'>{_e(winner.short)}</strong>"
+                f"<span>{_e(winner.operator)}</span>"
+                if winner
+                else "<strong>none</strong>"
+            )
+            + f"</div>{winner_evidence}{winner_cta}</div></div>"
+        )
+
+        open_winner = (
+            f"<button type=button class=wb-link data-select-candidate='{_e(winner_cid)}'>"
+            "Open in drawer ›</button>"
+            if winner
+            else ""
+        )
+        diff_title = "Selected diff" if is_selection else "Best observed diff"
+        if winner_has_diff and winner:
+            winner_code_panel = (
+                "<section class='wb-panel wb-diff-panel'><div class=wb-panel-head>"
+                f"<h2 class=wb-panel-title>{diff_title}</h2>"
+                f"<span class=wb-panel-sub>{_e(winner.short)}</span>{open_winner}</div>"
+                f"<pre class=wb-diff>{_render_diff_html(winner.diff, max_lines=26)}</pre>"
+                "</section>"
+            )
+        else:
+            note = (winner.params or winner.summary if winner else "") or (
+                "No code diff recorded for the current selection (parameter or synthetic run)."
+            )
+            winner_code_panel = (
+                "<section class='wb-panel wb-diff-panel'><div class=wb-panel-head>"
+                f"<h2 class=wb-panel-title>"
+                f"{'Selected candidate' if is_selection else 'Best observed candidate'}</h2>"
+                f"<span class=wb-panel-sub>{_e(winner.short if winner else 'none')}</span>"
+                f"{open_winner}</div><p class=wb-panel-note>{_e(note)}</p></section>"
+            )
+
+        # Leaderboard: zero-based score tracks, so bar length is the real magnitude.
+        finite = [value for _, value in ordered if math.isfinite(value)]
+        if baseline_cand and baseline_cand.score is not None:
+            finite.append(baseline_cand.score)
+        bar_scale = max((abs(value) for value in finite), default=1.0) or 1.0
+        lo = min(0.0, min((value / bar_scale for value in finite), default=0.0))
+        hi = max(0.0, max((value / bar_scale for value in finite), default=1.0))
+        bar_span = (hi - lo) or 1.0
+
+        zero_at = _track_at(0.0, bar_scale, lo, bar_span)
+        best_score = ordered[0][1] if ordered else None
+        rank_rows_html = []
+        for rank, (cid, val) in enumerate(ordered, 1):
+            cand = cands[cid]
+            at = _track_at(val, bar_scale, lo, bar_span)
+            tick = (
+                f"<i style='left:{_track_at(baseline_cand.score, bar_scale, lo, bar_span):.2f}%' "
+                f"title='{_e(reference_kind)} {_e(baseline_cand.score_text)}'></i>"
+                if baseline_cand and baseline_cand.score is not None
+                else ""
+            )
+            meta = []
+            if cand.median_ms is not None:
+                meta.append(_milliseconds(cand.median_ms))
+            gap_amount, _, _ = _change(val, best_score, metric.direction)
+            meta.append("best" if rank == 1 or gap_amount == "0" else f"{gap_amount} vs best")
+            if cand.hours is not None:
+                meta.append(f"t+{format_clock(cand.hours * 3600)}")
+            badge = (
+                f"<span class='op-badge wb-winner'>{'selected' if is_selection else 'best'}</span>"
+                if cand.selected
+                else ""
             )
             rank_rows_html.append(
-                f"<li class='wb-rank-row{' is-selected' if is_sel else ''}' "
-                f"role=button tabindex=0 data-row-status='{_e(row_status)}' "
-                f"data-select-candidate='{_e(cid)}' "
-                f"data-detail-title='{_e(det.get('title', cid))}' "
-                f"data-detail-meta='{_e(det.get('meta', ''))}' "
-                f"data-detail-summary='{_e(det.get('summary', ''))}' "
-                f"data-detail-metrics-json='{_e(det.get('metrics_json', '{}'))}' "
-                f"data-detail-failing='{_e(det.get('failing', ''))}' "
-                f"data-detail-params='{_e(det.get('params', ''))}' "
-                f"data-detail-diff='{_e(det.get('diff', ''))}'>"
-                f"<span class='wb-rank-badge{' is-winner' if is_sel else ''}'>{_e(badge)}</span>"
-                "<div class=wb-rank-main>"
-                f"<div class=wb-rank-top><span class=wb-rank-id title='{_e(cid)}'>"
-                f"{_e(short_name)}</span>{op_pill}{delta_span}</div>"
-                + (
-                    f"<div class=wb-rank-summary title='{_e(det['summary'])}'>"
-                    f"{_e(det['summary'])}</div>"
-                    if det.get("summary")
-                    else ""
-                )
-                + f"<div class=wb-rank-bar><span style='width:{bar_w}%'></span></div></div>"
-                "<div class=wb-rank-right>"
-                f"<span class='leader-score number'>{val:.6g}</span>"
-                + (f"<span class=wb-rank-dur>{_e(dur_lbl)}</span>" if dur_lbl else "")
-                + "</div></li>"
+                f"<li class='wb-rank-row{' is-selected' if cand.selected else ''}' "
+                f"role=button tabindex=0 data-row-status='{_e(cand.status)}' "
+                f"data-select-candidate='{_e(cid)}' aria-label='{_e(descriptions[cid])}'>"
+                f"<span class=wb-rank-num>{rank}</span>"
+                f"<span class=wb-rank-id>{_ink_square(cand.ink, cand.operator)}"
+                f"<span title='{_e(cid)}'>{_e(cand.short)}</span>{badge}</span>"
+                f"{_tests_strip(cand) or '<span></span>'}"
+                f"<strong><span class='leader-score number'>{format_number(val)}</span></strong>"
+                f"<div class=op-track><b style='margin-left:{min(at, zero_at):.2f}%;"
+                f"width:{abs(at - zero_at):.2f}%'></b>{tick}</div>"
+                f"<small>{_e(' · '.join(meta))}</small></li>"
             )
-        ok_count = sum(
-            1 for cid, _ in ordered if detail_map.get(cid, {}).get("status", "ok") == "ok"
-        )
+        ok_count = sum(1 for cid, _ in ordered if cands[cid].status == "ok")
         fail_count = len(ordered) - ok_count
+        unscored_count = len(cands) - len(ordered)
         ranked_panel = (
-            "<div class=wb-panel><div class=wb-panel-head>"
+            "<section class='wb-panel is-raised op-ranks wb-ranks'><div class=wb-panel-head>"
             "<h2 class=wb-panel-title>Leaderboard</h2>"
             "<div class=wb-filter-row data-filter-group>"
             f"<button type=button class=wb-filter-btn data-filter=all "
-            f"aria-pressed=true>All ({len(ordered)})</button>"
+            f"aria-pressed=true>All {len(ordered)}</button>"
             f"<button type=button class=wb-filter-btn data-filter=top "
             "aria-pressed=false>Top 5</button>"
             f"<button type=button class=wb-filter-btn data-filter=ok "
-            f"aria-pressed=false>Passed ({ok_count})</button>"
+            f"aria-pressed=false>Passed {ok_count}</button>"
             + (
                 f"<button type=button class=wb-filter-btn data-filter=fail "
-                f"aria-pressed=false>Other ({fail_count})</button>"
+                f"aria-pressed=false>Other {fail_count}</button>"
                 if fail_count
                 else ""
             )
-            + "</div></div><div class='wb-panel-body no-pad'>"
+            + "</div></div>"
             + (
                 f"<ol class=wb-rank-list>{''.join(rank_rows_html)}</ol>"
                 if rank_rows_html
-                else (
-                    "<div class=wb-panel-body><p class=wb-empty>No eligible timed scores.</p></div>"
-                )
+                else "<p class=wb-empty>No eligible timed scores.</p>"
             )
-            + "</div></div>"
+            + (
+                f"<p class=wb-panel-sub>{unscored_count} captured "
+                f"{'candidate has' if unscored_count == 1 else 'candidates have'} "
+                "no eligible score and no rank.</p>"
+                if unscored_count
+                else ""
+            )
+            + "</section>"
         )
         overview_runs.append(
-            f"<div class=wb-view data-run='{index}'"
+            f"<div class='wb-view wb-overview' data-run='{index}'"
             + (" hidden>" if index else ">")
+            + _page_title(
+                f"Campaign · {state_html} · {_e(claim)}",
+                label,
+                f"{metric_hdr} · rev {run.revision}",
+            )
             + hero_html
-            + "<div class=wb-overview-grid><div class=wb-col-stack>"
+            + "<div class=wb-overview-grid>"
             + hill_panel_html
-            + winner_code_panel
-            + "</div>"
             + ranked_panel
+            + winner_code_panel
             + "</div></div>"
         )
 
-        # --- TRIALS & DIFFS VIEW ---
-        compare_opts_a = []
-        compare_opts_b = []
+        # --- TRIALS & DIFFS ---
         default_a = reference_cid or (ordered[-1][0] if ordered else "")
         default_b = winner_cid or (ordered[0][0] if ordered else "")
-        for cid, val in ordered:
-            det = detail_map.get(cid, {})
-            opt_lbl = f"{_short_candidate(cid)} ({val:.5g})"
-            attrs = (
-                f"value='{_e(cid)}' data-metrics-json='{_e(det.get('metrics_json', '{}'))}' "
-                f"data-diff='{_e(det.get('diff', ''))}'"
+        options_a, options_b = [], []
+        for cid, _ in ordered:
+            cand = cands[cid]
+            option = f"{cand.short} · {cand.score_text}"
+            options_a.append(
+                f"<option value='{_e(cid)}'{' selected' if cid == default_a else ''}>"
+                f"{_e(option)}</option>"
             )
-            compare_opts_a.append(
-                f"<option {attrs}{' selected' if cid == default_a else ''}>{_e(opt_lbl)}</option>"
+            options_b.append(
+                f"<option value='{_e(cid)}'{' selected' if cid == default_b else ''}>"
+                f"{_e(option)}</option>"
             )
-            compare_opts_b.append(
-                f"<option {attrs}{' selected' if cid == default_b else ''}>{_e(opt_lbl)}</option>"
+        compare_panel = ""
+        if ordered and default_a in records and default_b in records:
+            rec_a, rec_b = records[default_a], records[default_b]
+            cells = []
+            for to in rec_b["metrics"]:
+                origin = next((m for m in rec_a["metrics"] if m["k"] == to["k"]), None)
+                if origin is None:
+                    continue
+                direction = {"max": "maximize", "min": "minimize"}.get(to["dir"])
+                amount, percent, tone = _change(to["v"], origin["v"], direction)
+                if amount == "0" or not (amount or percent):
+                    main = "no change"
+                elif to.get("fmt") == "pct":
+                    main = f"{(to['v'] - origin['v']) * 100:+.1f} pts"
+                else:
+                    main = percent or amount
+                cells.append(
+                    f"<div class=wb-delta-cell><span class=wb-stat-label>{_e(to['label'])}</span>"
+                    f"<strong class=wb-delta-value data-tone={tone}>{_e(main)}</strong>"
+                    f"<span class=wb-delta-detail>{_e(origin['text'])} → {_e(to['text'])}"
+                    "</span></div>"
+                )
+                if len(cells) == 3:
+                    break
+            if not cells:
+                cells.append(
+                    "<div class='wb-delta-cell wb-delta-none'>"
+                    "No shared metrics recorded for A and B.</div>"
+                )
+
+            def pane(side: str, rec: JsonObject) -> str:
+                note = rec["omitted"] if rec["diff"] else rec["nodiff"]
+                return (
+                    f"<div class=wb-compare-pane><div class=wb-pane-label "
+                    f"data-compare-label-{side}>{side.upper()} · {_e(rec['short'])} · "
+                    f"{_e(rec['score'] or 'unscored')}</div>"
+                    f"<pre class='wb-diff{'' if rec['diff'] else ' is-empty'}' "
+                    f"data-compare-diff-{side}>"
+                    f"{_render_diff_html(rec['diff'], note=note)}</pre></div>"
+                )
+
+            compare_panel = (
+                "<section class='wb-panel wb-compare' data-compare-root><div class=wb-panel-head>"
+                "<h2 class=wb-panel-title>Side-by-side compare</h2>"
+                "<div class=wb-compare-controls>"
+                f"<label>A <select data-compare-a aria-label='Candidate A'>"
+                f"{''.join(options_a)}</select></label>"
+                f"<label>B <select data-compare-b aria-label='Candidate B'>"
+                f"{''.join(options_b)}</select></label>"
+                "</div></div>"
+                f"<div class=wb-delta-strip data-compare-strip>{''.join(cells)}</div>"
+                f"<div class=wb-compare-panes>{pane('a', rec_a)}{pane('b', rec_b)}</div>"
+                "</section>"
             )
-        compare_panel = (
-            "<div class=wb-panel data-compare-root><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>Side-by-side compare</h2>"
-            "<div class=wb-compare-controls>"
-            f"<label>Baseline / A "
-            f"<select data-compare-a>{''.join(compare_opts_a)}</select></label>"
-            f"<label>Candidate / B "
-            f"<select data-compare-b>{''.join(compare_opts_b)}</select></label>"
-            "</div></div><div class=wb-panel-body><div class=wb-compare-grid>"
-            "<div class=op-scroll><table class=op-table><thead><tr>"
-            "<th class=op-key>Metric</th><th class=op-number>A</th>"
-            "<th class=op-number>B</th><th class=op-number>Delta</th>"
-            "</tr></thead><tbody data-compare-metrics></tbody></table></div>"
-            "<div><div class=wb-section-kicker data-compare-diff-label>Unified diff</div>"
-            "<pre class=wb-diff data-compare-diff></pre></div></div></div></div>"
-            if ordered
-            else ""
-        )
+        has_tests = any(c.tests is not None or c.pass_rate is not None for c in cands.values())
+        has_median = any(c.median_ms is not None for c in cands.values())
         table_rows = []
-        for rank, (cid, val) in enumerate(ordered, 1):
-            det = detail_map.get(cid, {})
-            d_pct, _, d_tone = _delta_parts(val, reference_score, metric.direction)
-            pt = point_by_cand.get(cid)
-            dur_lbl = format_duration_hours(pt.hours) if pt is not None else "—"
+        for cid in registry_order:
+            cand = cands[cid]
+            gap_amount, _, _ = _change(cand.score, best_score, metric.direction)
+            gap_text = (
+                "—"
+                if cand.score is None
+                else "best"
+                if cand.rank == 1 or gap_amount == "0"
+                else gap_amount or "—"
+            )
+            cells_html = [
+                f"<td class=op-number>{cand.rank if cand.rank is not None else '—'}</td>",
+                f"<td title='{_e(cid)}'><code>{_e(cand.short)}</code>"
+                + ("<span class='op-badge wb-winner'>" if cand.selected else "")
+                + (("selected" if is_selection else "best") + "</span>" if cand.selected else "")
+                + "</td>",
+            ]
+            if has_tests:
+                cells_html.append(f"<td>{_tests_strip(cand) or '—'}</td>")
+            if has_median:
+                cells_html.append(
+                    "<td class=op-number>"
+                    + (f"{cand.median_ms:.2f}" if cand.median_ms is not None else "—")
+                    + "</td>"
+                )
+            cells_html += [
+                "<td class=op-number><strong>"
+                f"{_e(cand.score_text or (cand.state or 'unscored'))}</strong></td>",
+                f"<td class=op-number>{_e(gap_text)}</td>",
+                f"<td>{_ink_square(cand.ink)}<span>{_e(cand.operator or '—')}</span></td>",
+                "<td class=op-number>"
+                + (f"t+{format_clock(cand.hours * 3600)}" if cand.hours is not None else "—")
+                + "</td>",
+                "<td class=wb-chevron aria-hidden=true>›</td>",
+            ]
             table_rows.append(
                 f"<tr role=button tabindex=0 data-select-candidate='{_e(cid)}' "
-                f"data-detail-title='{_e(det.get('title', cid))}' "
-                f"data-detail-meta='{_e(det.get('meta', ''))}' "
-                f"data-detail-summary='{_e(det.get('summary', ''))}' "
-                f"data-detail-metrics-json='{_e(det.get('metrics_json', '{}'))}' "
-                f"data-detail-failing='{_e(det.get('failing', ''))}' "
-                f"data-detail-params='{_e(det.get('params', ''))}' "
-                f"data-detail-diff='{_e(det.get('diff', ''))}'>"
-                f"<td class=op-number>{rank:02d}</td>"
-                f"<td class=op-key title='{_e(cid)}'><code>{_e(_short_candidate(cid))}</code></td>"
-                f"<td class=op-number><strong>{val:.6g}</strong></td>"
-                f"<td class=op-number><span class=wb-delta "
-                f"data-tone={d_tone}>{_e(d_pct or '—')}</span></td>"
-                f"<td>{_e(det.get('operator') or '—')}</td>"
-                f"<td class=op-number>{_e(dur_lbl)}</td>"
-                f"<td class=wb-cell-summary>{_e(det.get('summary') or '—')}</td>"
-                "<td><button type=button class=op-button data-tone=quiet>Inspect</button></td></tr>"
+                f"aria-label='{_e(descriptions[cid])}'"
+                f"{' data-unscored=true' if cand.score is None else ''}>"
+                + "".join(cells_html)
+                + "</tr>"
             )
+        columns = ["<col class=wb-col-rank>", "<col class=wb-col-id>"]
+        heads = ["<th class=op-number>#</th>", "<th>Candidate</th>"]
+        if has_tests:
+            columns.append("<col class=wb-col-tests>")
+            heads.append("<th>Tests</th>")
+        if has_median:
+            columns.append("<col class=wb-col-num>")
+            heads.append("<th class=op-number>Median ms</th>")
+        columns += [
+            "<col class=wb-col-num>",
+            "<col class=wb-col-gap>",
+            "<col class=wb-col-op>",
+            "<col class=wb-col-num>",
+            "<col class=wb-col-chevron>",
+        ]
+        heads += [
+            f"<th class=op-number>{_e(metric_label)}</th>",
+            "<th class=op-number>Delta vs best</th>",
+            "<th>Operator</th>",
+            "<th class=op-number>t+</th>",
+            "<th aria-label=Inspect></th>",
+        ]
         trials_table_panel = (
-            "<div class=wb-panel><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>All evaluated candidates</h2>"
+            "<section class='wb-panel wb-trials'><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>All candidates</h2>"
             f"<span class=wb-panel-sub>{len(ordered)} scored · "
-            f"{len(trials)} captured trials</span></div>"
-            "<div class='wb-panel-body no-pad'><div class=op-scroll>"
-            "<table class='op-table wb-trials-table'><thead><tr>"
-            "<th class=op-number>#</th><th class=op-key>Candidate</th>"
-            f"<th class=op-number>{_e(metric.name)}</th><th class=op-number>Delta</th>"
-            "<th>Operator</th><th class=op-number>Time</th><th>Summary</th><th></th>"
-            f"</tr></thead><tbody>{''.join(table_rows)}</tbody></table></div></div></div>"
+            + (f"{unscored_count} unscored · " if unscored_count else "")
+            + f"{len(trials)} captured trials</span></div>"
+            "<div class=op-scroll><table class='op-table wb-trials-table'>"
+            f"<colgroup>{''.join(columns)}</colgroup>"
+            f"<thead><tr>{''.join(heads)}</tr></thead>"
+            f"<tbody>{''.join(table_rows)}</tbody></table></div></section>"
+            if table_rows
+            else "<section class='wb-panel wb-trials'><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>All candidates</h2></div>"
+            "<p class=wb-empty>No captured candidates.</p></section>"
         )
         trials_runs.append(
             f"<div class=wb-view data-run='{index}'"
             + (" hidden>" if index else ">")
+            + _page_title(
+                _e(label),
+                "Trials & diffs",
+                f"{len(ordered)} scored · {len(trials)} captured trials",
+            )
             + compare_panel
             + trials_table_panel
             + "</div>"
         )
 
-        # --- LINEAGE VIEW ---
-        lineage_panel_html, lineage_audit_html = _lineage(
-            research,
-            metric,
-            index,
-            candidates,
+        # --- LINEAGE ---
+        lineage_body, lineage_audit_html = _lineage(
+            graph,
+            cands,
+            steps,
+            descriptions,
             selected,
             claim,
+            winner_cid,
             first_seq=first_seq,
-            detail_map=detail_map,
+            inks=inks,
         )
         lineage_runs.append(
             f"<div class=wb-view data-run='{index}'"
             + (" hidden>" if index else ">")
-            + lineage_panel_html
+            + _page_title(
+                _e(label),
+                "Lineage",
+                f"{len(graph.rows)} candidates · {len(graph.known)} parent edges",
+            )
+            + lineage_body
             + "</div>"
         )
 
-        # --- BRAIN VIEW ---
+        # --- BRAIN ---
         brain = research.get("brain") if isinstance(research.get("brain"), dict) else {}
-        if brain:
-            has_brain_any = True
+        links: dict[str, str] = {}
+        for cid, cand in cands.items():
+            # Only link tokens that read as identifiers, never ordinary words.
+            for token in {cid, cand.short}:
+                if len(token) >= 6 and any(char.isdigit() for char in token):
+                    links.setdefault(token, cid)
         brain_runs.append(
             f"<div class=wb-view data-run='{index}'"
             + (" hidden>" if index else ">")
-            + _render_brain_view(brain)
+            + _page_title(
+                _e(label),
+                "Research brain",
+                (
+                    f"{brain.get('scratchpad_rounds', 0)} refresh rounds · "
+                    f"{brain.get('result_count', 0)} observations"
+                    if brain
+                    else "no search checkpoint"
+                ),
+            )
+            + _render_brain_view(brain, links, inks)
             + "</div>"
         )
 
-        # --- AUDIT & PROVENANCE DRAWER CONTENT ---
+        # --- AUDIT & PROVENANCE DRAWER ---
         budget = "".join(
             f"<tr><td>{_e(item.get('dimension', 'unknown'))}</td>"
             f"<td class=op-number>{_e(item.get('consumed', 'unknown'))}</td>"
@@ -1563,7 +2312,8 @@ def render_report_html(
             f"Additional active estimate: {_e(meter['pending_estimate'])}. "
             f"Trials: {_e(meter['trials'])}/{_e(meter['max_trials'])}.</p>"
             if meter
-            else "<h3>Budget ledger</h3><table class=op-table><thead><tr><th>Unit</th>"
+            else "<h3 class=wb-section-kicker>Budget ledger</h3>"
+            "<table class=op-table><thead><tr><th>Unit</th>"
             "<th class=op-number>Used</th><th class=op-number>Held</th>"
             f"<th class=op-number>Uncertain</th></tr></thead><tbody>{budget}</tbody></table>"
             + ("<p class=wb-panel-sub>No captured budget ledger.</p>" if not budget else "")
@@ -1586,16 +2336,16 @@ def render_report_html(
                 for row in proposals
             )
             proposal_details = (
-                f"<div class=wb-section-kicker>Proposal actions</div>"
+                "<h3 class=wb-section-kicker>Proposal actions</h3>"
                 f"<small class=wb-panel-sub>{_e(proposal_scope)}; "
                 f"states only, timestamps unavailable.</small><ul>{proposal_rows}</ul>"
             )
         audit_runs.append(
             f"<div data-run='{index}'"
             + (" hidden>" if index else ">")
-            + f"<div class=op-notice>Captured report only. No live concurrency inferred. "
+            + "<div class=op-notice>Captured report only. No live concurrency inferred. "
             "Observed extrema are not confirmed or official wins.</div>"
-            f"<div class=wb-section-kicker>Campaign · {_e(label)}</div>"
+            f"<h3 class=wb-section-kicker>Campaign · {_e(label)}</h3>"
             f"<p class=wb-panel-sub>Campaign ID: <code>{_e(run.campaign_id)}</code> · "
             f"State: {_e(campaign_state)} · {_e(claim)}</p>"
             f"<p class=wb-panel-sub>Captured workers: "
@@ -1621,7 +2371,6 @@ def render_report_html(
         f"<option value='{i}'>{_e(labels[i] if labels else runs[i].campaign_id)}</option>"
         for i in range(len(runs))
     )
-    brain_badge = "<span class=wb-tab-count>●</span>" if has_brain_any else ""
     body_open = (
         '<body class="op overprint-pop wb-embedded" data-density="compact">'
         if embedded
@@ -1637,10 +2386,7 @@ def render_report_html(
         f"<title>{_e(title)}</title><style>{_STYLE}</style></head>{body_open}"
         "<header class='op-shell-bar wb-header'>"
         "<div class=wb-brand>"
-        f"<h1>{_e(title)}</h1>"
-        f"<span class=wb-status-pill "
-        f"data-tone={'good' if primary_state == 'completed' else 'active'}>"
-        f"{_e(primary_state)}</span>"
+        f"<strong>{_e(title)}</strong>"
         "<span class=wb-repo-links>"
         "<a href='https://github.com/vincentkoc/autoresearch-swarm' "
         "target=_blank rel='noopener noreferrer'>autoresearch-swarm ↗</a>"
@@ -1655,16 +2401,18 @@ def render_report_html(
         "<button id=tab-lineage class=op-tab role=tab data-tab=lineage aria-selected=false "
         "aria-controls=panel-lineage tabindex=-1>Lineage</button>"
         "<button id=tab-brain class=op-tab role=tab data-tab=brain aria-selected=false "
-        f"aria-controls=panel-brain tabindex=-1>Brain {brain_badge}</button></div>"
+        "aria-controls=panel-brain tabindex=-1>Brain</button></div>"
         "<div class=wb-header-actions>"
         + (
             f"<select data-run-selector class=op-input aria-label='Campaign'>{selectors}</select>"
             if len(runs) > 1
             else ""
         )
-        + overprint.THEME_CONTROL
-        + "<button type=button class=op-button data-tone=quiet data-open-audit>Audit</button>"
-        "</div></header>"
+        + overprint.more_menu(
+            overprint.THEME_CONTROL
+            + "<button type=button class=op-button data-tone=quiet data-open-audit>Audit</button>"
+        )
+        + "</div></header>"
         "<main class=wb-main>"
         "<section data-panel=overview id=panel-overview role=tabpanel aria-labelledby=tab-overview>"
         + "".join(overview_runs)
@@ -1678,27 +2426,42 @@ def render_report_html(
         + "</section>"
         "<div class='op-sr-only graph-selection' aria-live=polite>"
         "Select a candidate to inspect its diff and observed score.</div>"
-        "</main>"
+        + "".join(registries)
+        + "</main>"
         "<nav class='op-dock wb-dock' aria-label='Views'>"
         "<button type=button data-dock-tab=overview aria-current=page>Overview</button>"
-        f"<button type=button data-dock-tab=trials>Trials ({total_trials})</button>"
+        "<button type=button data-dock-tab=trials>Trials</button>"
         "<button type=button data-dock-tab=lineage>Lineage</button>"
         "<button type=button data-dock-tab=brain>Brain</button>"
         "</nav>"
-        "<dialog class='op-dialog op-drawer wb-drawer' id=candidate-drawer>"
-        "<div class=wb-drawer-head><h2 data-drawer-title>Candidate</h2>"
-        "<button type=button class=op-button data-tone=quiet data-close-dialog>Close</button></div>"
+        "<dialog class='op-dialog op-drawer wb-drawer' id=candidate-drawer "
+        "aria-labelledby=candidate-drawer-title>"
+        "<div class=wb-drawer-head><div class=wb-drawer-heading>"
+        "<h2 id=candidate-drawer-title data-drawer-title>Candidate</h2>"
+        "<div class=wb-id-line><code data-drawer-id></code>"
+        "<button type=button class=wb-link data-copy-id>Copy</button>"
+        "<span data-copy-status role=status></span></div></div>"
+        "<div class=wb-drawer-nav>"
+        "<button type=button class=op-button data-tone=quiet data-drawer-prev "
+        "aria-label='Previous candidate' title='Previous candidate (K)'>‹ <kbd>K</kbd></button>"
+        "<span class=op-meta data-drawer-pos></span>"
+        "<button type=button class=op-button data-tone=quiet data-drawer-next "
+        "aria-label='Next candidate' title='Next candidate (J)'><kbd>J</kbd> ›</button>"
+        "<button type=button class=op-button data-tone=quiet data-close-dialog>Close</button>"
+        "</div></div>"
         "<div class=wb-drawer-body>"
         "<div class=wb-chip-row data-drawer-chips></div>"
-        "<div class=wb-kv-grid data-drawer-kvs hidden></div>"
-        "<p data-drawer-summary hidden></p>"
+        "<div class=wb-metric-list data-drawer-kvs hidden></div>"
+        "<div class=wb-tests-block data-drawer-tests hidden></div>"
+        "<p class=wb-drawer-summary data-drawer-summary hidden></p>"
         "<div class=op-notice data-status=error data-drawer-failing hidden></div>"
         "<pre class=op-log data-drawer-params hidden></pre>"
-        "<div class=wb-section-kicker>Unified diff</div>"
+        "<h3 class=wb-section-kicker>Unified diff</h3>"
         "<pre class='wb-diff is-drawer' data-drawer-diff></pre>"
         "</div></dialog>"
         "<dialog class='op-dialog op-drawer wb-drawer' id=audit-drawer>"
-        "<div class=wb-drawer-head><h2>Audit &amp; provenance</h2>"
+        "<div class=wb-drawer-head><div class=wb-drawer-heading>"
+        "<h2>Audit &amp; provenance</h2></div>"
         "<button type=button class=op-button data-tone=quiet data-close-dialog>Close</button></div>"
         "<div class=wb-drawer-body>" + "".join(audit_runs) + "</div></dialog>"
         f"<script>{_SCRIPT}</script></body></html>\n"

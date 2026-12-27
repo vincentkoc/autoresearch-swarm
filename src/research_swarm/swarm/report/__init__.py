@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,12 +17,23 @@ from research_swarm.swarm.db import connection, proposer_usage_totals
 from research_swarm.swarm.kpis import read_kpis
 from research_swarm.swarm.resources import PRICE_FIELDS
 
+_MAX_DIFF_CHARS = 12000  # Bounded per candidate; at most 50 candidates per capture.
+
 
 def _iso(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, UTC).isoformat()
 
 
-def _bounded_str_list(raw: Any, *, max_items: int = 12, max_chars: int = 400) -> list[str]:
+def _bounded_text(text: str, max_chars: int) -> str:
+    """Bound report text at a word boundary so a cut never lands mid-word."""
+    if len(text) <= max_chars:
+        return text
+    head = text[:max_chars]
+    cut = head.rfind(" ")
+    return (head[:cut] if cut > max_chars // 2 else head).rstrip() + " …"
+
+
+def _bounded_str_list(raw: Any, *, max_items: int = 12, max_chars: int = 2000) -> list[str]:
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -29,8 +41,45 @@ def _bounded_str_list(raw: Any, *, max_items: int = 12, max_chars: int = 400) ->
         if isinstance(item, str):
             text = item.strip()
             if text:
-                out.append(text[:max_chars])
+                out.append(_bounded_text(text, max_chars))
     return out
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _case_scores(raw: Any, *, max_items: int = 64) -> dict[str, float]:
+    """Bounded per-case evaluator scores, in the evaluator's own order."""
+    if not isinstance(raw, dict):
+        return {}
+    cases: dict[str, float] = {}
+    for name, score in list(raw.items())[:max_items]:
+        number = _finite(score)
+        if isinstance(name, str) and name.strip() and number is not None:
+            cases[name.strip()[:80]] = number
+    return cases
+
+
+def _median_ms(feedback: dict[str, Any]) -> float | None:
+    """Median latency only when the evaluator itself reported one.
+
+    An explicit ``median_ms`` is taken as given. A bare ``elapsed_ms`` counts only
+    when the evaluator's own summary names it a median; otherwise it stays an
+    ordinary metric and the report does not relabel it.
+    """
+    explicit = _finite(feedback.get("median_ms"))
+    if explicit is not None and explicit >= 0:
+        return explicit
+    summary = feedback.get("summary")
+    elapsed = _finite(feedback.get("elapsed_ms"))
+    names_median = isinstance(summary, str) and "median" in summary.lower()
+    if elapsed is not None and elapsed >= 0 and names_median:
+        return elapsed
+    return None
 
 
 def _extract_brain(db: sqlite3.Connection, campaign: str) -> dict[str, Any]:
@@ -84,7 +133,7 @@ def _extract_brain(db: sqlite3.Connection, campaign: str) -> dict[str, Any]:
                         and not isinstance(entry.get("hit_rate"), bool)
                         else None
                     ),
-                    "rationale": str(entry.get("rationale") or "")[:800],
+                    "rationale": _bounded_text(str(entry.get("rationale") or ""), 800),
                     "content": str(entry.get("content") or "")[:4000],
                 }
             )
@@ -335,10 +384,16 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             if isinstance(feedback.get("summary"), str):
                 summary = feedback["summary"].strip()
                 if summary:
-                    obs_data["summary"] = summary[:320]
+                    obs_data["summary"] = _bounded_text(summary, 320)
             failing = _bounded_str_list(feedback.get("failing_tests"), max_items=8, max_chars=80)
             if failing:
                 obs_data["failing_tests"] = failing
+            cases = _case_scores(feedback.get("case_scores"))
+            if cases:
+                obs_data["case_scores"] = cases
+            median = _median_ms(feedback)
+            if median is not None:
+                obs_data["median_ms"] = median
         elapsed = result.get("elapsed_seconds")
         if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
             obs_data["elapsed_seconds"] = float(elapsed)
@@ -350,6 +405,9 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             }
             if numeric_metrics:
                 obs_data["metrics"] = numeric_metrics
+            pass_rate = _finite(raw_metrics.get("pass_rate"))
+            if pass_rate is not None and 0.0 <= pass_rate <= 1.0:
+                obs_data["pass_rate"] = pass_rate
         if isinstance(result.get("failure_class"), str) and result["failure_class"]:
             obs_data["failure_class"] = result["failure_class"]
         observations.append(
@@ -375,7 +433,15 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         if isinstance(candidate["family"], str) and candidate["family"].strip():
             entry["family"] = candidate["family"].strip()[:64]
         if isinstance(candidate["diff"], str) and candidate["diff"].strip():
-            entry["diff_preview"] = candidate["diff"][:4000]
+            diff = candidate["diff"]
+            if len(diff) > _MAX_DIFF_CHARS:
+                # Clip on a line boundary and say how much is missing; never a silent half line.
+                head = diff[:_MAX_DIFF_CHARS]
+                cut = head.rfind("\n")
+                entry["diff_preview"] = head[:cut] if cut > 0 else head
+                entry["diff_omitted_chars"] = len(diff) - len(entry["diff_preview"])
+            else:
+                entry["diff_preview"] = diff
         if isinstance(candidate["params"], str) and candidate["params"] not in ("", "{}"):
             try:
                 parsed_params = json.loads(candidate["params"])

@@ -83,6 +83,37 @@ try {
       }
     }
     if (route === "/") {
+      // Press composition holds in every theme: display title, ruled hero, one raised panel.
+      const press = await page.evaluate(() => {
+        const style = selector => getComputedStyle(document.querySelector(selector));
+        return {
+          title: parseFloat(style(".wb-page-title h1").fontSize),
+          heroBackground: style(".wb-stat").backgroundColor,
+          heroColumns: style(".wb-hero-grid").gridTemplateColumns.split(" ").length,
+          headRule: style(".wb-panel-head").borderBottomWidth,
+          raised: [...document.querySelectorAll(".wb-panel")]
+            .filter(el => getComputedStyle(el).boxShadow !== "none").length,
+          score: style(".leader-score").color, ink: style("body").color,
+          svgText: document.querySelectorAll("svg text").length,
+        };
+      });
+      assert.ok(press.title >= 28 && press.title <= 40, "Display page title");
+      assert.equal(press.heroBackground, "rgba(0, 0, 0, 0)", "Hero strip is unboxed");
+      assert.equal(press.heroColumns, 4);
+      assert.equal(press.headRule, "1px");
+      assert.equal(press.raised, 1, "Only the leaderboard is a raised sheet");
+      assert.equal(press.score, press.ink, "Scores print in ink, not the accent");
+      assert.equal(press.svgText, 0, "No scaled SVG text");
+      await page.locator(".wb-rank-row").first().click();
+      await page.locator("#candidate-drawer[open]").waitFor();
+      const first = await page.locator("[data-drawer-id]").textContent();
+      await page.keyboard.press("j");
+      assert.notEqual(await page.locator("[data-drawer-id]").textContent(), first, "J steps forward");
+      await page.keyboard.press("k");
+      assert.equal(await page.locator("[data-drawer-id]").textContent(), first, "K steps back");
+      await page.locator("#candidate-drawer .wb-chip-link").first().click();
+      assert.notEqual(await page.locator("[data-drawer-id]").textContent(), first, "Parent chip");
+      await page.locator("#candidate-drawer [data-close-dialog]").click();
       await page.locator("[data-tab=trials]").click();
       assert.ok(await page.locator("[data-panel=trials]").isVisible());
       await page.locator("[data-tab=brain]").click();
@@ -114,6 +145,15 @@ try {
     }
     await page.setViewportSize({width: 390, height: 844});
     await noOverflow();
+    if (route === "/") {
+      await page.locator("details.wb-more:not([open])").waitFor({state: "attached"});
+      const header = await page.locator("header.wb-header").boundingBox();
+      assert.ok(header.height <= 60, "Mobile header is one row");
+      await page.locator(".wb-more > summary").click();
+      assert.ok(await page.locator("[data-open-audit]").first().isVisible(), "Overflow menu opens");
+      await page.locator(".wb-more > summary").click();
+      assert.ok(await page.locator(".wb-dock").isVisible(), "Mobile dock visible");
+    }
     await page.screenshot({path: resolve(output, route === "/" ? "fixture-report-mobile.png" : "fixture-inventory-mobile.png"), fullPage: true});
     await page.setViewportSize({width: 1440, height: 1000});
   }
@@ -131,7 +171,8 @@ try {
       const status = document.querySelector("#status").textContent;
       return status.startsWith("Read-only capture") && /\d+ trials?/.test(status);
     });
-    for (const name of ["pop", "night"]) {
+    // Night first, so the remaining view captures are taken in Pop.
+    for (const name of ["night", "pop"]) {
       await theme(page, name);
       await frame.locator("body.overprint-" + name).waitFor();
       await frame.locator("html").evaluate(() => document.fonts.ready);
@@ -143,6 +184,12 @@ try {
     }
     await frame.locator(".wb-rank-row").first().click();
     await frame.locator("#candidate-drawer[open]").waitFor();
+    const leader = await frame.locator("[data-drawer-id]").textContent();
+    await page.keyboard.press("j");
+    assert.notEqual(await frame.locator("[data-drawer-id]").textContent(), leader,
+      "J steps through the leaderboard inside the sandboxed frame");
+    await page.keyboard.press("k");
+    assert.equal(await frame.locator("[data-drawer-id]").textContent(), leader);
     await page.screenshot({path: resolve(output, "swarm-run-drawer.png")});
     await frame.locator("#candidate-drawer [data-close-dialog]").click();
     await page.locator("[data-shell-tab=trials]").click();
@@ -163,6 +210,11 @@ try {
     );
     assert.equal(outerOverflowY, false, "Mobile shell avoids double outer vertical scrollbar");
     assert.ok(await page.locator("#shell-dock").isVisible(), "Mobile bottom dock visible");
+    const bar = await page.locator("#shell-bar").boundingBox();
+    assert.ok(bar.height <= 60, "Mobile shell header is one row");
+    assert.equal(await page.locator("#shell-bar details.wb-more").evaluate(el => el.open), false,
+      "Secondary shell actions fold into the overflow menu");
+    assert.equal(await page.locator("#refresh").isVisible(), false);
     await page.screenshot({path: resolve(output, "swarm-run-mobile.png")});
     receipts.push({live: true, status: await page.locator("#status").textContent(),
       campaign: await page.locator("#campaign").inputValue()});
