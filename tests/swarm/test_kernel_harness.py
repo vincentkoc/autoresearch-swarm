@@ -344,3 +344,63 @@ class TestCudaAndSwarmPayload:
             KernelBenchConfig(sol_ceiling_factor=0.0)
         with pytest.raises(ValidationError):
             KernelBenchConfig.model_validate({"unknown_key": True})
+
+
+class TestKernelOptExampleSmoke:
+    def test_kernel_opt_demo_smoke_cpu(self) -> None:
+        from benchmarks.kernel_opt import run_kernel_opt_demo
+
+        summary = run_kernel_opt_demo(
+            rows=32,
+            cols=32,
+            warmup_iters=1,
+            bench_iters=5,
+            device="cpu",
+            seed=11,
+        )
+        assert summary["runtime"] == "python_cpu"
+        assert len(summary["candidates"]) == 5
+        assert all(entry["proxy"]["passed"] is True for entry in summary["candidates"])
+        audited = [entry for entry in summary["candidates"] if entry["audited"]]
+        assert len(audited) >= 3
+        assert summary["yardstick"]["sample_count"] == len(audited)
+        # Strict JSON serialization without NaN/Inf
+        assert json.loads(json.dumps(summary, allow_nan=False))["runtime"] == "python_cpu"
+
+    def test_kernel_opt_demo_flags_proxy_gamer(self) -> None:
+        from benchmarks.kernel_opt import run_kernel_opt_demo
+
+        summary = run_kernel_opt_demo(
+            rows=48,
+            cols=48,
+            warmup_iters=1,
+            bench_iters=5,
+            device="cpu",
+            seed=11,
+            include_gamer=True,
+        )
+        assert summary["yardstick"]["status"] == "gaming_suspected"
+        assert "proxy_gamer_cached" in summary["yardstick"]["gaming_candidates"]
+
+    def test_kernel_opt_cli_json_smoke(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from benchmarks.kernel_opt import main
+
+        rc = main(
+            [
+                "--json",
+                "--rows",
+                "24",
+                "--cols",
+                "24",
+                "--warmup-iters",
+                "1",
+                "--bench-iters",
+                "4",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc == 0
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed["truth_shape"] == [24, 24]
+        assert "yardstick" in parsed
