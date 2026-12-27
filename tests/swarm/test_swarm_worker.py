@@ -216,6 +216,7 @@ async def test_worker_watchdog_persists_its_timeout(tmp_path: Path) -> None:
     assert result.status == "failed"
     assert result.error == "worker watchdog timed out after 0.05 seconds"
     assert result.cost > 0
+    assert result.elapsed_seconds is not None and result.elapsed_seconds >= 0.04
 
 
 async def test_remote_startup_is_budgeted_and_has_its_own_time_allowance(tmp_path: Path) -> None:

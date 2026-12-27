@@ -47,16 +47,22 @@ def test_both_run_commands_emit_elapsed_progress_and_respect_quiet(
         assert "[4/5]" in err and "★ BEST" in err
 
 
-def test_progress_elapsed_is_monotonic_invocation_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    ticks = iter((10.0, 11.25, 16.0))
-    monkeypatch.setattr("research_swarm.swarm.cli_status.time.monotonic", lambda: next(ticks))
+def test_progress_elapsed_uses_measured_result_not_callback_time() -> None:
     stream = io.StringIO()
     printer = make_progress_printer(stream=stream)
     assert printer is not None
-    printer(_make_result("ok", metrics={"score": 1.0}), None, 1, 2)
-    printer(_make_result("bad", status="failed", error="bad score"), None, 2, 2)
-    assert "elapsed=1.2s" in stream.getvalue()
-    assert "elapsed=6.0s" in stream.getvalue()
+    printer(replace(_make_result("ok", metrics={"score": 1.0}), elapsed_seconds=6.0), None, 1, 3)
+    printer(
+        replace(_make_result("bad", status="failed", error="bad score"), elapsed_seconds=1.25),
+        None,
+        2,
+        3,
+    )
+    printer(_make_result("old", metrics={"score": 1.0}), None, 3, 3)
+    lines = stream.getvalue().splitlines()
+    assert "elapsed=6.0s" in lines[0]
+    assert "elapsed=1.2s" in lines[1]
+    assert "elapsed=" not in lines[2]
 
 
 async def test_static_and_audit_rejections_survive_resume_without_reauditing(
@@ -194,3 +200,20 @@ def test_novelty_index_matches_exhaustive_scan_after_replacements_and_exclusions
         for key, bucket in flt._exact.items():
             assert bucket
             assert all(flt._fingerprints[cid] == key for cid in bucket)
+
+
+def test_novelty_exact_ties_keep_original_registration_order_after_overwrite() -> None:
+    flt = NoveltyFilter(0.8)
+    first = Candidate(candidate_id="first", text="alpha beta gamma delta")
+    second = Candidate(candidate_id="second", text="one two three four")
+    third = replace(second, candidate_id="third")
+    for candidate in (first, second, third):
+        flt.register(candidate)
+    flt.register(replace(first, text=second.text))
+    assert flt.is_novel(second) == (False, 1.0, "first")
+    assert flt.check_and_register(second) == (False, 1.0, "first")
+    # Moving out of and back into a bucket must not change original precedence.
+    flt.register(first)
+    assert flt.is_novel(second) == (False, 1.0, "second")
+    flt.register(replace(first, text=second.text))
+    assert flt.is_novel(third) == (False, 1.0, "first")

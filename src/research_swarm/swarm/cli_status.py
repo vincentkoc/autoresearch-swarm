@@ -74,7 +74,6 @@ def format_trial_progress(
     max_trials: int,
     *,
     metric: str | None = None,
-    elapsed_seconds: float | None = None,
 ) -> str:
     """Format one crisp stderr progress line for a completed attempt."""
     candidate = result.attempt.trial.candidate
@@ -95,8 +94,8 @@ def format_trial_progress(
         elif is_best:
             parts.append("★ BEST")
 
-    if elapsed_seconds is not None:
-        parts.append(f"elapsed={max(0.0, elapsed_seconds):.1f}s")
+    if result.elapsed_seconds is not None:
+        parts.append(f"elapsed={result.elapsed_seconds:.1f}s")
     parts.append(f"op={candidate.operator}")
     parts.append(f"id={candidate.candidate_id}")
 
@@ -118,7 +117,6 @@ def make_progress_printer(
     if quiet:
         return None
     target = stream if stream is not None else sys.stderr
-    started = time.monotonic()
 
     def _emit(result: Result, incumbent: Ranked | None, completed: int, max_trials: int) -> None:
         line = (
@@ -128,7 +126,6 @@ def make_progress_printer(
                 completed,
                 max_trials,
                 metric=metric,
-                elapsed_seconds=time.monotonic() - started,
             )
             + "\n"
         )

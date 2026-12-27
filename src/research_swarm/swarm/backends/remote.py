@@ -94,7 +94,9 @@ async def run(request_data: dict[str, Any]) -> None:
     with observe_starts(announce if request_data.get("acknowledge_start") else None):
         result = await LocalBackend(1, device=request_data["device"]).execute(spec, attempt)
     fields = asdict(result)
-    del fields["attempt"]
+    del fields["attempt"], fields["elapsed_seconds"]
+    # The caller WorkerLoop measures the whole backend execution. Keep this wire
+    # shape readable by older callers, whose Result rejects unknown fields.
     if not request_data.get("attempt_telemetry"):
         del fields["failure_class"]
     print(

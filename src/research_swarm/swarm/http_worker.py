@@ -23,7 +23,7 @@ class HTTPWorkerQueue:
     def __init__(self, http: httpx.Client, token: str) -> None:
         self.http = http
         self.token = token
-        self.claims: dict[str, tuple[str, bool]] = {}
+        self.claims: dict[str, tuple[str, bool, bool]] = {}
 
     def _post(self, route: str, token: str, **kwargs: Any) -> httpx.Response:
         return self.http.post(
@@ -50,14 +50,18 @@ class HTTPWorkerQueue:
         attempt = TypeAdapter(Attempt).validate_python(data["attempt"])
         if attempt.worker_id != worker_id or attempt.trial.campaign_id != campaign_id:
             raise ValueError("Controller returned an attempt for another worker or campaign")
-        self.claims[attempt.attempt_id] = data["token"], data.get("attempt_telemetry") is True
+        self.claims[attempt.attempt_id] = (
+            data["token"],
+            data.get("attempt_telemetry") is True,
+            data.get("execution_timing") is True,
+        )
         return attempt
 
     def workload_started(self, attempt_id: str) -> None:
         entry = self.claims.get(attempt_id)
         if entry is None:
             return
-        token, supported = entry
+        token, supported, _ = entry
         if supported:
             response = self._post(attempt_id + "/started", token)
             if response.status_code != 410:
@@ -67,7 +71,7 @@ class HTTPWorkerQueue:
         entry = self.claims.get(attempt_id)
         if entry is None:
             return False
-        token, _ = entry
+        token, _, _ = entry
         response = self._post(attempt_id + "/heartbeat", token)
         if response.status_code == 410 or response.raise_for_status().json() is False:
             self.claims.pop(attempt_id, None)
@@ -79,9 +83,11 @@ class HTTPWorkerQueue:
         route = attempt_id + "/report"
         payload = asdict(result)
         del payload["attempt"], payload["cost"]
-        token, supported = self.claims[attempt_id]
+        token, supported, timing_supported = self.claims[attempt_id]
         if not supported:
             del payload["failure_class"]
+        if not timing_supported:
+            del payload["elapsed_seconds"]
         try:
             response = self._post(route, token, json=payload)
         except httpx.TransportError:

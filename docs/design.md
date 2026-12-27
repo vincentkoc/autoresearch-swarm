@@ -78,6 +78,19 @@ number and start time. The worker renews its heartbeat during execution.
 An attempt produces an observation with a status, metrics, diagnostic
 output and measured usage. Failed and lost attempts remain in the archive.
 
+`Result.elapsed_seconds` optionally records the worker-measured monotonic wall
+duration of `backend.execute`, including backend startup and cancellation cleanup.
+It excludes queue/proposal time, the pre-execution hook and result callback delays.
+Each concurrent attempt/retry owns its clock. The existing observation JSON stores
+this additive field; older observations default to `None`. A failed hook or heartbeat
+expiry without a worker measurement leaves it unavailable. HTTP claims advertise
+`execution_timing` so new workers omit the field for older strict report endpoints;
+new endpoints accept missing timing from older workers. Schema and protocol versions
+are unchanged. SSH/SkyPilot backend responses retain their old wire shape; the
+calling worker measures the complete backend execution instead. Timing is diagnostic,
+not a client-supplied override of billing: the existing meter and controller-owned
+charge calculation retain their semantics.
+
 | Status | Interpretation |
 | --- | --- |
 | `ok` | The task produced its required metric and completed |

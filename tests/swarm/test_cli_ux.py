@@ -258,8 +258,7 @@ def _populate_diff_store(
     return store
 
 
-def test_format_trial_progress_ok_best_and_fail(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("research_swarm.swarm.cli_status.time.monotonic", lambda: 100.0)
+def test_format_trial_progress_ok_best_and_fail() -> None:
     best_result = _make_result("indexed-query", metrics={"score": 4.8249})
     incumbent = Ranked(result=best_result, score=4.8249, replicates=1)
 
@@ -292,10 +291,7 @@ def test_format_trial_progress_ok_best_and_fail(monkeypatch: pytest.MonkeyPatch)
     printer = make_progress_printer(quiet=False, stream=buf)
     assert printer is not None
     printer(best_result, incumbent, 3, 20)
-    assert (
-        buf.getvalue()
-        == format_trial_progress(best_result, incumbent, 3, 20, elapsed_seconds=0.0) + "\n"
-    )
+    assert buf.getvalue() == format_trial_progress(best_result, incumbent, 3, 20) + "\n"
 
 
 def test_apply_spec_overrides_does_not_mutate_original_spec() -> None:

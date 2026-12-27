@@ -154,6 +154,8 @@ class Result:
     peak_vram_mib: float | None = None
     failure_class: FailureClass | None = None
     feedback: dict[str, Any] = field(default_factory=dict)
+    # Worker-measured backend execution wall time; absent on historical/expired results.
+    elapsed_seconds: float | None = None
 
 
 class Proposer(Protocol):

@@ -280,8 +280,14 @@ their versioned reference when inspecting an existing manifest-based run.
 
 Both `research run` and `research swarm run` print per-result progress to stderr;
 `--quiet` suppresses these lines while leaving the JSON result on stdout.
-`elapsed=...s` is monotonic time since this invocation's progress callback was
-created, including proposal/evaluation waiting, not cumulative campaign age.
+`elapsed=...s` is that attempt's backend execution wall duration, measured by the
+worker with a monotonic clock. It includes backend startup and teardown but excludes
+proposal generation, queue waiting, pre-execution panel hooks and callback delivery.
+Concurrent attempts have independent durations; retries show their own attempt time.
+The duration is stored with the result and survives resume. Older results, heartbeat
+expiry without a worker report, and failures before execution omit elapsed time.
+New HTTP workers send timing only when the controller advertises support; older
+workers/controllers remain compatible, without synthesizing missing measurements.
 
 Local `research status` (including `--json`) and `research watch` display the latest
 durable search-memory checkpoint: refresh count, observations since refresh, active

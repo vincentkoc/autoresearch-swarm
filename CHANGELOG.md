@@ -15,6 +15,11 @@
   state in SQLite event checkpoints. Resume replays the checkpoint prefix before
   restoring memory, then consumes newer results once. Old campaigns still replay
   normally; no schema-version bump or new table is required.
+- Measure per-attempt backend execution wall duration in the worker and persist it
+  as optional result metadata. Progress excludes proposal/hook/callback time; older
+  records omit unavailable timing. HTTP workers negotiate support without changing
+  schema/protocol versions or billing controls.
+- Preserve novelty closest-ID insertion-order ties when overwriting registered IDs.
 - Both `research run` and `research swarm run` now emit elapsed progress on stderr
   and honor `--quiet`. Local status/watch include bounded search-memory summaries
   and durable static/audit verifier rejection counts. Audit-rejected recipes remain

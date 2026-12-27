@@ -7,7 +7,7 @@ import contextlib
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
@@ -31,6 +31,11 @@ from research_swarm.swarm.resources import (
 @runtime_checkable
 class _DeviceBackend(Protocol):
     def for_device(self, device: str) -> Backend: ...
+
+
+@dataclass
+class _ExecutionTiming:
+    elapsed_seconds: float | None = None
 
 
 class _ExpiredAttempt(Exception):
@@ -142,6 +147,7 @@ class WorkerLoop:
             if attempt is None:
                 return False
             started = time.monotonic()
+            timing = _ExecutionTiming()
             try:
                 result = await self._supervise(
                     spec,
@@ -150,6 +156,7 @@ class WorkerLoop:
                     started,
                     dispatch_spec.trial_timeout_seconds,
                     before_execute,
+                    timing,
                 )
             except asyncio.CancelledError:
                 # The backend has unwound and stopped its command group.
@@ -161,6 +168,7 @@ class WorkerLoop:
                         error="worker cancelled",
                         cost=cost,
                         failure_class="cancelled",
+                        elapsed_seconds=timing.elapsed_seconds,
                     )
                 )
                 raise
@@ -185,6 +193,7 @@ class WorkerLoop:
         started: float,
         deadline: float,
         before_execute: Callable[[Attempt], Awaitable[None]] | None,
+        timing: _ExecutionTiming,
     ) -> Result | None:
         async def heartbeat() -> None:
             while True:
@@ -207,7 +216,11 @@ class WorkerLoop:
                         if before_execute is not None:
                             await before_execute(attempt)
                         with observe_starts(getattr(self.store, "workload_started", None)):
-                            result = await backend.execute(spec, attempt)
+                            execution_started = time.monotonic()
+                            try:
+                                result = await backend.execute(spec, attempt)
+                            finally:
+                                timing.elapsed_seconds = time.monotonic() - execution_started
                     if result.attempt != attempt:
                         raise ValueError("backend returned a result for a different claim")
                     cost = self.meter.charge(
@@ -274,7 +287,9 @@ class WorkerLoop:
         except* _ExpiredAttempt:
             # A replacement owns the trial. TaskGroup cancelled and drained execute().
             result = None
-        return result
+        return (
+            replace(result, elapsed_seconds=timing.elapsed_seconds) if result is not None else None
+        )
 
     async def run(
         self, spec: CampaignSpec, *, stop: asyncio.Event, poll_seconds: float = 0.25

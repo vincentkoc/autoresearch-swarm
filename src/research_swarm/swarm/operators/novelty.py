@@ -253,6 +253,7 @@ class NoveltyFilter:
         self._lock = threading.Lock()
         self._fingerprints: dict[str, Fingerprint] = {}
         self._exact: dict[Fingerprint, list[str]] = {}
+        self._registration_order: dict[str, int] = {}
 
     def fingerprint(
         self,
@@ -321,10 +322,14 @@ class NoveltyFilter:
                     self._exact[previous] = with_removed
                 else:
                     del self._exact[previous]
+        self._registration_order.setdefault(cid, len(self._registration_order))
         self._fingerprints[cid] = fp
         bucket = self._exact.setdefault(fp, [])
         if cid not in bucket:
             bucket.append(cid)
+            if previous is not None:
+                # Overwriting a dict key retains its original scan position.
+                bucket.sort(key=self._registration_order.__getitem__)
 
     def _max_similarity_locked(
         self, fp: Fingerprint, *, exclude_id: str | None = None

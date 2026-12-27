@@ -218,6 +218,7 @@ def test_remote_worker_cli_executes_local_argv_and_publishes(tmp_path: Path) -> 
         assert json.loads(process.stdout) == {"worker_id": "worker-1", "ran": True}
     (result,) = store.results("test")
     assert result.status == "ok" and result.metrics == {"loss": 2.0}
+    assert result.elapsed_seconds is not None and result.elapsed_seconds > 0
     with sqlite3.connect(path) as queue:
         assert queue.execute(
             "SELECT attempt_id FROM swarm_events WHERE kind='workload_started'"

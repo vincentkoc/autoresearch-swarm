@@ -40,6 +40,7 @@ class Observation(BaseModel):
     output_tokens: int = Field(default=0, ge=0, strict=True)
     peak_vram_mib: float | None = Field(default=None, ge=0)
     failure_class: FailureClass | None = None
+    elapsed_seconds: FiniteFloat | None = Field(default=None, ge=0)
     feedback: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("feedback")
@@ -174,6 +175,7 @@ def worker_router(database: Path, grant: WorkerGrant | Sequence[WorkerGrant]) ->
             "attempt": asdict(attempt),
             "token": _attempt_token(grant_item, worker_id, attempt.attempt_id),
             "attempt_telemetry": True,
+            "execution_timing": True,
         }
 
     @router.post("/{attempt_id}/started", dependencies=attempt_secured)
