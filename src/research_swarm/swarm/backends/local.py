@@ -348,7 +348,11 @@ class LocalBackend:
             run_cwd = workspace
             workspace_resolved = workspace.resolve()
             env["SWARM_WORKDIR"] = str(workspace)
-            extra_paths: list[str] = [str(workspace_resolved)]
+            extra_paths: list[str] = []
+            workspace_src = workspace_resolved / "src"
+            if workspace_src.is_dir():
+                extra_paths.append(str(workspace_src))
+            extra_paths.append(str(workspace_resolved))
             for arg in spec.command[1:]:
                 if arg in ("-c", "-m"):
                     break
