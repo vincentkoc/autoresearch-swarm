@@ -118,12 +118,7 @@ async function assertPanel(cdp, panel, width) {
       title: document.title,
       background: getComputedStyle(document.body).backgroundColor,
       width: innerWidth,
-      height: innerHeight,
-      pageHeight: document.documentElement.scrollHeight,
       headerHeight: document.querySelector('header').getBoundingClientRect().height,
-      graphWidth: document.querySelector('.graph-panel').getBoundingClientRect().width,
-      sidebarWidth: document.querySelector('.sidebar').getBoundingClientRect().width,
-      rightWidth: document.querySelector('.right').getBoundingClientRect().width,
       documentWidth: document.documentElement.scrollWidth,
       bodyWidth: document.body.scrollWidth,
       panels: Object.fromEntries([...document.querySelectorAll('[data-panel]')]
@@ -135,21 +130,24 @@ async function assertPanel(cdp, panel, width) {
       tealEdges: document.querySelectorAll('.lineage path[stroke="#168273"]').length,
       failed: document.body.textContent.includes('synthetic-run-A-trial-failed'),
       unscored: document.body.textContent.includes('synthetic-run-A-trial-unscored'),
+      links: [...document.querySelectorAll('a')].map(a => a.href),
     };
   })()`);
   assert.equal(state.title, title);
   assert.equal(state.background, 'rgb(250, 250, 248)', 'Off-white body background');
   assert.equal(state.width, width);
   if (width === 1440) {
-    assert.equal(state.headerHeight, 52, 'Compact header, not a report masthead');
-    assert.ok(state.pageHeight <= state.height, 'Desktop workspace fits one viewport');
-    assert.ok(state.graphWidth > state.width * .5, 'Graph dominates the workspace');
-    assert.ok(state.sidebarWidth < state.width * .2, 'Narrow context rail');
-    assert.ok(state.rightWidth > state.width * .25, 'Readable leaderboard and activity rail');
+    assert.ok(state.headerHeight <= 60, 'Compact unified header bar');
+    assert.ok(state.links.includes('https://github.com/vincentkoc/autoresearch-swarm'));
   }
   assert.ok(state.documentWidth <= width, `Document overflow: ${JSON.stringify(state)}`);
   assert.ok(state.bodyWidth <= width, `Body overflow: ${JSON.stringify(state)}`);
-  assert.deepEqual(state.panels, { score: panel === 'score', lineage: panel === 'lineage' });
+  assert.deepEqual(state.panels, {
+    overview: panel === 'overview',
+    trials: panel === 'trials',
+    lineage: panel === 'lineage',
+    brain: panel === 'brain',
+  });
   assert.deepEqual(state.selected, [panel]);
   assert.equal(state.nodes, 50, 'All scored and unscored candidates remain in the campaign');
   assert.equal(state.greyEdges + state.tealEdges, 49, 'All captured parent paths remain');
@@ -158,71 +156,13 @@ async function assertPanel(cdp, panel, width) {
   assert.deepEqual(cdp.errors, [], 'No page exceptions, CSP violations or browser log errors');
 }
 
-async function testRails(cdp, width) {
-  const initial = await cdp.evaluate("({left: document.querySelector('.sidebar').getBoundingClientRect().width, right: document.querySelector('.right').getBoundingClientRect().width, links: [...document.querySelectorAll('a')].map(a=>a.href)})");
-  assert.ok(initial.links.includes('https://github.com/vincentkoc/autoresearch-swarm'));
-  for (const side of ['left', 'right']) {
-    const selector = side === 'left' ? '.sidebar' : '.right';
-    const railWidth = () => cdp.evaluate("document.querySelector('" + selector + "').getBoundingClientRect().width");
-    const toggle = () => cdp.evaluate('document.querySelector(\'[data-toggle="' + side + '"]\').click()');
-    await toggle();
-    assert.equal(await railWidth(), 0, 'Rail collapses completely');
-    if (width === 1440) {
-      assert.ok(await cdp.evaluate("document.querySelector('.graph-panel').getBoundingClientRect().width")
-        > width * .5, 'Collapsing a rail preserves graph placement');
-    }
-    await toggle();
-    assert.ok(await railWidth() > 0);
-    if (width !== 1440) continue;
-    const point = await cdp.evaluate('(function(){const r=document.querySelector(\'[data-resize="' + side + '"]\').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
-    const delta = side === 'left' ? 40 : -40;
-    await cdp.send('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
-    await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:point.x+delta, y:point.y, button:'left', buttons:1});
-    await cdp.send('Input.dispatchMouseEvent', {type:'mouseReleased', x:point.x+delta, y:point.y, button:'left', clickCount:1});
-    const resized = await railWidth();
-    assert.ok(Math.abs(resized - initial[side] - 40) < 2, 'Pointer drag resizes rail');
-    await cdp.evaluate('document.querySelector(\'[data-resize="' + side + '"]\').focus()');
-    const key = side === 'left' ? 'ArrowLeft' : 'ArrowRight';
-    await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key, code:key});
-    await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', key, code:key});
-    assert.ok(Math.abs(await railWidth() - resized + 20) < 2, 'Keyboard resizes rail');
-    await cdp.evaluate("document.querySelector('main').style.removeProperty('--" + side + "-width')");
-  }
-  if (width === 1440) {
-    for (const side of ['left', 'right']) {
-      const opposite = side === 'left' ? 'right' : 'left';
-      const dragWide = async target => {
-        const point = await cdp.evaluate('(function(){const r=document.querySelector(\'[data-resize="' + target + '"]\').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
-        const x = point.x + (target === 'left' ? 1000 : -1000);
-        await cdp.send('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
-        await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x, y:point.y, button:'left', buttons:1});
-        await cdp.send('Input.dispatchMouseEvent', {type:'mouseReleased', x, y:point.y, button:'left', clickCount:1});
-      };
-      const toggle = () => cdp.evaluate('document.querySelector(\'[data-toggle="' + side + '"]\').click()');
-      await dragWide(side);
-      await toggle();
-      await dragWide(opposite);
-      await toggle();
-      assert.ok(await cdp.evaluate("document.querySelector('.graph-panel').getBoundingClientRect().width") >= 280,
-        'Restoring a wide collapsed rail preserves the graph minimum');
-      await cdp.evaluate("document.querySelector('main').style.removeProperty('--left-width'); document.querySelector('main').style.removeProperty('--right-width')");
-    }
-  }
-  if (width === 1440) for (const side of ['left','right']) {
-    const selector='.layout-'+side;
-    const initialHeight=await cdp.evaluate('document.querySelector("'+selector+' .layout-section").getBoundingClientRect().height');
-    const point=await cdp.evaluate('(()=>{const r=document.querySelector("'+selector+' .section-splitter").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
-    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',clickCount:1});
-    await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y+30,button:'left',buttons:1});
-    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x,y:point.y+30,button:'left',clickCount:1});
-    const height=await cdp.evaluate('document.querySelector("'+selector+' .layout-section").getBoundingClientRect().height');
-    assert.ok(Math.abs(height-initialHeight-30)<2,'Section pointer resize includes padding');
-    await cdp.evaluate('document.querySelector("'+selector+' .section-splitter").focus()');
-    await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowUp',code:'ArrowUp'});
-    await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'ArrowUp',code:'ArrowUp'});
-    assert.ok(Math.abs(await cdp.evaluate('document.querySelector("'+selector+' .layout-section").getBoundingClientRect().height')-height+20)<2,'Section keyboard resize');
-  }
-  await cdp.evaluate('document.querySelector("[data-layout-reset]").click();document.activeElement.blur(); window.scrollTo(0, 0)');
+async function testDrawers(cdp) {
+  await cdp.evaluate("document.querySelector('[data-open-audit]').click()");
+  assert.equal(await cdp.evaluate("document.querySelector('#audit-drawer').open"), true,
+    'Audit slide-over opens cleanly');
+  await cdp.evaluate("document.querySelector('#audit-drawer [data-close-dialog]').click()");
+  assert.equal(await cdp.evaluate("document.querySelector('#audit-drawer').open"), false,
+    'Audit slide-over closes cleanly');
 }
 
 async function screenshot(cdp, name) {
@@ -307,17 +247,23 @@ async function main() {
       await waitUntil(() => cdp.loaded.has(navigation.loaderId), 'Demo load');
       assert.equal(await cdp.evaluate('location.href'), demo.href);
       await settle(cdp);
-      await assertPanel(cdp, 'score', width);
-      await testRails(cdp, width);
-      await assertPanel(cdp, 'score', width);
+      await assertPanel(cdp, 'overview', width);
+      await testDrawers(cdp);
+      await assertPanel(cdp, 'overview', width);
       assert.equal(await cdp.evaluate("document.querySelectorAll('.score [data-series=best-observed]').length"), 1);
       assert.equal(await cdp.evaluate("document.querySelectorAll('.score [data-observation]').length"), 48);
       await screenshot(cdp, height === 700 ? 'score-short-desktop.png' :
         width === 1440 ? 'score-desktop.png' : 'score-mobile.png');
-      // Use the actual tab keyboard interaction, not an implementation helper.
-      await cdp.evaluate("document.querySelector('[data-tab=score]').focus()");
-      await cdp.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight'});
-      await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight'});
+      // Use the actual tab keyboard interaction on desktop or dock on mobile.
+      if (width === 1440) {
+        await cdp.evaluate("document.querySelector('[data-tab=overview]').focus()");
+        for (let step = 0; step < 2; step++) {
+          await cdp.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight'});
+          await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight'});
+        }
+      } else {
+        await cdp.evaluate("document.querySelector('[data-dock-tab=lineage]').click()");
+      }
       await assertPanel(cdp, 'lineage', width);
       assert.ok(await cdp.evaluate(`[...document.querySelectorAll('[data-parent]')].every(edge => {
         const id = edge.getAttribute('marker-end').slice(5, -1);
@@ -330,9 +276,13 @@ async function main() {
       await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter'});
       assert.match(await cdp.evaluate("document.querySelector('.graph-selection').textContent"),
         /synthetic-run-A-candidate-0/, 'Keyboard point inspection shows exact candidate');
+      assert.equal(await cdp.evaluate("document.querySelector('#candidate-drawer').open"), true,
+        'Selecting node opens candidate drawer');
+      await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
       assert.equal(await cdp.evaluate("document.querySelectorAll('[data-highlighted=true]').length"), 0,
         'Selecting root highlights no unrelated edges');
       await cdp.evaluate("document.querySelectorAll('.chart-node')[3].dispatchEvent(new MouseEvent('click'))");
+      await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
       const inspected = await cdp.evaluate(`[...document.querySelectorAll('[data-highlighted=true]')]
         .map(edge => [edge.dataset.parent, edge.dataset.child, +edge.getAttribute('stroke-opacity')])`);
       assert.ok(inspected.length > 0 && inspected.every(edge => edge[2] === .95),
@@ -354,8 +304,8 @@ async function main() {
       .filter(run=>!run.hidden).map(run=>run.dataset.run)`);
     assert.deepEqual(selectedRuns, ['1', '1', '1', '1', '1'],
       'Campaign switch updates both views and all three evidence panels');
-    await cdp.evaluate("document.querySelector('[data-tab=score]').click()");
-    assert.equal(await cdp.evaluate(`document.querySelector('[data-panel=score] [data-run="1"] [data-campaign]').dataset.campaign`),
+    await cdp.evaluate("document.querySelector('[data-tab=overview]').click()");
+    assert.equal(await cdp.evaluate(`document.querySelector('[data-panel=overview] [data-run="1"] [data-campaign]').dataset.campaign`),
       'synthetic-run-B', 'Hill climb uses selected run, not pooled running best');
 
     // Serve the actual shell against synthetic paginated API responses.
@@ -408,17 +358,20 @@ async function main() {
     await cdp.send('Runtime.enable', {}, sessionId);
     await waitUntil(async () => {
       const result = await cdp.send('Runtime.evaluate', {
-        expression: "Boolean(document.querySelector('[data-toggle=left]'))",
+        expression: "Boolean(document.querySelector('.wb-hero-grid'))",
         returnByValue: true,
       }, sessionId);
       return result.result.value;
-    }, 'Embedded campaign controls');
-    const checked = await cdp.send('Runtime.evaluate', {
-      expression: `document.querySelector('[data-toggle=left]').click();
-        document.querySelector('[data-tab=lineage]').click();
-        document.querySelector('.sidebar').hidden && !document.querySelector('[data-panel=lineage]').hidden`, returnByValue: true,
-    }, sessionId);
-    assert.equal(checked.result.value, true, 'Embedded report script executes under shell CSP');
+    }, 'Embedded campaign workbench');
+    await cdp.evaluate("document.querySelector('[data-shell-tab=lineage]').click()");
+    const checked = await waitUntil(async () => {
+      const result = await cdp.send('Runtime.evaluate', {
+        expression: "!document.querySelector('[data-panel=lineage]').hidden && document.body.classList.contains('wb-embedded')",
+        returnByValue: true,
+      }, sessionId);
+      return result.result.value;
+    }, 'Shell tab switches embedded workbench view under strict CSP');
+    assert.equal(checked, true, 'Embedded report script executes under shell CSP');
     await cdp.evaluate(`document.querySelector('#campaign').value = 'campaign-100';
       document.querySelector('#campaign').dispatchEvent(new Event('change'))`);
     await waitUntil(() => requests.includes('/v1/campaigns/campaign-100/view'), 'Select paginated campaign');
@@ -434,8 +387,8 @@ async function main() {
     await cdp.send('Runtime.enable', {}, selectedSession);
     const rendered = await cdp.send('Runtime.evaluate', {
       expression: `new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
-        const graph = document.querySelector('.graph-panel');
-        resolve(Boolean(graph && graph.getBoundingClientRect().width >= 280 &&
+        const main = document.querySelector('.wb-main');
+        resolve(Boolean(main && main.getBoundingClientRect().width >= 280 &&
           document.querySelectorAll('.chart-node').length === 50));
       })))`, awaitPromise: true, returnByValue: true,
     }, selectedSession);

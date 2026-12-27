@@ -103,11 +103,12 @@ def test_all_captured_branches_failure_and_workers_are_honest() -> None:
     assert "missing-parent" in html and "rejected" in html and "failed-trial" in html
     assert "Best observed path (ties retained); no confirmed winner" in html
     assert "1 distinct historical IDs; not live concurrency" in html
-    assert "--paper:#fafaf8" in html
-    assert "Hill climb</button>" in html and "Graph</button>" in html
+    assert "--paper: #fafaf8" in html or "--paper:#fafaf8" in html
+    assert "data-tab=overview" in html and "data-tab=lineage" in html
+    assert "data-tab=trials" in html and "data-tab=brain" in html
     assert "Cyclic captured lineage" not in html
     lineage = Tags()
-    lineage.feed(html.split("<div data-panel=lineage", 1)[1])
+    lineage.feed(html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0])
     edge_colors = [
         attrs["stroke"] for tag, attrs in lineage.tags if tag == "path" and "stroke" in attrs
     ]
@@ -116,7 +117,7 @@ def test_all_captured_branches_failure_and_workers_are_honest() -> None:
     assert "data-panel=lineage" in html
     assert "<select data-run-selector" not in html
     # All observed candidates are present; order is score-driven within the leaderboard.
-    table = html.split("<h2>Leaderboard</h2>", 1)[1].split("<h2>Activity", 1)[0]
+    table = html.split(">Leaderboard</h2>", 1)[1].split("data-panel=trials", 1)[0]
     assert table.index("candidate-1") < table.index("candidate-2") < table.index("candidate-0")
 
 
@@ -131,7 +132,7 @@ def test_tree_uses_real_scores_and_keeps_unscored_off_the_score_axis(direction: 
     )
     html = render_report_html([value], comparison_digest="synthetic-cohort", metric=metric)
     tags = Tags()
-    tags.feed(html.split("<div data-panel=lineage", 1)[1])
+    tags.feed(html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0])
     circles = [attrs for tag, attrs in tags.tags if tag == "circle"]
     assert len(circles) == 4
     # Fixture scores are 4, 2, 3 in captured candidate order.
@@ -156,7 +157,7 @@ def test_tree_extreme_finite_scores_have_finite_ordered_geometry(
         )
     html = render_report_html([value], comparison_digest="synthetic-cohort", metric=metric)
     tags = Tags()
-    tags.feed(html.split("<div data-panel=lineage", 1)[1])
+    tags.feed(html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0])
     circles = [attrs for tag, attrs in tags.tags if tag == "circle"]
     ys = [float(attrs["cy"] or "") for attrs in circles]
     assert all(math.isfinite(y) and 42 <= y <= 520 for y in ys)
@@ -196,8 +197,8 @@ def test_campaign_picker_scopes_both_views_and_all_panels() -> None:
     )
     tags = Tags()
     tags.feed(html)
-    assert "data-tab=score" in html and "data-tab=lineage" in html
-    assert "data-panel=score" in html
+    assert "data-tab=overview" in html and "data-tab=lineage" in html
+    assert "data-panel=overview" in html
     assert "data-run-selector" in html
     for index in ("0", "1"):
         scopes = [attrs for _, attrs in tags.tags if attrs.get("data-run") == index]
@@ -422,7 +423,7 @@ def test_hill_climb_chronology_best_and_comparable_run_isolation(direction: str)
         metric=METRIC.model_copy(update={"direction": direction}),
     )
     tags = Tags()
-    tags.feed(html.split("<div data-panel=score", 1)[1].split("<div data-panel=lineage", 1)[0])
+    tags.feed(html.split("data-panel=overview", 1)[1].split("data-panel=trials", 1)[0])
     dots = [attrs for tag, attrs in tags.tags if tag == "circle"]
     assert [dot["data-evaluation"] for dot in dots] == ["receipt-0", "receipt-1", "receipt-2"] * 2
     paths = [attrs["d"] for tag, attrs in tags.tags if attrs.get("data-series") == "best-observed"]

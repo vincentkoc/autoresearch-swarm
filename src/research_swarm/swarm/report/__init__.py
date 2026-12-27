@@ -21,6 +21,121 @@ def _iso(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, UTC).isoformat()
 
 
+def _bounded_str_list(raw: Any, *, max_items: int = 12, max_chars: int = 400) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw[:max_items]:
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                out.append(text[:max_chars])
+    return out
+
+
+def _extract_brain(db: sqlite3.Connection, campaign: str) -> dict[str, Any]:
+    """Read bounded research memory, evolved program history, and search telemetry."""
+    row = db.execute(
+        "SELECT id, at, payload FROM swarm_events "
+        "WHERE campaign_id=? AND kind='search_checkpoint' AND payload IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (campaign,),
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    brain: dict[str, Any] = {
+        "event_sequence": row["id"],
+        "recorded_at": _iso(row["at"]) if row["at"] is not None else None,
+        "scratchpad_rounds": int(payload.get("scratchpad_rounds") or 0),
+        "result_count": int(payload.get("result_count") or 0),
+    }
+    raw_pad = payload.get("scratchpad")
+    if isinstance(raw_pad, dict):
+        brain["scratchpad"] = {
+            "confirmed_insights": _bounded_str_list(raw_pad.get("confirmed_insights")),
+            "working_hypotheses": _bounded_str_list(raw_pad.get("working_hypotheses")),
+            "next_directions": _bounded_str_list(raw_pad.get("next_directions")),
+            "dead_ends": _bounded_str_list(raw_pad.get("dead_ends")),
+            "killed_hypotheses": _bounded_str_list(raw_pad.get("killed_hypotheses")),
+            "pivot_directives": _bounded_str_list(raw_pad.get("pivot_directives")),
+            "prior_kb_notes": _bounded_str_list(raw_pad.get("prior_kb_notes")),
+        }
+    raw_prog = payload.get("program")
+    if isinstance(raw_prog, dict):
+        history_items: list[dict[str, Any]] = []
+        for entry in (raw_prog.get("history") or [])[:12]:
+            if not isinstance(entry, dict):
+                continue
+            history_items.append(
+                {
+                    "version": int(entry.get("version") or 0),
+                    "hit_rate": (
+                        float(entry["hit_rate"])
+                        if isinstance(entry.get("hit_rate"), (int, float))
+                        and not isinstance(entry.get("hit_rate"), bool)
+                        else None
+                    ),
+                    "rationale": str(entry.get("rationale") or "")[:800],
+                    "content": str(entry.get("content") or "")[:4000],
+                }
+            )
+        active_ver = raw_prog.get("active_version")
+        best_ver = raw_prog.get("best_version")
+        brain["program"] = {
+            "active_version": (
+                int(active_ver.get("version") or 0) if isinstance(active_ver, dict) else None
+            ),
+            "best_version": (
+                int(best_ver.get("version") or 0) if isinstance(best_ver, dict) else None
+            ),
+            "best_hit_rate": (
+                float(raw_prog["best_hit_rate"])
+                if isinstance(raw_prog.get("best_hit_rate"), (int, float))
+                and not isinstance(raw_prog.get("best_hit_rate"), bool)
+                else None
+            ),
+            "history": history_items,
+        }
+    raw_adaptive = payload.get("adaptive")
+    if isinstance(raw_adaptive, dict):
+        brain["adaptive"] = {
+            "exploration_rate": (
+                float(raw_adaptive["exploration_rate"])
+                if isinstance(raw_adaptive.get("exploration_rate"), (int, float))
+                else None
+            ),
+            "stagnation_count": int(raw_adaptive.get("stagnation_count") or 0),
+            "velocity": (
+                float(raw_adaptive["velocity"])
+                if isinstance(raw_adaptive.get("velocity"), (int, float))
+                else None
+            ),
+            "novelty_threshold": (
+                float(raw_adaptive["novelty_threshold"])
+                if isinstance(raw_adaptive.get("novelty_threshold"), (int, float))
+                else None
+            ),
+        }
+    op_hits = payload.get("op_window_hits")
+    op_trials = payload.get("op_window_trials")
+    if isinstance(op_trials, dict) and op_trials:
+        operators = []
+        hits_dict = op_hits if isinstance(op_hits, dict) else {}
+        for name, total in list(op_trials.items())[:16]:
+            if isinstance(total, int) and total > 0:
+                hits = int(hits_dict.get(name) or 0)
+                operators.append({"name": str(name)[:64], "hits": hits, "trials": total})
+        if operators:
+            brain["operators"] = operators
+    return brain
+
+
 @contextmanager
 def _read(database: Path) -> Iterator[sqlite3.Connection]:
     try:
@@ -172,6 +287,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             "ORDER BY a.rowid DESC LIMIT 50",
             (campaign,),
         ).fetchall()
+        brain = _extract_brain(db, campaign)
     fidelities = {item["fidelity"] for item in (*finished, *selected_rows)} or {declared_fidelity}
     # Keep the original campaign selector for its declared fidelity. Other rungs
     # have stable selectors even before the declared fidelity has a receipt.
@@ -212,10 +328,14 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
             "status": result["status"],
         }
         feedback = result.get("feedback")
-        if isinstance(feedback, dict) and isinstance(feedback.get("summary"), str):
-            summary = feedback["summary"].strip()
-            if summary:
-                obs_data["summary"] = summary[:240]
+        if isinstance(feedback, dict):
+            if isinstance(feedback.get("summary"), str):
+                summary = feedback["summary"].strip()
+                if summary:
+                    obs_data["summary"] = summary[:320]
+            failing = _bounded_str_list(feedback.get("failing_tests"), max_items=8, max_chars=80)
+            if failing:
+                obs_data["failing_tests"] = failing
         elapsed = result.get("elapsed_seconds")
         if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
             obs_data["elapsed_seconds"] = float(elapsed)
@@ -252,7 +372,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
         if isinstance(candidate["family"], str) and candidate["family"].strip():
             entry["family"] = candidate["family"].strip()[:64]
         if isinstance(candidate["diff"], str) and candidate["diff"].strip():
-            entry["diff_preview"] = candidate["diff"][:1600]
+            entry["diff_preview"] = candidate["diff"][:4000]
         if isinstance(candidate["params"], str) and candidate["params"] not in ("", "{}"):
             try:
                 parsed_params = json.loads(candidate["params"])
@@ -304,6 +424,7 @@ def capture(database: Path, campaign: str) -> dict[str, Any]:
                 "total": meter["attempts"],
                 "complete": len(attempts) == meter["attempts"],
             },
+            **({"brain": brain} if brain else {}),
         },
         "recorded_selection": selection,
         "selection_history": history,

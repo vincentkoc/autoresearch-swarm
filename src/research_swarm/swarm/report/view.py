@@ -1,17 +1,19 @@
-"""Offline campaign cockpit using only captured report evidence."""
+"""Overprint 4-view research workbench (offline HTML report + embedded live canvas)."""
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Sequence
 from html import escape
+from typing import Any
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from research_swarm.swarm.kpis import KPI_LABELS
 from research_swarm.swarm.records import JsonObject, MetricDefinition
 from research_swarm.swarm.report import overprint
-from research_swarm.swarm.report.panel_layout import PANEL_SCRIPT, PANEL_STYLE, csp_hash
+from research_swarm.swarm.report.panel_layout import csp_hash
 from research_swarm.swarm.report.plot import (
     MAX_OBSERVATIONS,
     PlotRun,
@@ -23,226 +25,314 @@ from research_swarm.swarm.report.plot import (
     project_hill_climb,
 )
 
-_STYLE = """
-:root{color-scheme:light;--paper:#fafaf8;--ink:#21272a;--muted:#7e8588;--line:#e9eae8;
---teal:#348a92}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);
-font:12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}header{height:52px;
-padding:0 20px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px
-solid var(--line);background:#fdfdfc;gap:20px}h1{font-size:16px;font-weight:600;margin:0}
-h2{font-size:10px;letter-spacing:.08em;text-transform:uppercase;font-weight:650;margin:0}
-h3{font-size:11px;font-weight:600;margin:16px 0 7px}p{margin:8px 0}small,.muted{color:var(--muted)}
-main{--left-width:18%;--right-width:28.5%;display:grid;
-grid-template-columns:var(--left-width) 8px minmax(0,1fr) 8px var(--right-width);
-height:calc(100vh - 52px);
-min-height:600px;margin:0}.sidebar{min-width:0;border-right:1px solid var(--line);overflow:auto}
-.sidebar{grid-column:1}.splitter[data-resize=left]{grid-column:2}
-.graph-panel{grid-column:3}.splitter[data-resize=right]{grid-column:4}.right{grid-column:5}
-.sidebar-section{padding:18px 20px;border-bottom:1px solid var(--line)}
-.sidebar h2{margin-bottom:14px}.graph-panel{display:flex;flex-direction:column;min-width:0;
-overflow:hidden}.panel-heading{display:flex;align-items:center;justify-content:space-between;
-padding:14px 16px;gap:12px;min-height:52px}.graph-body{flex:1;min-height:0;position:relative}
-.graph-body>[data-panel]{height:100%;display:flex;flex-direction:column}
-.graph-body [data-run]{height:100%;display:flex;flex-direction:column}
-.graph-body .lineage{flex:1;min-height:0}.graph-body .graph-note{order:2}
-.lineage svg{width:100%;height:100%;display:block}
-.graph-note{padding:10px 20px;font-size:10px;color:var(--muted);border-top:1px solid var(--line)}
-.graph-note p{margin:2px 0}.right{border-left:1px solid var(--line);display:grid;
-grid-template-rows:44% 56%;min-width:0;min-height:0}.right-section{display:flex;
-flex-direction:column;min-height:0;overflow:hidden}.right-section+.right-section{border-top:1px
-solid var(--line)}.scroll{overflow:auto;min-height:0}.number,code,svg text{font-family:
-ui-monospace,SFMono-Regular,Menlo,monospace}code{font-size:10px;overflow-wrap:anywhere}
-table{width:100%;border-collapse:collapse;font-size:10px}td,th{text-align:left;border-bottom:1px
-solid var(--line);padding:7px 3px;overflow-wrap:anywhere}th{font-weight:400;color:var(--muted)}
-.tabs{display:flex;padding:2px;background:#f1f2ef;border-radius:5px;gap:2px}
-button,select{font:inherit;font-size:10px;color:inherit;border:0;background:transparent;
-padding:4px 10px;border-radius:3px;cursor:pointer}
-button[aria-selected=true]{background:#fff;box-shadow:0 1px 3px #00000012}
-select{border:1px solid var(--line);max-width:180px}.accent{color:var(--teal)}
-.kpis dt{margin-top:10px}.kpis dd{margin:2px 0}.kpis small{color:var(--muted)}
-.badge{font-size:10px;color:var(--muted)}details{margin:10px 0}summary{cursor:pointer;color:
-var(--muted);font-size:10px}[hidden]{display:none!important}.run+.run{border-top:1px solid
-var(--line);margin-top:18px;padding-top:8px}.leader{display:grid;grid-template-columns:22px
-28px minmax(0,1fr) auto;align-items:center;gap:9px;padding:11px 15px;border-bottom:1px solid
-#eff0ed}.leader.selected{background:#eff5f8}.rank{font-size:10px;color:#6f858f}
-.avatar{display:flex;align-items:center;justify-content:center;width:27px;height:27px;
-border-radius:50%;background:#e6edef;color:#42828a;font:9px ui-monospace,monospace}
-.leader-name{font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.leader-detail{font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;
-text-overflow:ellipsis}.leader-score{font-size:11px;align-self:start;padding-top:2px}
-.activity-item{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:10px;padding:
-13px 15px;border-bottom:1px solid #eff0ed}.activity-icon{border:1px solid var(--line);
-border-radius:50%;width:23px;height:23px;text-align:center;line-height:21px;color:#8b9597}
-.activity-title{font-size:11px;overflow-wrap:anywhere}.activity-meta{font-size:10px;
-color:var(--muted);margin-top:3px}.scope{padding:0 16px 10px;font-size:10px;color:var(--muted)}
-.graph-selection{min-height:32px;padding:7px 20px;border-top:1px solid var(--line);
-font:10px ui-monospace,monospace;color:var(--muted)}.chart-node{cursor:pointer}
-.chart-node:focus-visible circle,.chart-node:hover circle{stroke:#243c44;stroke-width:2}
-.score svg{width:100%;height:100%}
-.time-plot{flex:1;min-height:120px}.time-evidence{flex:none;max-height:45%;overflow:auto;
-border-top:1px solid var(--line);padding:10px 16px;font-size:11px;overflow-wrap:anywhere}
-.time-evidence p{margin:3px 0}.time-run{border-left:3px solid;padding-left:9px;margin-top:10px}
-.time-metric{padding:8px 16px;font-size:11px;overflow-wrap:anywhere}
-.header-meta{font-size:11px;color:var(--muted);text-align:right}
-a{color:var(--teal);text-decoration:none}a:hover{text-decoration:underline}
-.repo-link{display:block;overflow-wrap:anywhere;margin:8px 0;font:10px/1.5
-ui-monospace,SFMono-Regular,Menlo,monospace}.header-title{display:flex;gap:16px;
-align-items:center;min-width:0}.header-actions{display:flex;gap:8px;align-items:center}
-.rail-toggle{border:1px solid var(--line);white-space:nowrap}
-.rail-toggle[aria-expanded=false]{background:#e6edef}.splitter{cursor:col-resize;
-touch-action:none;position:relative;background:var(--paper)}
-.splitter:after{content:"";position:absolute;top:45%;bottom:45%;left:3px;
-border-left:2px solid #c7ccca}.splitter:hover,.splitter:focus-visible{background:#e6edef;
-outline:1px solid var(--teal);outline-offset:-1px}
-main[data-left-collapsed=true]{--left-width:0px!important}
-main[data-right-collapsed=true]{--right-width:0px!important}
-body.resizing{cursor:col-resize;user-select:none}
-@media(min-width:1800px){main{--left-width:300px;--right-width:480px}}
-@media(max-width:1000px){main{--left-width:185px;--right-width:270px}
-.sidebar-section{padding:14px}.leader{padding:10px;gap:6px}.header-meta{font-size:10px}}
-@media(max-width:720px){header{height:auto;min-height:52px;padding:12px;align-items:start}
-.header-title{display:block;flex:1}.header-actions{flex:1;min-width:0;flex-wrap:wrap;justify-content:flex-end}
-.header-title .repo-link{font-size:9px;margin:3px 0}.splitter{display:none}
-h1{font-size:13px}main{display:flex;flex-direction:column;height:auto;min-height:0}
-.sidebar{order:2;border:0}.graph-panel{order:0;height:600px}.right{order:1;border:0;
-grid-template-rows:300px 350px}.graph-note{font-size:9px}.header-meta{max-width:140px}
-.sidebar-section{padding:16px;border-top:1px solid var(--line)}}
-"""
-_STYLE = overprint.STYLE + _STYLE + PANEL_STYLE + overprint.BRIDGE_STYLE
+_STYLE = overprint.STYLE + overprint.WORKBENCH_STYLE
 
-_SCRIPT = """
-if (parent !== window) {
-  document.querySelector('header')?.classList.add('embedded-header');
-  document.querySelector('main')?.setAttribute('data-embedded', 'true');
-}
-const tabs = [...document.querySelectorAll('[data-tab]')];
-const selHeadline = document.querySelector('.graph-selection');
-const inspBody = document.querySelector('[data-inspector-body]');
-const inspMeta = document.querySelector('[data-inspector-meta]');
-const inspSummary = document.querySelector('[data-inspector-summary]');
-const inspMetrics = document.querySelector('[data-inspector-metrics]');
-const inspDiffWrap = document.querySelector('[data-inspector-diff-wrap]');
-const inspDiff = document.querySelector('[data-inspector-diff]');
-function clearInspector() {
-  selHeadline.textContent = 'Select a trial, dot, or leaderboard row to inspect details.';
-  if (inspBody) inspBody.hidden = true;
-}
-function populateInspector(node) {
-  const headline = node.dataset.detailTitle || node.getAttribute('aria-label') || '';
-  selHeadline.textContent = headline;
-  if (!inspBody) return;
-  const meta = node.dataset.detailMeta || '';
-  const summary = node.dataset.detailSummary || '';
-  const metrics = node.dataset.detailMetrics || '';
-  const diff = node.dataset.detailDiff || '';
-  const hasDetails = Boolean(meta || summary || metrics || diff);
-  inspBody.hidden = !hasDetails;
-  if (!hasDetails) return;
-  inspMeta.textContent = meta;
-  inspMeta.hidden = !meta;
-  inspSummary.textContent = summary;
-  inspSummary.hidden = !summary;
-  inspMetrics.textContent = metrics;
-  inspMetrics.hidden = !metrics;
-  inspDiff.textContent = diff;
-  inspDiffWrap.hidden = !diff;
-  if (!diff) inspDiffWrap.open = false;
-}
-const closeBtn = document.querySelector('[data-inspector-close]');
-if (closeBtn) closeBtn.addEventListener('click', clearInspector);
-function showPanel(tab) {
-  tabs.forEach(button => {
-    const active = button === tab;
-    button.setAttribute('aria-selected', String(active));
-    button.tabIndex = active ? 0 : -1;
+_SCRIPT = (
+    overprint.SCRIPT
+    + r"""
+(() => {
+  if (parent !== window) {
+    document.body.classList.add('wb-embedded');
+  }
+  const navTabs = [...document.querySelectorAll('[data-tab]')];
+  const panels = [...document.querySelectorAll('[data-panel]')];
+  const dockBtns = [...document.querySelectorAll('[data-dock-tab]')];
+  const selHeadline = document.querySelector('.graph-selection');
+  const candDrawer = document.querySelector('#candidate-drawer');
+  const auditDrawer = document.querySelector('#audit-drawer');
+
+  function activateTab(tabName) {
+    if (!panels.some(p => p.dataset.panel === tabName)) return;
+    navTabs.forEach(btn => {
+      const active = btn.dataset.tab === tabName;
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    });
+    dockBtns.forEach(btn => {
+      if (btn.dataset.dockTab === tabName) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+    panels.forEach(panel => {
+      panel.hidden = panel.dataset.panel !== tabName;
+    });
+    if (parent !== window) {
+      parent.postMessage({type: 'swarm-tab-active', tab: tabName}, '*');
+    }
+  }
+
+  navTabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => activateTab(tab.dataset.tab));
+    tab.addEventListener('keydown', event => {
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? navTabs.length - 1 :
+        event.key === 'ArrowRight' ? (index + 1) % navTabs.length :
+        event.key === 'ArrowLeft' ? (index + navTabs.length - 1) % navTabs.length : null;
+      if (next !== null) {
+        event.preventDefault();
+        activateTab(navTabs[next].dataset.tab);
+        navTabs[next].focus();
+      }
+    });
   });
-  document.querySelectorAll('[data-panel]').forEach(panel => {
-    panel.hidden = panel.dataset.panel !== tab.dataset.tab;
+  dockBtns.forEach(btn => btn.addEventListener('click', () => activateTab(btn.dataset.dockTab)));
+
+  function openDialog(dlg) {
+    if (!dlg) return;
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+  }
+  function closeDialog(dlg) {
+    if (!dlg) return;
+    if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+    else dlg.removeAttribute('open');
+  }
+  document.querySelectorAll('[data-open-audit]').forEach(btn =>
+    btn.addEventListener('click', () => openDialog(auditDrawer))
+  );
+  document.querySelectorAll('[data-close-dialog]').forEach(btn =>
+    btn.addEventListener('click', () => closeDialog(btn.closest('dialog')))
+  );
+  [candDrawer, auditDrawer].forEach(dlg => {
+    if (!dlg) return;
+    dlg.addEventListener('click', event => {
+      if (event.target === dlg) closeDialog(dlg);
+    });
   });
-  clearInspector();
-}
-tabs.forEach((tab, index) => {
-  tab.addEventListener('click', () => showPanel(tab));
-  tab.addEventListener('keydown', event => {
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
-      event.key === 'ArrowRight' ? (index + 1) % tabs.length :
-      event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length : null;
-    if (next !== null) {
-      event.preventDefault();
-      showPanel(tabs[next]);
-      tabs[next].focus();
+
+  window.addEventListener('message', event => {
+    if (parent !== window && event.source === parent) {
+      if (event.data?.type === 'swarm-tab' && typeof event.data.tab === 'string') {
+        activateTab(event.data.tab);
+      } else if (event.data?.type === 'swarm-audit') {
+        openDialog(auditDrawer);
+      }
     }
   });
-});
-function highlightLineageById(candidateId, sourceNode) {
-  const graph = sourceNode?.closest('.lineage') ||
-    document.querySelector('[data-panel=lineage] [data-run]:not([hidden]) .lineage');
-  if (!graph || !candidateId || graph.querySelector('[data-cyclic=true]')) return;
-  const target = [...graph.querySelectorAll('[data-candidate]')]
-    .find(el => el.dataset.candidate === candidateId);
-  if (!target) return;
-  const ancestors = new Set([candidateId]);
-  const edges = [...graph.querySelectorAll('[data-parent]')];
-  for (let i = 0; i < graph.querySelectorAll('[data-candidate]').length; i++) {
+
+  function renderDiffInto(pre, diffText) {
+    pre.replaceChildren();
+    if (!diffText) {
+      const empty = document.createElement('span');
+      empty.className = 'wb-diff-line';
+      empty.textContent = 'No unified diff captured for this candidate.';
+      pre.append(empty);
+      return;
+    }
+    for (const line of diffText.split(String.fromCharCode(10))) {
+      const span = document.createElement('span');
+      let cls = 'wb-diff-line';
+      if (line.startsWith('+++') || line.startsWith('---')) cls += ' diff-file';
+      else if (line.startsWith('@@')) cls += ' diff-hunk';
+      else if (line.startsWith('+')) cls += ' diff-add';
+      else if (line.startsWith('-')) cls += ' diff-del';
+      span.className = cls;
+      span.textContent = line;
+      pre.append(span);
+    }
+  }
+
+  function highlightLineageById(candidateId, sourceNode) {
+    const graph = sourceNode?.closest('.lineage') ||
+      document.querySelector('[data-panel=lineage] [data-run]:not([hidden]) .lineage');
+    if (!graph || !candidateId || graph.querySelector('[data-cyclic=true]')) return;
+    const target = [...graph.querySelectorAll('[data-candidate]')]
+      .find(el => el.dataset.candidate === candidateId);
+    if (!target) return;
+    const ancestors = new Set([candidateId]);
+    const edges = [...graph.querySelectorAll('[data-parent]')];
+    for (let i = 0; i < graph.querySelectorAll('[data-candidate]').length; i++) {
+      edges.forEach(edge => {
+        if (ancestors.has(edge.dataset.child)) ancestors.add(edge.dataset.parent);
+      });
+    }
     edges.forEach(edge => {
-      if (ancestors.has(edge.dataset.child)) ancestors.add(edge.dataset.parent);
+      const active = ancestors.has(edge.dataset.parent) && ancestors.has(edge.dataset.child);
+      edge.setAttribute('stroke', active ? '#168273' : '#bbc1bd');
+      edge.setAttribute('stroke-width', active ? '2' : '1');
+      edge.setAttribute('stroke-opacity', active ? '.95' : edge.dataset.opacity);
+      edge.dataset.highlighted = String(active);
+    });
+    graph.querySelectorAll('[data-candidate]').forEach(point => {
+      const active = ancestors.has(point.dataset.candidate);
+      const circle = point.querySelector('circle');
+      circle.setAttribute('fill', active ? '#348a92' : '#b9c4c3');
+      circle.setAttribute('fill-opacity', active ? '1' : '.4');
+      circle.setAttribute('r', active ? '5.5' : '3.5');
+      point.setAttribute('aria-pressed', String(point === target));
+    });
+    const claim = graph.closest('[data-run]')?.querySelector('[data-lineage-claim]');
+    if (claim) claim.textContent = 'Inspected candidate ancestry · not a promotion or winner claim';
+  }
+
+  function openCandidateDrawer(node) {
+    const title = node.dataset.detailTitle || node.getAttribute('aria-label') || 'Candidate';
+    if (selHeadline) selHeadline.textContent = title;
+    const cid = node.dataset.selectCandidate || node.dataset.candidate
+      || node.dataset.detailCandidate || '';
+    if (cid) highlightLineageById(cid, node);
+    if (!candDrawer) return;
+    const heading = candDrawer.querySelector('[data-drawer-title]');
+    const chips = candDrawer.querySelector('[data-drawer-chips]');
+    const kvs = candDrawer.querySelector('[data-drawer-kvs]');
+    const summaryEl = candDrawer.querySelector('[data-drawer-summary]');
+    const failEl = candDrawer.querySelector('[data-drawer-failing]');
+    const diffPre = candDrawer.querySelector('[data-drawer-diff]');
+    const paramsEl = candDrawer.querySelector('[data-drawer-params]');
+    heading.textContent = cid || title;
+    chips.replaceChildren();
+    for (const piece of (node.dataset.detailMeta || '').split(' · ').filter(Boolean)) {
+      const span = document.createElement('span');
+      span.className = 'op-badge';
+      span.textContent = piece;
+      chips.append(span);
+    }
+    kvs.replaceChildren();
+    let metricsObj = {};
+    try { metricsObj = JSON.parse(node.dataset.detailMetricsJson || '{}'); } catch {}
+    const entries = Object.entries(metricsObj);
+    if (entries.length) {
+      for (const [k, v] of entries) {
+        const box = document.createElement('div');
+        box.className = 'wb-kv';
+        const lbl = document.createElement('span');
+        lbl.textContent = k;
+        const val = document.createElement('strong');
+        val.textContent = typeof v === 'number'
+          ? Number(v).toPrecision(5).replace(/\.?0+$/, '') : String(v);
+        box.append(lbl, val);
+        kvs.append(box);
+      }
+      kvs.hidden = false;
+    } else {
+      kvs.hidden = true;
+    }
+    const summary = node.dataset.detailSummary || '';
+    summaryEl.textContent = summary;
+    summaryEl.hidden = !summary;
+    const failing = node.dataset.detailFailing || '';
+    failEl.textContent = failing ? 'Failing checks: ' + failing : '';
+    failEl.hidden = !failing;
+    const params = node.dataset.detailParams || '';
+    paramsEl.textContent = params;
+    paramsEl.hidden = !params;
+    renderDiffInto(diffPre, node.dataset.detailDiff || '');
+    openDialog(candDrawer);
+  }
+
+  document.querySelectorAll(
+    '[data-select-candidate], [data-candidate], [data-observation]'
+  ).forEach(node => {
+    const handle = event => {
+      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.type === 'keydown') event.preventDefault();
+      if (node.hasAttribute('data-open-drawer') || node.hasAttribute('data-select-candidate')) {
+        openCandidateDrawer(node);
+      } else {
+        const headline = node.dataset.detailTitle || node.getAttribute('aria-label') || '';
+        if (selHeadline) selHeadline.textContent = headline;
+        const cid = node.dataset.candidate || node.dataset.detailCandidate || '';
+        if (cid) highlightLineageById(cid, node);
+      }
+    };
+    node.addEventListener('click', handle);
+    node.addEventListener('keydown', handle);
+  });
+
+  // Ranked list status filters
+  document.querySelectorAll('[data-filter-group]').forEach(group => {
+    const buttons = [...group.querySelectorAll('[data-filter]')];
+    const list = group.closest('.wb-panel')?.querySelector('.wb-rank-list');
+    if (!list) return;
+    buttons.forEach(btn => btn.addEventListener('click', () => {
+      const mode = btn.dataset.filter;
+      buttons.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      const rows = [...list.querySelectorAll('.wb-rank-row')];
+      rows.forEach((row, idx) => {
+        const status = row.dataset.rowStatus || 'ok';
+        const show = mode === 'all' || (mode === 'top' && idx < 5)
+          || (mode === 'ok' && status === 'ok') || (mode === 'fail' && status !== 'ok');
+        row.hidden = !show;
+      });
+    }));
+  });
+
+  // Side-by-side compare in Trials & Diffs
+  document.querySelectorAll('[data-compare-root]').forEach(root => {
+    const selA = root.querySelector('[data-compare-a]');
+    const selB = root.querySelector('[data-compare-b]');
+    const tbody = root.querySelector('[data-compare-metrics]');
+    const diffPre = root.querySelector('[data-compare-diff]');
+    const diffLabel = root.querySelector('[data-compare-diff-label]');
+    function updateCompare() {
+      const optA = selA?.selectedOptions[0];
+      const optB = selB?.selectedOptions[0];
+      if (!optA || !optB || !tbody || !diffPre) return;
+      let mA = {}, mB = {};
+      try { mA = JSON.parse(optA.dataset.metricsJson || '{}'); } catch {}
+      try { mB = JSON.parse(optB.dataset.metricsJson || '{}'); } catch {}
+      const keys = [...new Set([...Object.keys(mA), ...Object.keys(mB)])];
+      tbody.replaceChildren();
+      for (const key of keys) {
+        const tr = document.createElement('tr');
+        const vA = mA[key], vB = mB[key];
+        const tdK = document.createElement('td');
+        tdK.className = 'op-key';
+        tdK.textContent = key;
+        const fmtN = x => Number(x).toPrecision(5).replace(/\.?0+$/, '');
+        const tdA = document.createElement('td');
+        tdA.className = 'op-number';
+        tdA.textContent = typeof vA === 'number' ? fmtN(vA) : '—';
+        const tdB = document.createElement('td');
+        tdB.className = 'op-number';
+        tdB.textContent = typeof vB === 'number' ? fmtN(vB) : '—';
+        const tdD = document.createElement('td');
+        tdD.className = 'op-number';
+        if (typeof vA === 'number' && typeof vB === 'number') {
+          const d = vB - vA;
+          const sign = d > 0 ? '+' : '';
+          const pct = Math.abs(vA) > 1e-12
+            ? ' (' + sign + ((d / Math.abs(vA)) * 100).toFixed(1) + '%)' : '';
+          tdD.textContent = sign + Number(d).toPrecision(4).replace(/\.?0+$/, '') + pct;
+        } else {
+          tdD.textContent = '—';
+        }
+        tr.append(tdK, tdA, tdB, tdD);
+        tbody.append(tr);
+      }
+      if (diffLabel) diffLabel.textContent = 'Unified diff · ' + optB.textContent;
+      renderDiffInto(diffPre, optB.dataset.diff || '');
+    }
+    if (selA) selA.addEventListener('change', updateCompare);
+    if (selB) selB.addEventListener('change', updateCompare);
+    updateCompare();
+  });
+
+  // Evolved program.md version switcher in Brain view
+  document.querySelectorAll('[data-program-switcher]').forEach(wrap => {
+    const btns = [...wrap.querySelectorAll('[data-prog-ver]')];
+    const ratEl = wrap.querySelector('[data-prog-rationale]');
+    const preEl = wrap.querySelector('[data-prog-content]');
+    btns.forEach(btn => btn.addEventListener('click', () => {
+      btns.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      if (ratEl) ratEl.textContent = btn.dataset.progRationale || '';
+      if (preEl) preEl.textContent = btn.dataset.progContent || '';
+    }));
+  });
+
+  // Multi-campaign selector
+  const runSelector = document.querySelector('[data-run-selector]');
+  if (runSelector) {
+    runSelector.addEventListener('change', () => {
+      document.querySelectorAll('[data-run]').forEach(run => {
+        run.hidden = run.dataset.run !== runSelector.value;
+      });
     });
   }
-  edges.forEach(edge => {
-    const active = ancestors.has(edge.dataset.parent) && ancestors.has(edge.dataset.child);
-    edge.setAttribute('stroke', active ? '#168273' : '#bbc1bd');
-    edge.setAttribute('stroke-width', active ? '1.8' : '1');
-    edge.setAttribute('stroke-opacity', active ? '.95' : edge.dataset.opacity);
-    edge.dataset.highlighted = String(active);
-  });
-  graph.querySelectorAll('[data-candidate]').forEach(point => {
-    const active = ancestors.has(point.dataset.candidate);
-    const circle = point.querySelector('circle');
-    circle.setAttribute('fill', active ? '#348a92' : '#b9c4c3');
-    circle.setAttribute('fill-opacity', active ? '1' : '.4');
-    circle.setAttribute('r', active ? '5' : '3.5');
-    point.setAttribute('aria-pressed', String(point === target));
-  });
-  const claim = graph.parentElement.querySelector('[data-lineage-claim]');
-  if (claim) claim.textContent = 'Inspected candidate ancestry · not a promotion or winner claim';
-}
-function highlightLeader(candidateId) {
-  if (!candidateId) return;
-  document.querySelectorAll('.leader[data-select-candidate]').forEach(row => {
-    row.classList.toggle('active-inspect', row.dataset.selectCandidate === candidateId);
-  });
-}
-const runSelector = document.querySelector('[data-run-selector]');
-if (runSelector) runSelector.addEventListener('change', () => {
-  document.querySelectorAll('[data-run]').forEach(run => {
-    run.hidden = run.dataset.run !== runSelector.value;
-  });
-  document.querySelectorAll('[data-kpi-run]').forEach(strip => {
-    strip.hidden = strip.dataset.kpiRun !== runSelector.value;
-  });
-  clearInspector();
-});
-document.querySelectorAll(
-  '[data-candidate], [data-observation], [data-select-candidate]'
-).forEach(node => {
-  const select = () => {
-    populateInspector(node);
-    const cid = node.dataset.selectCandidate || node.dataset.candidate
-      || node.dataset.detailCandidate;
-    if (cid) {
-      highlightLineageById(cid, node);
-      highlightLeader(cid);
-    }
-  };
-  node.addEventListener('click', select);
-  node.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      select();
-    }
-  });
-});
+})();
 """
-_SCRIPT = overprint.SCRIPT + PANEL_SCRIPT + _SCRIPT
+)
 
 
 def _e(value: object) -> str:
@@ -261,18 +351,47 @@ def _short_candidate(identifier: str) -> str:
     return raw
 
 
-def _delta_label(value: float, reference: float | None, direction: str) -> str:
+def _delta_parts(value: float, reference: float | None, direction: str) -> tuple[str, str, str]:
+    """Return (compact_pct_or_diff, full_delta_label, tone: good|danger|neutral)."""
     if reference is None or not (math.isfinite(value) and math.isfinite(reference)):
-        return ""
+        return "", "", "neutral"
     gain = (reference - value) if direction == "minimize" else (value - reference)
     if abs(gain) < 1e-12:
-        return "base"
+        return "base", "base", "neutral"
+    tone = "good" if gain > 0 else "danger"
     sign = "+" if gain > 0 else ""
     if abs(reference) > 1e-12:
         pct = (gain / abs(reference)) * 100.0
         if math.isfinite(pct) and abs(pct) < 10000:
-            return f"{sign}{gain:.4g} ({sign}{pct:.1f}%)"
-    return f"{sign}{gain:.4g}"
+            pct_str = f"{sign}{pct:.1f}%"
+            return pct_str, f"{sign}{gain:.4g} ({pct_str})", tone
+    return f"{sign}{gain:.4g}", f"{sign}{gain:.4g}", tone
+
+
+def _render_diff_html(diff_text: str, *, max_lines: int | None = None) -> str:
+    if not diff_text.strip():
+        return "<span class=wb-diff-line>No unified diff captured for this candidate.</span>"
+    lines = diff_text.splitlines()
+    truncated = max_lines is not None and len(lines) > max_lines
+    shown = lines[:max_lines] if max_lines is not None else lines
+    rendered = []
+    for line in shown:
+        cls = "wb-diff-line"
+        if line.startswith(("+++", "---")):
+            cls += " diff-file"
+        elif line.startswith("@@"):
+            cls += " diff-hunk"
+        elif line.startswith("+"):
+            cls += " diff-add"
+        elif line.startswith("-"):
+            cls += " diff-del"
+        rendered.append(f"<span class='{cls}'>{_e(line)}</span>")
+    if truncated:
+        rendered.append(
+            f"<span class='wb-diff-line diff-hunk'>… {len(lines) - len(shown)} more lines "
+            "(click Inspect full diff to read all)</span>"
+        )
+    return "".join(rendered)
 
 
 def _campaign_kpis(snapshot: JsonObject) -> str:
@@ -295,15 +414,15 @@ def _campaign_kpis(snapshot: JsonObject) -> str:
                 ", ".join(f"{cause} {percent:.3g}%" for cause, percent in value.items()) or "0%"
             )
         elif isinstance(value, (int, float)):
-            display = f"{value:.4g} {unit}"
+            display = f"{value:.4g} {unit}".strip()
         else:
             display = "Unavailable"
         rows.append(
             f"<dt>{_e(label)}</dt><dd><strong>{_e(display)}</strong><br>"
-            f"<small>{_e(detail)}</small></dd>"
+            f"<small class=wb-panel-sub>{_e(detail)}</small></dd>"
         )
     return (
-        "<details open><summary>Campaign KPIs</summary><dl class=kpis>"
+        "<details class=op-details open><summary>Campaign KPIs</summary><dl class=kpis>"
         + "".join(rows)
         + "</dl></details>"
     )
@@ -374,7 +493,8 @@ def _lineage(
     *,
     first_seq: dict[str, int] | None = None,
     detail_map: dict[str, dict[str, str]] | None = None,
-) -> str:
+) -> tuple[str, str]:
+    """Return (lineage_panel_html, lineage_audit_html)."""
     rows, scope = _page(research, "candidates")
     by_id: dict[str, JsonObject] = {}
     for row in rows:
@@ -412,13 +532,10 @@ def _lineage(
                 (depth[parent] + 1 for parent, child in known if child == identifier), default=0
             )
             pending.remove(identifier)
-    # Malformed cyclic source data is disclosed, never presented as a winning lineage.
     if pending:
         highlighted.clear()
         claim = "Cyclic captured lineage; selection path unavailable"
         depth.update(dict.fromkeys(pending, 0))
-    # Order left-to-right by lineage depth and earliest commit sequence so parent -> child
-    # flows naturally left-to-right while preserving already-ordered captured fixtures.
     if not pending and rows:
         seq_map = first_seq or {}
         ordered_rows = [
@@ -435,7 +552,6 @@ def _lineage(
     else:
         ordered_rows = list(rows)
     has_unscored = any(row["id"] not in values for row in ordered_rows)
-    # Normalize before subtraction: opposite finite extremes must not yield NaN positions.
     scale = max((abs(value) for value in values.values()), default=1.0) or 1.0
     normalized = [value / scale for value in values.values()]
     low, high = min(normalized, default=0.0), max(normalized, default=1.0)
@@ -458,7 +574,7 @@ def _lineage(
         "svg",
         {
             "xmlns": "http://www.w3.org/2000/svg",
-            "viewBox": "0 0 740 640" if has_unscored else "0 0 740 595",
+            "viewBox": "0 0 740 640" if has_unscored else "0 0 740 590",
             "role": "img",
             "aria-label": "Captured candidate parent relationships positioned by observed score",
             "data-cyclic": str(bool(pending)).lower(),
@@ -555,7 +671,7 @@ def _lineage(
                 "d": f"M {x1:.2f} {y1:.2f} L {x2:.2f} {y2:.2f}",
                 "fill": "none",
                 "stroke": "#168273" if active else "#bbc1bd",
-                "stroke-width": "1.8" if active else "1",
+                "stroke-width": "2" if active else "1",
                 "stroke-opacity": "0.95" if active else f"{opacity:.4f}",
                 "data-parent": parent,
                 "data-child": child,
@@ -586,6 +702,7 @@ def _lineage(
         node_attrs = {
             "class": "chart-node",
             "data-candidate": identifier,
+            "data-open-drawer": "1",
             "aria-label": description,
             "role": "button",
             "tabindex": "0",
@@ -594,7 +711,9 @@ def _lineage(
             ("title", "data-detail-title"),
             ("meta", "data-detail-meta"),
             ("summary", "data-detail-summary"),
-            ("metrics", "data-detail-metrics"),
+            ("metrics_json", "data-detail-metrics-json"),
+            ("failing", "data-detail-failing"),
+            ("params", "data-detail-params"),
             ("diff", "data-detail-diff"),
         ):
             if detail.get(key):
@@ -607,7 +726,7 @@ def _lineage(
             {
                 "cx": str(x),
                 "cy": str(y),
-                "r": "5" if identifier in highlighted else "3.5",
+                "r": "5.5" if identifier in highlighted else "3.5",
                 "fill": "#348a92" if identifier in highlighted else "#b9c4c3",
                 "fill-opacity": "1" if identifier in highlighted else "0.4",
                 "stroke": "#fafaf8",
@@ -619,44 +738,55 @@ def _lineage(
         f"<li><code>{_e(parent)}</code> → <code>{_e(child)}</code></li>"
         for parent, child in missing
     )
-    return (
-        f"<div class=graph-note><p class=accent data-lineage-claim>{_e(claim)}</p>"
-        f"<details class=audit-drawer><summary>Lineage provenance · {len(rows)} candidates · "
-        f"{len(known)} edges</summary>"
-        f"<p class=muted>{_e(scope)}. All {len(rows)} captured candidates shown; "
+    audit_block = (
+        f"<p class=wb-panel-sub>{_e(scope)}. All {len(rows)} captured candidates shown; "
         f"{len(known)} captured parent edges, {len(missing)} missing-parent references; "
         f"{omitted} truncated parent lists.</p>"
-        "<p>Arrows: explicit parent → child only. Older generations fade; "
-        "highlighted ancestry stays visible.</p></details></div><div class=lineage>"
-        + tostring(svg, encoding="unicode")
-        + "</div>"
+        "<p class=wb-panel-sub>Arrows: explicit parent → child only. Older generations fade; "
+        "highlighted ancestry stays visible.</p>"
         + (
-            "<details><summary>Missing parents (not invented)</summary>"
+            "<details class=op-details><summary>Missing parents (not invented)</summary>"
             f"<ul>{missing_list}</ul></details>"
             if missing
             else ""
         )
-        + ("<p>No captured candidate lineage.</p>" if not rows else "")
     )
+    panel_html = (
+        "<div class=wb-panel><div class=wb-panel-head>"
+        f"<h2 class=wb-panel-title>Lineage &amp; evolution</h2>"
+        f"<span class=wb-panel-sub data-lineage-claim>{_e(claim)}</span></div>"
+        + (
+            "<div class='wb-lineage-box lineage'>" + tostring(svg, encoding="unicode") + "</div>"
+            if rows
+            else (
+                "<div class=wb-panel-body>"
+                "<p class=wb-empty>No captured candidate lineage.</p></div>"
+            )
+        )
+        + f"<div class=wb-chart-foot><span>{len(rows)} candidates · {len(known)} parent edges · "
+        "click any node to trace ancestry and inspect diff</span>"
+        "<button type=button class=op-button data-tone=quiet data-open-audit>Provenance</button>"
+        "</div></div>"
+    )
+    return panel_html, audit_block
 
 
 def _xml_lines(text: str) -> str:
-    """Keep the embedded chart's XML 1.0 line endings for archived identifiers."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _hill_climb(
+def _hill_climb_panel(
     run: PlotRun,
     metric: MetricDefinition,
     *,
     obs_details: dict[str, dict[str, str]] | None = None,
     crop_idle_tail: bool = False,
-) -> str:
-    """Reuse the bounded chronological projection, keeping each run's best independent."""
+) -> tuple[str, str]:
+    """Return (hill_climb_panel_html, hill_climb_audit_html)."""
     svg = Element(
         "svg",
         {
-            "viewBox": "0 0 740 440",
+            "viewBox": "0 0 740 420",
             "role": "img",
             "aria-label": "Trial scores and best observed over elapsed time",
             "xmlns": "http://www.w3.org/2000/svg",
@@ -664,21 +794,25 @@ def _hill_climb(
     )
     group = SubElement(svg, "g", {"fill": "#627280"})
     _draw_time_chart(
-        group, [run], metric, bounds=(90.0, 715.0, 20.0, 370.0), crop_idle_tail=crop_idle_tail
+        group, [run], metric, bounds=(82.0, 718.0, 18.0, 352.0), crop_idle_tail=crop_idle_tail
     )
     for dot in svg.iter("circle"):
         label = dot.findtext("title") or "Observation"
         eval_id = dot.attrib["data-evaluation"]
         dot.set("data-observation", eval_id)
+        dot.set("data-open-drawer", "1")
         dot.set("tabindex", "0")
         dot.set("role", "button")
         dot.set("aria-label", _xml_lines(label))
         detail = (obs_details or {}).get(eval_id, {})
         for key, attr in (
             ("candidate", "data-detail-candidate"),
+            ("title", "data-detail-title"),
             ("meta", "data-detail-meta"),
             ("summary", "data-detail-summary"),
-            ("metrics", "data-detail-metrics"),
+            ("metrics_json", "data-detail-metrics-json"),
+            ("failing", "data-detail-failing"),
+            ("params", "data-detail-params"),
             ("diff", "data-detail-diff"),
         ):
             if detail.get(key):
@@ -692,24 +826,201 @@ def _hill_climb(
         if run.baseline
         else "Original baseline unavailable for this cohort/time window."
     )
-    return (
-        f"<div class='score time-plot'>{chart}</div>"
-        "<div class=time-evidence>"
-        f"<details class=audit-drawer><summary>Audit &amp; provenance · {status}: "
-        f"{run.included}/{run.total} receipts · rev {run.revision}</summary>"
-        "<p>Dots: chronological evaluation receipts. Steps: running best observed for this "
-        "campaign only, not a confirmed winner or parent relationship.</p>"
+    audit_html = (
+        "<p class=wb-panel-sub>Dots: chronological evaluation receipts. Steps: running best "
+        "observed for this campaign only, not a confirmed winner or parent relationship.</p>"
         + (
-            "<p>Dotted line: recorded selection score at each selection event.</p>"
+            (
+                "<p class=wb-panel-sub>Dotted line: recorded selection score "
+                "at each selection event.</p>"
+            )
             if run.selections
             else ""
         )
-        + "<p>Last best held to capture time; idle tail is not a new observation.</p>"
-        f"<p>{_e(baseline)}</p><p>{status}: {run.included}/{run.total} receipts captured; "
+        + "<p class=wb-panel-sub>Last best held to capture time; "
+        "idle tail is not a new observation.</p>"
+        f"<p class=wb-panel-sub>{_e(baseline)}</p>"
+        f"<p class=wb-panel-sub>{status}: {run.included}/{run.total} receipts captured; "
         f"{len(run.points)} plotted. Excluded: {run.ineligible} ineligible, "
         f"{run.nonmatching} other cohort/metric, {run.untimed} missing/invalid timing.</p>"
-        f"<p>Origin: {_e(run.origin or 'unavailable')}; captured {_e(run.captured_at)}; "
-        f"revision {run.revision}; event {run.evidence_through}.</p></details></div>"
+        f"<p class=wb-panel-sub>Origin: {_e(run.origin or 'unavailable')}; "
+        f"captured {_e(run.captured_at)}; revision {run.revision}; "
+        f"event {run.evidence_through}.</p>"
+    )
+    metric_hdr = (
+        f"{metric.name} [{unit_clean}] · {metric.direction}"
+        if unit_clean
+        else f"{metric.name} · {metric.direction}"
+    )
+    panel_html = (
+        "<div class=wb-panel><div class=wb-panel-head>"
+        "<h2 class=wb-panel-title>Progress over time</h2>"
+        f"<span class=wb-panel-sub>{_e(metric_hdr)}</span></div>"
+        f"<div class='wb-chart-box score time-plot'>{chart}</div>"
+        f"<div class=wb-chart-foot><span>{run.included}/{run.total} receipts · "
+        "click any dot to inspect diff &amp; metrics</span>"
+        "<button type=button class=op-button data-tone=quiet data-open-audit>Audit</button>"
+        "</div></div>"
+    )
+    return panel_html, audit_html
+
+
+def _render_brain_view(brain: JsonObject) -> str:
+    if not brain:
+        return (
+            "<div class=wb-panel><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>Research brain</h2>"
+            "<span class=wb-panel-sub>No search checkpoints recorded yet</span></div>"
+            "<div class=wb-panel-body><div class=wb-empty>"
+            "This capture does not contain distilled scratchpad memory, evolved program history, "
+            "or adaptive search telemetry yet. Enable scratchpad refresh, program evolution, or "
+            "adaptive exploration in your campaign spec to populate this view."
+            "</div></div></div>"
+        )
+    cards: list[str] = []
+
+    # 1. Evolved program.md card
+    prog = brain.get("program") if isinstance(brain.get("program"), dict) else None
+    if prog and prog.get("history"):
+        history = prog["history"]
+        active_ver = prog.get("active_version")
+        best_ver = prog.get("best_version")
+        best_hr = prog.get("best_hit_rate")
+        ver_btns = []
+        default_entry = history[-1]
+        for entry in history:
+            ver = entry.get("version", 0)
+            hr = entry.get("hit_rate")
+            hr_txt = f"{hr * 100:.0f}% hit" if isinstance(hr, (int, float)) else "unrated"
+            tags = []
+            if ver == active_ver:
+                tags.append("active")
+            if ver == best_ver:
+                tags.append("best")
+            tag_suffix = f" · {'/'.join(tags)}" if tags else ""
+            is_default = entry is default_entry
+            ver_btns.append(
+                f"<button type=button class=op-button data-prog-ver='{ver}' "
+                f"aria-pressed='{'true' if is_default else 'false'}' "
+                f"data-prog-rationale='{_e(entry.get('rationale', ''))}' "
+                f"data-prog-content='{_e(entry.get('content', ''))}'>"
+                f"v{ver} ({hr_txt}{tag_suffix})</button>"
+            )
+        best_hr_pct = f"{best_hr * 100:.1f}%" if isinstance(best_hr, (int, float)) else "—"
+        cards.append(
+            "<div class=wb-panel data-program-switcher><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>Evolved program.md</h2>"
+            f"<span class=wb-panel-sub>active v{_e(active_ver)} · best v{_e(best_ver)} "
+            f"({best_hr_pct} hit rate)</span></div>"
+            "<div class=wb-panel-body>"
+            f"<div class=wb-prog-versions>{''.join(ver_btns)}</div>"
+            f"<div class=wb-prog-meta data-prog-rationale>"
+            f"{_e(default_entry.get('rationale', ''))}</div>"
+            f"<pre class=op-log data-prog-content>{_e(default_entry.get('content', ''))}</pre>"
+            "</div></div>"
+        )
+
+    # 2. Scratchpad card (insights, hypotheses, next directions)
+    pad = brain.get("scratchpad") if isinstance(brain.get("scratchpad"), dict) else None
+    if pad:
+        pad_sections = []
+        for key, heading, tone in (
+            ("confirmed_insights", "Confirmed insights", "good"),
+            ("working_hypotheses", "Working hypotheses", "active"),
+            ("next_directions", "Next directions", "muted"),
+        ):
+            items = pad.get(key) or []
+            if items:
+                li_html = "".join(
+                    f"<li class=wb-brain-item data-tone={tone}>{_e(item)}</li>" for item in items
+                )
+                pad_sections.append(
+                    f"<div class=wb-section-kicker>{heading} ({len(items)})</div>"
+                    f"<ul class=wb-brain-list>{li_html}</ul>"
+                )
+        if pad_sections:
+            cards.append(
+                "<div class=wb-panel><div class=wb-panel-head>"
+                "<h2 class=wb-panel-title>Research scratchpad</h2>"
+                f"<span class=wb-panel-sub>{brain.get('scratchpad_rounds', 0)} refresh rounds · "
+                f"{brain.get('result_count', 0)} observations</span></div>"
+                f"<div class=wb-panel-body>{''.join(pad_sections)}</div></div>"
+            )
+
+        # 3. Dead Ends, Killed Hypotheses & Roofline Pivots card
+        kill_sections = []
+        for key, heading, tone in (
+            ("pivot_directives", "Roofline & architecture pivots", "active"),
+            ("killed_hypotheses", "Killed hypotheses (Do Not Retry)", "danger"),
+            ("dead_ends", "Confirmed dead ends", "danger"),
+            ("prior_kb_notes", "Cross-run KB findings", "good"),
+        ):
+            items = pad.get(key) or []
+            if items:
+                li_html = "".join(
+                    f"<li class=wb-brain-item data-tone={tone}>{_e(item)}</li>" for item in items
+                )
+                kill_sections.append(
+                    f"<div class=wb-section-kicker>{heading} ({len(items)})</div>"
+                    f"<ul class=wb-brain-list>{li_html}</ul>"
+                )
+        if kill_sections:
+            cards.append(
+                "<div class=wb-panel><div class=wb-panel-head>"
+                "<h2 class=wb-panel-title>Dead ends, kills &amp; pivots</h2>"
+                "<span class=wb-panel-sub>Negative memory &amp; guardrails</span></div>"
+                f"<div class=wb-panel-body>{''.join(kill_sections)}</div></div>"
+            )
+
+    # 4. Operators & Adaptive Search card
+    ops = brain.get("operators") or []
+    adaptive = brain.get("adaptive") if isinstance(brain.get("adaptive"), dict) else None
+    if ops or adaptive:
+        tel_parts = []
+        if adaptive:
+            exp = adaptive.get("exploration_rate")
+            stag = adaptive.get("stagnation_count", 0)
+            vel = adaptive.get("velocity")
+            exp_pct = f"{exp * 100:.0f}%" if isinstance(exp, (int, float)) else "—"
+            vel_str = f"{vel:+.4g}" if isinstance(vel, (int, float)) else "—"
+            tel_parts.append(
+                "<div class=wb-kv-grid>"
+                f"<div class=wb-kv><span>Exploration</span><strong>{exp_pct}</strong></div>"
+                f"<div class=wb-kv><span>Stagnation</span><strong>{stag}</strong></div>"
+                f"<div class=wb-kv><span>Velocity</span><strong>{vel_str}</strong></div></div>"
+            )
+        if ops:
+            op_rows = []
+            for op in ops:
+                name = op.get("name", "unknown")
+                hits = int(op.get("hits", 0))
+                trials = max(1, int(op.get("trials", 1)))
+                pct = round(100.0 * hits / trials)
+                op_rows.append(
+                    f"<div class=wb-op-row><code>{_e(name)}</code>"
+                    f"<div class=op-meter><span style='width:{pct}%'></span></div>"
+                    f"<span class=wb-panel-sub>{hits}/{trials} ({pct}%)</span></div>"
+                )
+            tel_parts.append(
+                "<div class=wb-section-kicker>Operator hit rates (recent window)</div>"
+                + "".join(op_rows)
+            )
+        cards.append(
+            "<div class=wb-panel><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>Search telemetry &amp; operators</h2>"
+            "<span class=wb-panel-sub>Bandit &amp; adaptive control</span></div>"
+            f"<div class=wb-panel-body>{''.join(tel_parts)}</div></div>"
+        )
+
+    left_cards = [c for i, c in enumerate(cards) if i != 1]
+    right_cards = [c for i, c in enumerate(cards) if i == 1]
+    if not right_cards:
+        return f"<div class=wb-brain-grid>{''.join(cards)}</div>"
+    return (
+        "<div class=wb-brain-grid>"
+        f"<div class=wb-brain-col>{''.join(left_cards)}</div>"
+        f"<div class=wb-brain-col>{''.join(right_cards)}</div>"
+        "</div>"
     )
 
 
@@ -723,7 +1034,7 @@ def render_report_html(
     project_repository: str | None = None,
     embedded: bool = False,
 ) -> str:
-    """Render captured evidence with local layout controls and optional project attribution."""
+    """Render the unified 4-view Overprint research workbench."""
     project_link = ""
     if project_repository is not None:
         match = re.fullmatch(
@@ -736,20 +1047,22 @@ def render_report_html(
         if not repo or repo in {".", ".."}:
             raise ValueError("Project repository must name a repository")
         project_link = (
-            f"<a class=repo-link href='https://github.com/{owner}/{repo}' "
+            f"<a href='https://github.com/{owner}/{repo}' "
             f"target=_blank rel='noopener noreferrer' aria-label='Project repository on GitHub'>"
             f"Project ↗ {_e(owner)}/{_e(repo)}</a>"
         )
     runs = project_hill_climb(snapshots, comparison_digest=comparison_digest, metric=metric)
     _validate_labels(labels, len(runs))
-    about, lineage, hill_climb, leaderboard, activity, kpi_strips = [], [], [], [], [], []
+    overview_runs, trials_runs, lineage_runs, brain_runs, audit_runs = [], [], [], [], []
     all_workers: set[str] = set()
-    trial_count = 0
+    total_trials = 0
+    has_brain_any = False
+    primary_state = "recorded"
     unit_clean = _fmt_unit(metric.unit)
+
     for index, (snapshot, run) in enumerate(zip(snapshots, runs, strict=True)):
         label = labels[index] if labels is not None else str(snapshot["campaign_id"])
         research = snapshot["research"]
-        # A local copy supplies the selector, without mutating report evidence.
         selection = cohort_selection(snapshot, comparison_digest)
         view = {**snapshot, "_view_comparison": comparison_digest, "recorded_selection": selection}
         candidates: dict[str, float] = {}
@@ -763,51 +1076,19 @@ def render_report_html(
             key=lambda item: (item[1] if metric.direction == "minimize" else -item[1], item[0]),
         )
         selected, claim = _leaders(view, ordered, metric)
-        objective = research.get("objective") or {}
         attempts, attempt_scope = _page(research, "attempts")
         workers = {row["worker_id"] for row in attempts if row.get("worker_id")}
         all_workers.update(workers)
-        budget = "".join(
-            f"<tr><td>{_e(item.get('dimension', 'unknown'))}</td>"
-            f"<td class=number>{_e(item.get('consumed', 'unknown'))}</td>"
-            f"<td class=number>{_e(item.get('reserved', 'unknown'))}</td>"
-            f"<td class=number>{_e(item.get('uncertain', 'unknown'))}</td></tr>"
-            for item in snapshot.get("budget", [])
-        )
-        selection_html = ""
-        if selection:
-            selection_html = (
-                f"<p>Selected trial <code>{_e(selection['trial_id'])}</code> · "
-                f"score {_e(selection.get('score'))} · "
-                f"replicates {_e(selection.get('replicates'))} · "
-                f"recorded {_e(selection.get('recorded_at'))}</p>"
-            )
-        meter = snapshot.get("meter")
-        cost_label = "Measured cost"
-        coverage = ""
-        if meter and meter.get("total_cost") is None:
-            missing = ", ".join(meter.get("missing_prices", []))
-            reason = f"missing {_e(missing)}" if missing else "price coverage was not recorded"
-            cost_label = "Known cost subtotal" if missing else "Recorded cost"
-            coverage = f"Total cost: Unavailable ({reason}). "
-        accounting = (
-            f"<p>{cost_label}: {_e(meter['measured_cost'])}. {coverage}"
-            f"Additional active estimate: {_e(meter['pending_estimate'])}. "
-            f"Trials: {_e(meter['trials'])}/{_e(meter['max_trials'])}.</p>"
-            if meter
-            else "<h3>Budget ledger</h3><table><thead><tr><th>Unit</th><th>Used</th><th>Held</th>"
-            f"<th>Uncertain</th></tr></thead><tbody>{budget}</tbody></table>"
-            + ("<p class=muted>No captured budget ledger.</p>" if not budget else "")
-        )
-        cost_unit = (
-            f" (costs in {_e(meter.get('cost_unit', 'campaign currency'))})" if meter else ""
-        )
         cand_rows, _ = _page(research, "candidates")
         cand_by_id = {row["id"]: row for row in cand_rows if isinstance(row.get("id"), str)}
+        trials, trial_scope = _page(research, "trials")
+        total_trials += len(trials)
+
         first_seq: dict[str, int] = {}
         trial_ordinal: dict[str, int] = {}
         obs_by_eval: dict[str, JsonObject] = {}
         latest_obs_by_cand: dict[str, JsonObject] = {}
+        point_by_cand: dict[str, Any] = {}
         for eval_item in snapshot.get("recent_evaluations") or []:
             if not isinstance(eval_item, dict):
                 continue
@@ -823,33 +1104,45 @@ def render_report_html(
                 latest_obs_by_cand[cid] = eval_item
         for pos, point in enumerate(run.points, 1):
             trial_ordinal.setdefault(point.candidate_id, pos)
+            point_by_cand[point.candidate_id] = point
+
         reference_score = (
             run.baseline.value
             if run.baseline is not None
             else (run.points[0].value if run.points else None)
         )
         reference_kind = "baseline" if run.baseline is not None else "first"
+        reference_cid = (
+            run.baseline.candidate_id
+            if run.baseline is not None
+            else (run.points[0].candidate_id if run.points else None)
+        )
+
+        # Build rich detail map per candidate
         detail_map: dict[str, dict[str, str]] = {}
         for cid, crow in cand_by_id.items():
             obs = latest_obs_by_cand.get(cid) or {}
             odata = obs.get("data") or {}
             score_val = candidates.get(cid)
             parents = [p for p in crow.get("parent_ids") or [] if isinstance(p, str)]
-            meta_parts = [f"id {cid}"]
+            meta_parts = []
             if cid in trial_ordinal:
                 meta_parts.append(f"trial #{trial_ordinal[cid]}")
             if isinstance(crow.get("operator"), str):
                 meta_parts.append(f"op {crow['operator']}")
-            if not parents:
-                meta_parts.append("root")
-            else:
-                meta_parts.append(f"{len(parents)} {'parent' if len(parents) == 1 else 'parents'}")
+            meta_parts.append(
+                "root"
+                if not parents
+                else f"{len(parents)} {'parent' if len(parents) == 1 else 'parents'}"
+            )
             if isinstance(odata.get("elapsed_seconds"), (int, float)):
                 meta_parts.append(f"exec {odata['elapsed_seconds']:.2f}s")
-            delta_str = (
-                _delta_label(score_val, reference_score, metric.direction)
+            if cid in selected:
+                meta_parts.append("selected")
+            _, full_delta, _ = (
+                _delta_parts(score_val, reference_score, metric.direction)
                 if score_val is not None
-                else ""
+                else ("", "", "neutral")
             )
             unit_suffix = f" {unit_clean}" if unit_clean else ""
             score_str = (
@@ -858,30 +1151,43 @@ def render_report_html(
                 else "unscored"
             )
             title_parts = [cid, score_str]
-            if delta_str and delta_str != "base":
-                title_parts.append(f"{delta_str} vs {reference_kind}")
-            metrics_str = ""
+            if full_delta and full_delta != "base":
+                title_parts.append(f"{full_delta} vs {reference_kind}")
+            metrics_dict: dict[str, float] = {}
+            if score_val is not None and math.isfinite(score_val):
+                metrics_dict[metric.name] = score_val
             if isinstance(odata.get("metrics"), dict):
-                metrics_str = " · ".join(
-                    f"{k}={v:.4g}"
-                    for k, v in odata["metrics"].items()
-                    if isinstance(v, (int, float))
-                )
-            diff_parts = []
+                for mk, mv in odata["metrics"].items():
+                    if (
+                        isinstance(mv, (int, float))
+                        and not isinstance(mv, bool)
+                        and math.isfinite(mv)
+                    ):
+                        metrics_dict[str(mk)] = float(mv)
+            params_str = ""
             if isinstance(crow.get("params"), dict) and crow["params"]:
-                diff_parts.append(
-                    "params: " + ", ".join(f"{k}={v}" for k, v in list(crow["params"].items())[:8])
+                params_str = "Params: " + ", ".join(
+                    f"{k}={v}" for k, v in list(crow["params"].items())[:12]
                 )
-            if isinstance(crow.get("diff_preview"), str) and crow["diff_preview"].strip():
-                diff_parts.append(crow["diff_preview"].strip())
+            failing_list = odata.get("failing_tests") or []
+            failing_str = (
+                ", ".join(str(x) for x in failing_list[:8])
+                if isinstance(failing_list, list)
+                else ""
+            )
             detail_map[cid] = {
                 "candidate": cid,
                 "title": " · ".join(title_parts),
                 "meta": " · ".join(meta_parts),
                 "summary": str(odata.get("summary") or ""),
-                "metrics": metrics_str,
-                "diff": "\n\n".join(diff_parts),
+                "metrics_json": json.dumps(metrics_dict),
+                "failing": failing_str,
+                "params": params_str,
+                "diff": str(crow.get("diff_preview") or "").strip(),
+                "operator": str(crow.get("operator") or ""),
+                "status": str(odata.get("status") or crow.get("state") or "ok"),
             }
+
         obs_details: dict[str, dict[str, str]] = {}
         for point in run.points:
             base_detail = dict(
@@ -891,220 +1197,388 @@ def render_report_html(
             odata = obs.get("data") or {}
             if isinstance(odata.get("summary"), str) and odata["summary"]:
                 base_detail["summary"] = odata["summary"]
-            if isinstance(odata.get("metrics"), dict):
-                base_detail["metrics"] = " · ".join(
-                    f"{k}={v:.4g}"
-                    for k, v in odata["metrics"].items()
-                    if isinstance(v, (int, float))
-                )
             obs_details[point.evaluation_id] = base_detail
+
         campaign_state = str(snapshot.get("campaign_state") or "recorded")
-        metric_line = (
-            f"{metric.name} [{unit_clean}] · {metric.direction}"
-            if unit_clean
-            else f"{metric.name} · {metric.direction}"
+        if index == 0:
+            primary_state = campaign_state
+        winner_cid = next(iter(selected), ordered[0][0] if ordered else "")
+        winner_score = candidates.get(winner_cid) if winner_cid else None
+        winner_detail = detail_map.get(winner_cid, {})
+        best_pct, best_full_delta, best_tone = (
+            _delta_parts(winner_score, reference_score, metric.direction)
+            if winner_score is not None
+            else ("", "", "neutral")
         )
-        best_val_str = f"{ordered[0][1]:.6g}" if ordered else "—"
-        best_delta_full = (
-            _delta_label(ordered[0][1], reference_score, metric.direction) if ordered else ""
+        meter = snapshot.get("meter")
+        max_trials = (
+            int(meter["max_trials"]) if meter and meter.get("max_trials") else max(1, run.total)
         )
-        best_delta_compact = best_delta_full
-        if "(" in best_delta_full and best_delta_full.endswith(")"):
-            best_delta_compact = best_delta_full.split("(", 1)[1][:-1]
-        kpi_data = snapshot.get("kpis") or {}
-        tph = (kpi_data.get("trials_per_hour") or {}).get("value")
-        ttft = (kpi_data.get("time_to_first_trial") or {}).get("value")
+        progress_pct = min(100, round(100.0 * run.included / max(1, max_trials)))
         run_span_hours = max((point.hours for point in run.points), default=0.0)
-        if campaign_state == "completed" and (not tph) and run_span_hours > 0:
-            rate_label = "Duration"
-            rate_str = format_duration_hours(run_span_hours)
-        else:
-            rate_label = "Throughput"
-            rate_str = f"{tph:.3g}/h" if isinstance(tph, (int, float)) else "—"
+        kpi_data = snapshot.get("kpis") or {}
+        ttft = (kpi_data.get("time_to_first_trial") or {}).get("value")
+        tph = (kpi_data.get("trials_per_hour") or {}).get("value")
         ttft_str = f"{ttft:.3g}s" if isinstance(ttft, (int, float)) else "—"
-        kpi_strips.append(
-            f"<div class=kpi-strip data-kpi-run='{index}'"
-            + (" hidden>" if index else ">")
-            + f"<div class=kpi-cell><span class=kpi-label>Best {_e(metric.name)}</span>"
-            f"<strong class='kpi-value accent number'>{_e(best_val_str)}</strong></div>"
-            + (
-                f"<div class=kpi-cell title='{_e(best_delta_full)}'>"
-                f"<span class=kpi-label>Vs {_e(reference_kind)}</span>"
-                f"<strong class='kpi-value number'>{_e(best_delta_compact or '—')}</strong></div>"
-                if ordered
-                else ""
-            )
-            + f"<div class=kpi-cell><span class=kpi-label>Receipts</span>"
-            f"<strong class='kpi-value number'>{run.included}/{run.total}</strong></div>"
-            f"<div class=kpi-cell><span class=kpi-label>{rate_label}</span>"
-            f"<strong class='kpi-value number'>{_e(rate_str)}</strong></div>"
-            f"<div class=kpi-cell><span class=kpi-label>First trial</span>"
-            f"<strong class='kpi-value number'>{_e(ttft_str)}</strong></div>"
-            f"<div class=kpi-cell><span class=kpi-label>State</span>"
-            f"<strong class=kpi-value>{_e(campaign_state)}</strong></div></div>"
+        dur_str = format_duration_hours(run_span_hours) if run_span_hours > 0 else "—"
+        tph_str = f"{tph:.3g}/h" if isinstance(tph, (int, float)) and tph > 0 else ""
+
+        # --- OVERVIEW VIEW ---
+        hill_panel_html, hill_audit_html = _hill_climb_panel(
+            run,
+            metric,
+            obs_details=obs_details,
+            crop_idle_tail=(campaign_state == "completed"),
         )
-        objective_name = str(objective.get("name") or "").strip()
-        objective_html = (
-            f"<p class=muted>{_e(objective_name)}</p>"
-            if objective_name and objective_name != metric.name
+        # Hero 4 cards
+        best_val_txt = f"{winner_score:.6g}" if winner_score is not None else "—"
+        delta_pill_html = (
+            f"<span class=wb-delta data-tone={best_tone} "
+            f"title='{_e(best_full_delta)} vs {_e(reference_kind)}'>"
+            f"{_e(best_pct)}</span>"
+            if best_pct and best_pct != "base"
             else ""
         )
-        campaign_id_code = "" if label == run.campaign_id else f"<code>{_e(run.campaign_id)}</code>"
-        about.append(
-            f"<div class=run data-run='{index}'"
-            + (" hidden>" if index else ">")
-            + f"<h3>{_e(label)}</h3>"
-            + objective_html
-            + campaign_id_code
-            + f"<p class=state-line><span class=state-pill>{_e(campaign_state)}</span> "
-            f"<span class=number>{_e(metric_line)}</span></p>"
-            f"<p class=badge>{_e(claim)}</p><p class=muted>Captured workers: "
-            f"{len(workers) if workers else 'unavailable'} distinct historical IDs; "
-            "not live concurrency.</p>"
-            f"{_campaign_kpis(snapshot)}"
-            f"<details><summary>Budget &amp; capture details{cost_unit}</summary>"
-            f"<small>Attempts: {_e(attempt_scope)}</small>{accounting}{selection_html}"
-            + "<details><summary>Capture provenance</summary>"
-            f"<p class=muted>Captured {_e(run.captured_at)} · revision {run.revision} · "
-            f"event {run.evidence_through}</p></details></details></div>"
+        winner_diff_btn = (
+            f"<button type=button class=op-button data-tone=primary "
+            f"data-select-candidate='{_e(winner_cid)}' "
+            f"data-detail-title='{_e(winner_detail.get('title', winner_cid))}' "
+            f"data-detail-meta='{_e(winner_detail.get('meta', ''))}' "
+            f"data-detail-summary='{_e(winner_detail.get('summary', ''))}' "
+            f"data-detail-metrics-json='{_e(winner_detail.get('metrics_json', '{}'))}' "
+            f"data-detail-failing='{_e(winner_detail.get('failing', ''))}' "
+            f"data-detail-params='{_e(winner_detail.get('params', ''))}' "
+            f"data-detail-diff='{_e(winner_detail.get('diff', ''))}'>"
+            "Inspect diff →</button>"
+            if winner_cid
+            else ""
         )
-        lineage.append(
-            f"<div data-run='{index}'"
-            + (" hidden>" if index else ">")
-            + _lineage(
-                research,
-                metric,
-                index,
-                candidates,
-                selected,
-                claim,
-                first_seq=first_seq,
-                detail_map=detail_map,
+        win_sum = winner_detail.get("summary") or _short_candidate(winner_cid) or "No candidate"
+        hero_html = (
+            "<div class=wb-hero-grid>"
+            "<div class=wb-hero-card data-accent=true>"
+            f"<div class=wb-hero-head><span class=wb-hero-label>Best {_e(metric.name)}</span>"
+            f"{delta_pill_html}</div>"
+            f"<div class='wb-hero-value is-accent'>{_e(best_val_txt)}</div>"
+            f"<div class=wb-hero-sub>"
+            f"{_e(_short_candidate(winner_cid) if winner_cid else 'none')} · "
+            f"{_e(claim)}</div></div>"
+            "<div class=wb-hero-card>"
+            "<div class=wb-hero-head><span class=wb-hero-label>Progress</span>"
+            f"<span class=wb-panel-sub>{progress_pct}%</span></div>"
+            f"<div class=wb-hero-value>{run.included}/{max_trials}</div>"
+            f"<div class=op-meter><span style='width:{progress_pct}%'></span></div>"
+            f"<div class=wb-hero-sub>Span {dur_str} · TTFT {ttft_str}"
+            + (f" · {tph_str}" if tph_str else "")
+            + "</div></div>"
+            "<div class=wb-hero-card>"
+            "<div class=wb-hero-head><span class=wb-hero-label>Run health</span>"
+            f"<span class=wb-status-pill "
+            f"data-tone={'good' if campaign_state == 'completed' else 'active'}>"
+            f"{_e(campaign_state)}</span></div>"
+            f"<div class=wb-hero-value>{len(ordered)}/{len(cand_rows)}</div>"
+            f"<div class=wb-hero-sub>Scored candidates · {len(workers) or 0} "
+            f"{'worker' if len(workers) == 1 else 'workers'} · rev {run.revision}</div></div>"
+            "<div class=wb-hero-card>"
+            "<div class=wb-hero-head><span class=wb-hero-label>Selected candidate</span>"
+            f"<span class=wb-panel-sub>"
+            f"{_e(winner_detail.get('operator') or 'recorded')}</span></div>"
+            f"<div class=wb-winner-summary>{_e(win_sum)}</div>"
+            f"<div class=wb-winner-foot><code class=wb-panel-sub>"
+            f"{_e(_short_candidate(winner_cid) if winner_cid else '—')}</code>"
+            f"{winner_diff_btn}</div></div></div>"
+        )
+
+        # Inline winning diff panel right below Hill Climb
+        winner_diff_text = winner_detail.get("diff", "")
+        if winner_diff_text:
+            winner_code_panel = (
+                "<div class=wb-panel><div class=wb-panel-head>"
+                f"<h2 class=wb-panel-title>Winning diff · {_e(_short_candidate(winner_cid))}</h2>"
+                f"{winner_diff_btn}</div>"
+                f"<div class=wb-panel-body><pre class=wb-diff>"
+                f"{_render_diff_html(winner_diff_text, max_lines=26)}</pre></div></div>"
             )
-            + "</div>"
-        )
-        hill_climb.append(
-            f"<div data-run='{index}'"
-            + (" hidden>" if index else ">")
-            + _hill_climb(
-                run,
-                metric,
-                obs_details=obs_details,
-                crop_idle_tail=(campaign_state == "completed"),
+        else:
+            params_or_note = (
+                winner_detail.get("params")
+                or winner_detail.get("summary")
+                or ("No code diff recorded for the current selection (parameter or synthetic run).")
             )
-            + "</div>"
-        )
-        leader_items = []
-        for rank, (identifier, value) in enumerate(ordered, 1):
-            short_name = _short_candidate(identifier)
-            delta = _delta_label(value, reference_score, metric.direction)
-            detail = detail_map.get(identifier, {})
-            summary_snip = detail.get("summary", "")
-            if len(runs) > 1:
-                avatar_text = f"{index + 1:02d}"
-            elif identifier in selected:
-                avatar_text = "★"
-            elif identifier == "baseline":
-                avatar_text = "B"
-            elif identifier in trial_ordinal:
-                avatar_text = f"T{trial_ordinal[identifier]}"
+            winner_code_panel = (
+                "<div class=wb-panel><div class=wb-panel-head>"
+                f"<h2 class=wb-panel-title>Selected candidate · "
+                f"{_e(_short_candidate(winner_cid) if winner_cid else 'none')}</h2>"
+                f"{winner_diff_btn}</div>"
+                f"<div class=wb-panel-body><p class=wb-panel-sub>{_e(params_or_note)}</p>"
+                "</div></div>"
+            )
+
+        # Ranked trials list with horizontal score tracks
+        score_vals = [v for _, v in ordered if math.isfinite(v)]
+        bar_scale = max((abs(v) for v in score_vals), default=1.0) or 1.0
+        norm_scores = [v / bar_scale for v in score_vals]
+        min_s = min(norm_scores, default=0.0)
+        max_s = max(norm_scores, default=1.0)
+        span_s = max_s - min_s
+        rank_rows_html = []
+        for rank, (cid, val) in enumerate(ordered, 1):
+            short_name = _short_candidate(cid)
+            d_pct, d_full, d_tone = _delta_parts(val, reference_score, metric.direction)
+            det = detail_map.get(cid, {})
+            is_sel = cid in selected
+            if is_sel:
+                badge = "★"
+            elif cid == "baseline":
+                badge = "B"
+            elif cid in trial_ordinal:
+                badge = f"T{trial_ordinal[cid]}"
             else:
-                avatar_text = f"{rank:02d}"
-            detail_parts = []
-            if len(runs) > 1:
-                detail_parts.append(label)
-            if delta:
-                detail_parts.append(delta)
-            if summary_snip:
-                detail_parts.append(summary_snip)
-            elif not detail_parts:
-                detail_parts.append("best observed receipt")
-            leader_items.append(
-                f"<div class='leader{' selected' if identifier in selected else ''}' "
-                f"role=button tabindex=0 data-select-candidate='{_e(identifier)}' "
-                f"data-detail-title='{_e(detail.get('title', short_name))}' "
-                f"data-detail-meta='{_e(detail.get('meta', ''))}' "
-                f"data-detail-summary='{_e(summary_snip)}' "
-                f"data-detail-metrics='{_e(detail.get('metrics', ''))}' "
-                f"data-detail-diff='{_e(detail.get('diff', ''))}'>"
-                f"<span class='rank number'>{rank:02d}</span>"
-                f"<span class='avatar{' avatar-star' if identifier in selected else ''}'>"
-                f"{_e(avatar_text)}</span>"
-                f"<div><div class=leader-name title='{_e(identifier)}'>"
-                f"{_e(short_name)}</div>"
-                f"<div class=leader-detail title='{_e(' · '.join(detail_parts))}'>"
-                f"{_e(' · '.join(detail_parts))}</div></div>"
-                f"<span class='leader-score number'>{value:.6g}</span></div>"
-            )
-        rows = "".join(leader_items)
-        baseline = run.baseline.value if run.baseline else None
-        change = ""
-        if ordered and baseline is not None:
-            delta_val = (
-                baseline - ordered[0][1]
-                if metric.direction == "minimize"
-                else ordered[0][1] - baseline
-            )
-            difference = (
-                f"{delta_val:.6g}" if math.isfinite(delta_val) else "outside finite numeric range"
-            )
-            unit_suffix = f" {unit_clean}" if unit_clean else ""
-            change = (
-                "<p>Observed improvement vs original baseline: "
-                f"<span class=number>{difference}{_e(unit_suffix)}</span> "
-                "(absolute, not a statistical win).</p>"
-            )
-        leaderboard.append(
-            f"<div data-run='{index}'"
-            + (" hidden>" if index else ">")
-            + f"<div class=scope>{run.included}/{run.total} receipts · "
-            "click a row to inspect diff &amp; metrics</div>"
-            + rows
-            + ("<p class=scope>No eligible timed scores.</p>" if not rows else "")
-            + (
-                f"<details class=scope><summary>Baseline comparison</summary>{change}</details>"
-                if change
+                badge = f"{rank:02d}"
+            if span_s > 1e-12 and math.isfinite(val):
+                nv = val / bar_scale
+                frac = (
+                    (max_s - nv) / span_s
+                    if metric.direction == "minimize"
+                    else (nv - min_s) / span_s
+                )
+                bar_w = max(8, min(100, round(frac * 100))) if math.isfinite(frac) else 100
+            else:
+                bar_w = 100
+            pt = point_by_cand.get(cid)
+            dur_lbl = format_duration_hours(pt.hours) if pt is not None else ""
+            row_status = det.get("status", "ok")
+            op_pill = (
+                f"<span class=wb-rank-op>{_e(det['operator'])}</span>"
+                if det.get("operator")
                 else ""
             )
+            delta_span = (
+                f"<span class=wb-delta data-tone={d_tone}>{_e(d_pct)}</span>" if d_pct else ""
+            )
+            rank_rows_html.append(
+                f"<li class='wb-rank-row{' is-selected' if is_sel else ''}' "
+                f"role=button tabindex=0 data-row-status='{_e(row_status)}' "
+                f"data-select-candidate='{_e(cid)}' "
+                f"data-detail-title='{_e(det.get('title', cid))}' "
+                f"data-detail-meta='{_e(det.get('meta', ''))}' "
+                f"data-detail-summary='{_e(det.get('summary', ''))}' "
+                f"data-detail-metrics-json='{_e(det.get('metrics_json', '{}'))}' "
+                f"data-detail-failing='{_e(det.get('failing', ''))}' "
+                f"data-detail-params='{_e(det.get('params', ''))}' "
+                f"data-detail-diff='{_e(det.get('diff', ''))}'>"
+                f"<span class='wb-rank-badge{' is-winner' if is_sel else ''}'>{_e(badge)}</span>"
+                "<div class=wb-rank-main>"
+                f"<div class=wb-rank-top><span class=wb-rank-id title='{_e(cid)}'>"
+                f"{_e(short_name)}</span>{op_pill}{delta_span}</div>"
+                + (
+                    f"<div class=wb-rank-summary title='{_e(det['summary'])}'>"
+                    f"{_e(det['summary'])}</div>"
+                    if det.get("summary")
+                    else ""
+                )
+                + f"<div class=wb-rank-bar><span style='width:{bar_w}%'></span></div></div>"
+                "<div class=wb-rank-right>"
+                f"<span class='leader-score number'>{val:.6g}</span>"
+                + (f"<span class=wb-rank-dur>{_e(dur_lbl)}</span>" if dur_lbl else "")
+                + "</div></li>"
+            )
+        ok_count = sum(
+            1 for cid, _ in ordered if detail_map.get(cid, {}).get("status", "ok") == "ok"
+        )
+        fail_count = len(ordered) - ok_count
+        ranked_panel = (
+            "<div class=wb-panel><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>Leaderboard</h2>"
+            "<div class=wb-filter-row data-filter-group>"
+            f"<button type=button class=wb-filter-btn data-filter=all "
+            f"aria-pressed=true>All ({len(ordered)})</button>"
+            f"<button type=button class=wb-filter-btn data-filter=top "
+            "aria-pressed=false>Top 5</button>"
+            f"<button type=button class=wb-filter-btn data-filter=ok "
+            f"aria-pressed=false>Passed ({ok_count})</button>"
+            + (
+                f"<button type=button class=wb-filter-btn data-filter=fail "
+                f"aria-pressed=false>Other ({fail_count})</button>"
+                if fail_count
+                else ""
+            )
+            + "</div></div><div class='wb-panel-body no-pad'>"
+            + (
+                f"<ol class=wb-rank-list>{''.join(rank_rows_html)}</ol>"
+                if rank_rows_html
+                else (
+                    "<div class=wb-panel-body><p class=wb-empty>No eligible timed scores.</p></div>"
+                )
+            )
+            + "</div></div>"
+        )
+        overview_runs.append(
+            f"<div class=wb-view data-run='{index}'"
+            + (" hidden>" if index else ">")
+            + hero_html
+            + "<div class=wb-overview-grid><div class=wb-col-stack>"
+            + hill_panel_html
+            + winner_code_panel
+            + "</div>"
+            + ranked_panel
+            + "</div></div>"
+        )
+
+        # --- TRIALS & DIFFS VIEW ---
+        compare_opts_a = []
+        compare_opts_b = []
+        default_a = reference_cid or (ordered[-1][0] if ordered else "")
+        default_b = winner_cid or (ordered[0][0] if ordered else "")
+        for cid, val in ordered:
+            det = detail_map.get(cid, {})
+            opt_lbl = f"{_short_candidate(cid)} ({val:.5g})"
+            attrs = (
+                f"value='{_e(cid)}' data-metrics-json='{_e(det.get('metrics_json', '{}'))}' "
+                f"data-diff='{_e(det.get('diff', ''))}'"
+            )
+            compare_opts_a.append(
+                f"<option {attrs}{' selected' if cid == default_a else ''}>{_e(opt_lbl)}</option>"
+            )
+            compare_opts_b.append(
+                f"<option {attrs}{' selected' if cid == default_b else ''}>{_e(opt_lbl)}</option>"
+            )
+        compare_panel = (
+            "<div class=wb-panel data-compare-root><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>Side-by-side compare</h2>"
+            "<div class=wb-compare-controls>"
+            f"<label>Baseline / A "
+            f"<select data-compare-a>{''.join(compare_opts_a)}</select></label>"
+            f"<label>Candidate / B "
+            f"<select data-compare-b>{''.join(compare_opts_b)}</select></label>"
+            "</div></div><div class=wb-panel-body><div class=wb-compare-grid>"
+            "<div class=op-scroll><table class=op-table><thead><tr>"
+            "<th class=op-key>Metric</th><th class=op-number>A</th>"
+            "<th class=op-number>B</th><th class=op-number>Delta</th>"
+            "</tr></thead><tbody data-compare-metrics></tbody></table></div>"
+            "<div><div class=wb-section-kicker data-compare-diff-label>Unified diff</div>"
+            "<pre class=wb-diff data-compare-diff></pre></div></div></div></div>"
+            if ordered
+            else ""
+        )
+        table_rows = []
+        for rank, (cid, val) in enumerate(ordered, 1):
+            det = detail_map.get(cid, {})
+            d_pct, _, d_tone = _delta_parts(val, reference_score, metric.direction)
+            pt = point_by_cand.get(cid)
+            dur_lbl = format_duration_hours(pt.hours) if pt is not None else "—"
+            table_rows.append(
+                f"<tr role=button tabindex=0 data-select-candidate='{_e(cid)}' "
+                f"data-detail-title='{_e(det.get('title', cid))}' "
+                f"data-detail-meta='{_e(det.get('meta', ''))}' "
+                f"data-detail-summary='{_e(det.get('summary', ''))}' "
+                f"data-detail-metrics-json='{_e(det.get('metrics_json', '{}'))}' "
+                f"data-detail-failing='{_e(det.get('failing', ''))}' "
+                f"data-detail-params='{_e(det.get('params', ''))}' "
+                f"data-detail-diff='{_e(det.get('diff', ''))}'>"
+                f"<td class=op-number>{rank:02d}</td>"
+                f"<td class=op-key title='{_e(cid)}'><code>{_e(_short_candidate(cid))}</code></td>"
+                f"<td class=op-number><strong>{val:.6g}</strong></td>"
+                f"<td class=op-number><span class=wb-delta "
+                f"data-tone={d_tone}>{_e(d_pct or '—')}</span></td>"
+                f"<td>{_e(det.get('operator') or '—')}</td>"
+                f"<td class=op-number>{_e(dur_lbl)}</td>"
+                f"<td class=wb-cell-summary>{_e(det.get('summary') or '—')}</td>"
+                "<td><button type=button class=op-button data-tone=quiet>Inspect</button></td></tr>"
+            )
+        trials_table_panel = (
+            "<div class=wb-panel><div class=wb-panel-head>"
+            "<h2 class=wb-panel-title>All evaluated candidates</h2>"
+            f"<span class=wb-panel-sub>{len(ordered)} scored · "
+            f"{len(trials)} captured trials</span></div>"
+            "<div class='wb-panel-body no-pad'><div class=op-scroll>"
+            "<table class='op-table wb-trials-table'><thead><tr>"
+            "<th class=op-number>#</th><th class=op-key>Candidate</th>"
+            f"<th class=op-number>{_e(metric.name)}</th><th class=op-number>Delta</th>"
+            "<th>Operator</th><th class=op-number>Time</th><th>Summary</th><th></th>"
+            f"</tr></thead><tbody>{''.join(table_rows)}</tbody></table></div></div></div>"
+        )
+        trials_runs.append(
+            f"<div class=wb-view data-run='{index}'"
+            + (" hidden>" if index else ">")
+            + compare_panel
+            + trials_table_panel
             + "</div>"
         )
-        trials, trial_scope = _page(research, "trials")
-        trial_count += len(trials)
-        trial_rows = "".join(
+
+        # --- LINEAGE VIEW ---
+        lineage_panel_html, lineage_audit_html = _lineage(
+            research,
+            metric,
+            index,
+            candidates,
+            selected,
+            claim,
+            first_seq=first_seq,
+            detail_map=detail_map,
+        )
+        lineage_runs.append(
+            f"<div class=wb-view data-run='{index}'"
+            + (" hidden>" if index else ">")
+            + lineage_panel_html
+            + "</div>"
+        )
+
+        # --- BRAIN VIEW ---
+        brain = research.get("brain") if isinstance(research.get("brain"), dict) else {}
+        if brain:
+            has_brain_any = True
+        brain_runs.append(
+            f"<div class=wb-view data-run='{index}'"
+            + (" hidden>" if index else ">")
+            + _render_brain_view(brain)
+            + "</div>"
+        )
+
+        # --- AUDIT & PROVENANCE DRAWER CONTENT ---
+        budget = "".join(
+            f"<tr><td>{_e(item.get('dimension', 'unknown'))}</td>"
+            f"<td class=op-number>{_e(item.get('consumed', 'unknown'))}</td>"
+            f"<td class=op-number>{_e(item.get('reserved', 'unknown'))}</td>"
+            f"<td class=op-number>{_e(item.get('uncertain', 'unknown'))}</td></tr>"
+            for item in snapshot.get("budget", [])
+        )
+        selection_html = ""
+        if selection:
+            selection_html = (
+                f"<p class=wb-panel-sub>Selected trial <code>{_e(selection['trial_id'])}</code> · "
+                f"score {_e(selection.get('score'))} · "
+                f"replicates {_e(selection.get('replicates'))} · "
+                f"recorded {_e(selection.get('recorded_at'))}</p>"
+            )
+        cost_label = "Measured cost"
+        coverage = ""
+        if meter and meter.get("total_cost") is None:
+            missing_p = ", ".join(meter.get("missing_prices", []))
+            reason = f"missing {_e(missing_p)}" if missing_p else "price coverage was not recorded"
+            cost_label = "Known cost subtotal" if missing_p else "Recorded cost"
+            coverage = f"Total cost: Unavailable ({reason}). "
+        accounting = (
+            f"<p class=wb-panel-sub>{cost_label}: {_e(meter['measured_cost'])}. {coverage}"
+            f"Additional active estimate: {_e(meter['pending_estimate'])}. "
+            f"Trials: {_e(meter['trials'])}/{_e(meter['max_trials'])}.</p>"
+            if meter
+            else "<h3>Budget ledger</h3><table class=op-table><thead><tr><th>Unit</th>"
+            "<th class=op-number>Used</th><th class=op-number>Held</th>"
+            f"<th class=op-number>Uncertain</th></tr></thead><tbody>{budget}</tbody></table>"
+            + ("<p class=wb-panel-sub>No captured budget ledger.</p>" if not budget else "")
+        )
+        cost_unit = (
+            f" (costs in {_e(meter.get('cost_unit', 'campaign currency'))})" if meter else ""
+        )
+        trial_rows_html = "".join(
             f"<tr><td><code>{_e(row.get('id', 'unknown'))}</code></td>"
             f"<td>{_e(row.get('execution_outcome', 'unknown'))}</td>"
             f"<td>{_e(row.get('evaluation_status', 'unknown'))}</td></tr>"
             for row in trials
         )
-        obs_items = []
-        for point in reversed(run.points):
-            short_name = _short_candidate(point.candidate_id)
-            dur_str = format_duration_hours(point.hours)
-            detail = obs_details.get(point.evaluation_id, detail_map.get(point.candidate_id, {}))
-            summary_snip = detail.get("summary", "")
-            meta_line = f"{dur_str} · event {point.event_sequence}"
-            if len(runs) > 1:
-                meta_line = f"{label} · {meta_line}"
-            obs_items.append(
-                f"<div class=activity-item role=button tabindex=0 "
-                f"data-select-candidate='{_e(point.candidate_id)}' "
-                f"data-detail-title='{_e(detail.get('title', short_name))}' "
-                f"data-detail-meta='{_e(detail.get('meta', ''))}' "
-                f"data-detail-summary='{_e(summary_snip)}' "
-                f"data-detail-metrics='{_e(detail.get('metrics', ''))}' "
-                f"data-detail-diff='{_e(detail.get('diff', ''))}'>"
-                f"<span class=activity-icon>↗</span><div>"
-                f"<div class=activity-title title='{_e(point.candidate_id)}'>"
-                f"{_e(short_name)}</div>"
-                + (f"<div class=activity-summary>{_e(summary_snip)}</div>" if summary_snip else "")
-                + f"<div class=activity-meta>{_e(meta_line)}</div></div>"
-                f"<span class=number>{point.value:.6g}</span></div>"
-            )
-        observations = "".join(obs_items)
         proposal_details = ""
-        activity_title = "All captured trials"
         if "proposals" in research:
-            # Archived controller reports may include their original proposal history.
             proposals, proposal_scope = _page(research, "proposals")
             proposal_rows = "".join(
                 f"<li><code>{_e(row.get('id', 'unknown'))}</code> · "
@@ -1112,24 +1586,46 @@ def render_report_html(
                 for row in proposals
             )
             proposal_details = (
-                f"<h3>Proposal actions</h3><small>{_e(proposal_scope)}; "
+                f"<div class=wb-section-kicker>Proposal actions</div>"
+                f"<small class=wb-panel-sub>{_e(proposal_scope)}; "
                 f"states only, timestamps unavailable.</small><ul>{proposal_rows}</ul>"
             )
-            activity_title += " &amp; proposal actions"
-        activity.append(
+        audit_runs.append(
             f"<div data-run='{index}'"
             + (" hidden>" if index else ">")
-            + f"{observations}<details class=scope>"
-            f"<summary>{activity_title}</summary>"
-            f"<p class=muted>Chronological commit times, not causal agent attribution.</p>"
-            f"<h3>All captured trials</h3><small>{_e(trial_scope)}</small>"
-            "<table><thead><tr><th>Trial</th><th>Execution</th><th>Evaluation</th></tr></thead>"
-            f"<tbody>{trial_rows}</tbody></table>{proposal_details}</details></div>"
+            + f"<div class=op-notice>Captured report only. No live concurrency inferred. "
+            "Observed extrema are not confirmed or official wins.</div>"
+            f"<div class=wb-section-kicker>Campaign · {_e(label)}</div>"
+            f"<p class=wb-panel-sub>Campaign ID: <code>{_e(run.campaign_id)}</code> · "
+            f"State: {_e(campaign_state)} · {_e(claim)}</p>"
+            f"<p class=wb-panel-sub>Captured workers: "
+            f"{len(workers) if workers else 'unavailable'} distinct historical IDs; "
+            "not live concurrency.</p>"
+            f"{_campaign_kpis(snapshot)}"
+            f"<details class=op-details><summary>Budget &amp; capture details{cost_unit}</summary>"
+            f"<small class=wb-panel-sub>Attempts: {_e(attempt_scope)}</small>"
+            f"{accounting}{selection_html}</details>"
+            "<details class=op-details><summary>Hill-climb &amp; lineage provenance</summary>"
+            f"{hill_audit_html}{lineage_audit_html}</details>"
+            "<details class=op-details><summary>Comparison identity</summary>"
+            f"<code>{_e(comparison_digest)}</code></details>"
+            "<details class=op-details><summary>All captured trials</summary>"
+            f"<small class=wb-panel-sub>{_e(trial_scope)}</small>"
+            "<div class=op-scroll><table class=op-table><thead><tr>"
+            "<th>Trial</th><th>Execution</th><th>Evaluation</th></tr></thead>"
+            f"<tbody>{trial_rows_html}</tbody></table></div>{proposal_details}</details></div>"
         )
+
     script_hash = csp_hash(_SCRIPT)
     selectors = "".join(
         f"<option value='{i}'>{_e(labels[i] if labels else runs[i].campaign_id)}</option>"
         for i in range(len(runs))
+    )
+    brain_badge = "<span class=wb-tab-count>●</span>" if has_brain_any else ""
+    body_open = (
+        '<body class="op overprint-pop wb-embedded" data-density="compact">'
+        if embedded
+        else overprint.BODY
     )
     return (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -1138,68 +1634,72 @@ def render_report_html(
         f"style-src 'unsafe-inline'; font-src data:; img-src data:; "
         f"script-src 'sha256-{script_hash}'; "
         "base-uri 'none'; form-action 'none'\">"
-        f"<title>{_e(title)}</title><style>{_STYLE}</style></head>{overprint.BODY}"
-        f"<header{' class=embedded-header' if embedded else ''}>"
-        f"<div class=header-title><h1>{_e(title)}</h1>"
-        "<a class=repo-link href='https://github.com/vincentkoc/autoresearch-swarm' "
-        "target=_blank rel='noopener noreferrer'>vincentkoc/autoresearch-swarm ↗</a></div>"
-        "<div class=header-actions>"
-        + overprint.THEME_CONTROL
-        + "<button class=rail-toggle data-toggle=left "
-        "aria-expanded=true aria-controls=about-rail>About</button>"
-        "<button class=rail-toggle data-toggle=right aria-expanded=true "
-        "aria-controls=activity-rail>Leaderboard / activity</button><span class=header-meta>"
-        f"{len(all_workers)} {'worker' if len(all_workers) == 1 else 'workers'} · "
-        f"{trial_count} {'trial' if trial_count == 1 else 'trials'}</span></div></header>"
-        f"<main{' data-embedded=true' if embedded else ''}><aside class=sidebar id=about-rail>"
-        "<div class=sidebar-section><h2>About</h2>"
+        f"<title>{_e(title)}</title><style>{_STYLE}</style></head>{body_open}"
+        "<header class='op-shell-bar wb-header'>"
+        "<div class=wb-brand>"
+        f"<h1>{_e(title)}</h1>"
+        f"<span class=wb-status-pill "
+        f"data-tone={'good' if primary_state == 'completed' else 'active'}>"
+        f"{_e(primary_state)}</span>"
+        "<span class=wb-repo-links>"
+        "<a href='https://github.com/vincentkoc/autoresearch-swarm' "
+        "target=_blank rel='noopener noreferrer'>autoresearch-swarm ↗</a>"
         + project_link
-        + "".join(about)
-        + "</div><div class=sidebar-section><h2>Evidence</h2>"
-        "<p class=muted>Captured report only. No live concurrency inferred.</p>"
-        "<details><summary>Comparison identity</summary>"
-        f"<code>{_e(comparison_digest)}</code></details>"
-        "<p class=muted>Observed extrema are not confirmed or official wins.</p></div></aside>"
-        "<div class=splitter role=separator tabindex=0 data-resize=left "
-        "aria-orientation=vertical aria-label='Resize About panel' "
-        "aria-controls=about-rail aria-valuemin=0></div>"
-        "<section class=graph-panel><div class=panel-heading>"
-        "<div class=tabs role=tablist aria-label='Campaign visualization'>"
-        "<button id=hill-tab role=tab data-tab=score aria-selected=true "
-        "aria-controls=hill-panel>Hill climb</button>"
-        "<button id=graph-tab role=tab data-tab=lineage aria-selected=false "
-        "aria-controls=graph-panel tabindex=-1>Graph</button></div>"
+        + "</span></div>"
+        "<div class='op-tablist wb-nav-tabs' role=tablist aria-label='Workbench views'>"
+        "<button id=tab-overview class=op-tab role=tab data-tab=overview aria-selected=true "
+        "aria-controls=panel-overview>Overview</button>"
+        "<button id=tab-trials class=op-tab role=tab data-tab=trials aria-selected=false "
+        f"aria-controls=panel-trials tabindex=-1>Trials &amp; diffs "
+        f"<span class=wb-tab-count>{total_trials}</span></button>"
+        "<button id=tab-lineage class=op-tab role=tab data-tab=lineage aria-selected=false "
+        "aria-controls=panel-lineage tabindex=-1>Lineage</button>"
+        "<button id=tab-brain class=op-tab role=tab data-tab=brain aria-selected=false "
+        f"aria-controls=panel-brain tabindex=-1>Brain {brain_badge}</button></div>"
+        "<div class=wb-header-actions>"
         + (
-            f"<select data-run-selector aria-label='Campaign'>{selectors}</select>"
+            f"<select data-run-selector class=op-input aria-label='Campaign'>{selectors}</select>"
             if len(runs) > 1
             else ""
         )
-        + "</div>"
-        + "".join(kpi_strips)
-        + "<div class=graph-body>"
-        "<div data-panel=score id=hill-panel role=tabpanel aria-labelledby=hill-tab>"
-        + "".join(hill_climb)
-        + "</div><div data-panel=lineage id=graph-panel role=tabpanel "
-        "aria-labelledby=graph-tab hidden>" + "".join(lineage) + "</div></div>"
-        "<div class=inspector-bar><div class=graph-selection>Select a trial, dot, or "
-        "leaderboard row to inspect details.</div>"
-        "<div class=inspector-body data-inspector-body hidden>"
-        "<div class=inspector-head><div class='inspector-meta number' data-inspector-meta></div>"
-        "<button type=button class=inspector-close data-inspector-close>Close</button></div>"
-        "<div class=inspector-summary data-inspector-summary></div>"
-        "<div class='inspector-metrics number' data-inspector-metrics></div>"
-        "<details class=inspector-diff-wrap data-inspector-diff-wrap hidden>"
-        "<summary>Diff / parameters</summary>"
-        "<pre class=inspector-diff data-inspector-diff></pre></details></div></div>"
-        "</section><div class=splitter role=separator tabindex=0 data-resize=right "
-        "aria-orientation=vertical aria-label='Resize leaderboard and activity panel' "
-        "aria-controls=activity-rail aria-valuemin=0></div>"
-        "<aside class=right id=activity-rail><section class=right-section>"
-        "<div class=panel-heading><h2>Leaderboard</h2><span class=badge>Observed score</span></div>"
-        "<div class=scroll>" + "".join(leaderboard) + "</div></section>"
-        "<section class=right-section><div class=panel-heading><h2>Activity</h2>"
-        "<span class=badge>Evaluation receipts</span></div><div class=scroll>"
-        + "".join(activity)
-        + "</div></section></aside></main>"
+        + overprint.THEME_CONTROL
+        + "<button type=button class=op-button data-tone=quiet data-open-audit>Audit</button>"
+        "</div></header>"
+        "<main class=wb-main>"
+        "<section data-panel=overview id=panel-overview role=tabpanel aria-labelledby=tab-overview>"
+        + "".join(overview_runs)
+        + "</section>"
+        "<section data-panel=trials id=panel-trials role=tabpanel "
+        "aria-labelledby=tab-trials hidden>" + "".join(trials_runs) + "</section>"
+        "<section data-panel=lineage id=panel-lineage role=tabpanel "
+        "aria-labelledby=tab-lineage hidden>" + "".join(lineage_runs) + "</section>"
+        "<section data-panel=brain id=panel-brain role=tabpanel aria-labelledby=tab-brain hidden>"
+        + "".join(brain_runs)
+        + "</section>"
+        "<div class='op-sr-only graph-selection' aria-live=polite>"
+        "Select a candidate to inspect its diff and observed score.</div>"
+        "</main>"
+        "<nav class='op-dock wb-dock' aria-label='Views'>"
+        "<button type=button data-dock-tab=overview aria-current=page>Overview</button>"
+        f"<button type=button data-dock-tab=trials>Trials ({total_trials})</button>"
+        "<button type=button data-dock-tab=lineage>Lineage</button>"
+        "<button type=button data-dock-tab=brain>Brain</button>"
+        "</nav>"
+        "<dialog class='op-dialog op-drawer wb-drawer' id=candidate-drawer>"
+        "<div class=wb-drawer-head><h2 data-drawer-title>Candidate</h2>"
+        "<button type=button class=op-button data-tone=quiet data-close-dialog>Close</button></div>"
+        "<div class=wb-drawer-body>"
+        "<div class=wb-chip-row data-drawer-chips></div>"
+        "<div class=wb-kv-grid data-drawer-kvs hidden></div>"
+        "<p data-drawer-summary hidden></p>"
+        "<div class=op-notice data-status=error data-drawer-failing hidden></div>"
+        "<pre class=op-log data-drawer-params hidden></pre>"
+        "<div class=wb-section-kicker>Unified diff</div>"
+        "<pre class='wb-diff is-drawer' data-drawer-diff></pre>"
+        "</div></dialog>"
+        "<dialog class='op-dialog op-drawer wb-drawer' id=audit-drawer>"
+        "<div class=wb-drawer-head><h2>Audit &amp; provenance</h2>"
+        "<button type=button class=op-button data-tone=quiet data-close-dialog>Close</button></div>"
+        "<div class=wb-drawer-body>" + "".join(audit_runs) + "</div></dialog>"
         f"<script>{_SCRIPT}</script></body></html>\n"
     )

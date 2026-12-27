@@ -1,4 +1,4 @@
-"""Same-origin campaign browser; credentials stay in memory, never URLs or storage."""
+"""Unified Overprint live campaign shell; credentials stay in memory only."""
 
 import base64
 import hashlib
@@ -10,20 +10,30 @@ _SCRIPT = (
     overprint.SCRIPT
     + """
 const POLL_MS = 3000;
+const loginWrap = document.querySelector('#login-wrap');
 const login = document.querySelector('form');
+const headerBar = document.querySelector('#shell-bar');
+const mobileDock = document.querySelector('#shell-dock');
+const titleEl = document.querySelector('#active-title');
 const picker = document.querySelector('#campaign');
 const cohorts = document.querySelector('#cohort');
 const autoWrap = document.querySelector('#auto-wrap');
 const autoRefresh = document.querySelector('#auto-refresh');
-const submitDrawer = document.querySelector('#submit-drawer');
+const submitOpen = document.querySelector('#submit-open');
+const submitDialog = document.querySelector('#submit-dialog');
+const submitClose = document.querySelector('#submit-close');
 const submitForm = document.querySelector('#submit-form');
 const candId = document.querySelector('#cand-id');
 const candParams = document.querySelector('#cand-params');
 const candDiff = document.querySelector('#cand-diff');
 const candSubmit = document.querySelector('#cand-submit');
 const submitStatus = document.querySelector('#submit-status');
+const auditBtn = document.querySelector('#audit-open');
+const shellTabs = [...document.querySelectorAll('[data-shell-tab]')];
+const dockTabs = [...document.querySelectorAll('[data-shell-dock]')];
 let frame = document.querySelector('iframe');
 const status = document.querySelector('#status');
+const loginStatus = document.querySelector('#login-status');
 let token = '';
 let generation = 0;
 let pollTimer = null;
@@ -31,19 +41,82 @@ let polling = false;
 let lastRevision = null;
 let lastTrialCount = null;
 let lastUpdated = '';
+let activeTab = 'overview';
 const base = new URL('./', location.href);
+
 function timeLabel() {
   return new Date().toLocaleTimeString([], {hour12: false});
 }
 function statusText() {
   const parts = ['Read-only capture'];
-  if (autoRefresh.checked) parts.push('auto-refresh on');
   if (lastTrialCount !== null) {
     parts.push(lastTrialCount + (lastTrialCount === 1 ? ' trial' : ' trials'));
   }
-  parts.push(lastUpdated ? 'updated ' + lastUpdated : 'refresh for current evidence');
+  if (lastUpdated) parts.push(lastUpdated);
   return parts.join(' · ');
 }
+function setActiveTab(tab, notifyFrame = true) {
+  activeTab = tab;
+  shellTabs.forEach(btn => {
+    const on = btn.dataset.shellTab === tab;
+    btn.setAttribute('aria-selected', String(on));
+    btn.tabIndex = on ? 0 : -1;
+  });
+  dockTabs.forEach(btn => {
+    if (btn.dataset.shellDock === tab) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+  if (notifyFrame && frame && frame.contentWindow) {
+    frame.contentWindow.postMessage({type: 'swarm-tab', tab}, '*');
+  }
+}
+shellTabs.forEach((btn, idx) => {
+  btn.addEventListener('click', () => setActiveTab(btn.dataset.shellTab));
+  btn.addEventListener('keydown', event => {
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? shellTabs.length - 1 :
+      event.key === 'ArrowRight' ? (idx + 1) % shellTabs.length :
+      event.key === 'ArrowLeft' ? (idx + shellTabs.length - 1) % shellTabs.length : null;
+    if (next !== null) {
+      event.preventDefault();
+      setActiveTab(shellTabs[next].dataset.shellTab);
+      shellTabs[next].focus();
+    }
+  });
+});
+dockTabs.forEach(btn => btn.addEventListener('click', () => setActiveTab(btn.dataset.shellDock)));
+window.addEventListener('message', event => {
+  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-tab-active') {
+    setActiveTab(event.data.tab, false);
+  }
+});
+if (auditBtn) {
+  auditBtn.addEventListener('click', () => {
+    if (frame && frame.contentWindow) {
+      frame.contentWindow.postMessage({type: 'swarm-audit'}, '*');
+    }
+  });
+}
+function openSubmit() {
+  if (!submitDialog) return;
+  if (typeof submitDialog.showModal === 'function') {
+    if (!submitDialog.open) submitDialog.showModal();
+  } else {
+    submitDialog.setAttribute('open', '');
+  }
+}
+function closeSubmit() {
+  if (!submitDialog) return;
+  if (typeof submitDialog.close === 'function' && submitDialog.open) submitDialog.close();
+  else submitDialog.removeAttribute('open');
+}
+if (submitOpen) submitOpen.addEventListener('click', openSubmit);
+if (submitClose) submitClose.addEventListener('click', closeSubmit);
+if (submitDialog) {
+  submitDialog.addEventListener('click', event => {
+    if (event.target === submitDialog) closeSubmit();
+  });
+}
+
 function stopPolling() {
   if (pollTimer !== null) {
     clearInterval(pollTimer);
@@ -106,6 +179,7 @@ async function showCampaign() {
   lastRevision = null;
   lastTrialCount = null;
   if (!picker.value) return;
+  if (titleEl) titleEl.textContent = picker.value;
   status.textContent = 'Loading campaign…';
   try {
     const snapshot = await read('v1/campaigns/' + encodeURIComponent(picker.value) + '/snapshot');
@@ -136,6 +210,7 @@ async function showView(current = ++generation) {
     frame = nextFrame;
     await loaded;
     document.dispatchEvent(new Event('swarm-frame-ready'));
+    setActiveTab(activeTab, true);
     if (current !== generation) return;
     lastUpdated = timeLabel();
     status.textContent = statusText();
@@ -183,10 +258,8 @@ login.addEventListener('submit', async event => {
   picker.replaceChildren();
   picker.hidden = true;
   cohorts.hidden = true;
-  autoWrap.hidden = true;
-  submitDrawer.hidden = true;
-  submitDrawer.open = false;
   submitStatus.textContent = '';
+  loginStatus.textContent = 'Connecting…';
   status.textContent = 'Loading campaigns…';
   try {
     let cursor = null;
@@ -201,19 +274,24 @@ login.addEventListener('submit', async event => {
       cursor = page.next_cursor;
     } while (cursor);
     if (!picker.options.length) {
+      loginStatus.textContent = 'No campaigns in this workspace.';
       status.textContent = 'No campaigns in this workspace.';
       return;
     }
     picker.hidden = picker.options.length < 2;
-    login.hidden = true;
+    if (titleEl) titleEl.hidden = picker.options.length >= 2;
+    loginWrap.hidden = true;
+    headerBar.hidden = false;
+    mobileDock.hidden = false;
     autoWrap.hidden = false;
-    submitDrawer.hidden = false;
+    submitOpen.hidden = false;
     document.querySelector('#disconnect').hidden = false;
     await showCampaign();
   } catch (error) {
     if (current === generation) {
       token = '';
       picker.replaceChildren();
+      loginStatus.textContent = error.message;
       status.textContent = error.message;
     }
   }
@@ -260,6 +338,7 @@ submitForm.addEventListener('submit', async event => {
       ? 'Submitted ' + receipt.candidate_id + ' (' + receipt.trial_id + ')'
       : 'Already queued: ' + (receipt ? receipt.candidate_id : id);
     await showCampaign();
+    closeSubmit();
   } catch (error) {
     submitStatus.textContent = error.message;
   } finally {
@@ -292,14 +371,14 @@ document.addEventListener('visibilitychange', () => {
 document.querySelector('#disconnect').addEventListener('click', () => {
   ++generation;
   stopPolling();
+  closeSubmit();
   token = '';
   lastRevision = null;
   lastTrialCount = null;
   lastUpdated = '';
   autoRefresh.checked = false;
   autoWrap.hidden = true;
-  submitDrawer.hidden = true;
-  submitDrawer.open = false;
+  submitOpen.hidden = true;
   candId.value = '';
   candParams.value = '';
   candDiff.value = '';
@@ -308,8 +387,11 @@ document.querySelector('#disconnect').addEventListener('click', () => {
   picker.replaceChildren();
   cohorts.replaceChildren();
   picker.hidden = cohorts.hidden = true;
-  login.hidden = false;
+  headerBar.hidden = true;
+  mobileDock.hidden = true;
+  loginWrap.hidden = false;
   document.querySelector('#disconnect').hidden = true;
+  loginStatus.textContent = 'Disconnected.';
   status.textContent = 'Disconnected';
 });
 """
@@ -319,6 +401,21 @@ document.querySelector('#disconnect').addEventListener('click', () => {
 def campaign_shell() -> str:
     digest = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
     report_digest = base64.b64encode(hashlib.sha256(REPORT_SCRIPT.encode()).digest()).decode()
+    shell_css = (
+        overprint.STYLE + overprint.WORKBENCH_STYLE + "html,body{height:100%;overflow:hidden}"
+        "#status,#login-status,#submit-status{font:11px var(--op-mono);color:var(--op-muted)}"
+        "#auto-wrap{display:inline-flex;align-items:center;gap:6px;cursor:pointer;"
+        "font:11px var(--op-mono);white-space:nowrap;padding:3px 8px;"
+        "border:1px solid var(--op-rule);background:var(--op-well)}"
+        "#auto-wrap input{width:14px;height:14px;margin:0}"
+        "#submit-form{display:grid;gap:12px}"
+        "#submit-form textarea{font-family:var(--op-mono);resize:vertical}"
+        "@media(max-width:760px){"
+        ".wb-shell-frame{padding-bottom:54px}"
+        "#status{display:none}"
+        "#refresh,#disconnect{padding:3px 7px;font-size:11px}"
+        "}"
+    )
     return (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -326,47 +423,66 @@ def campaign_shell() -> str:
         f"script-src 'sha256-{digest}' 'sha256-{report_digest}'; "
         "style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; "
         "frame-src 'self' about:; base-uri 'self'; form-action 'none'\">"
-        f"<title>Swarm · campaigns</title><style>{overprint.STYLE}"
-        "html,body{height:100%;margin:0;overflow:hidden}"
-        "body{background:#fafaf8;color:#21272a;font:12px system-ui;"
-        "display:flex;flex-direction:column}"
-        "nav{flex:none;display:flex;align-items:center;gap:8px;padding:7px 14px;flex-wrap:wrap}"
-        "nav .swarm-theme{margin-left:auto}"
-        "input,select,button,textarea{font:inherit;padding:5px;border:1px solid #ddd;"
-        "border-radius:4px;background:#fff;color:inherit}"
-        "select{max-width:40vw}#status,#submit-status{color:#7e8588;font-size:11px}"
-        "#auto-wrap{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}"
-        "#submit-drawer{flex:none;padding:4px 14px 6px;"
-        "border-top:1px solid #ecece7;max-height:42dvh;overflow:auto}"
-        "#submit-drawer summary{cursor:pointer;font-weight:600;color:#414a4f}"
-        "#submit-form{display:grid;gap:8px;max-width:640px;margin-top:8px}"
-        "#submit-form label{display:grid;gap:4px}"
-        "#submit-form textarea{font-family:ui-monospace,SFMono-Regular,monospace;resize:vertical}"
-        ".submit-actions{display:flex;align-items:center;gap:10px}"
-        "iframe{flex:1 1 0;min-height:0;width:100%;height:auto;border:0;display:block}"
-        "@media(max-width:760px){nav{gap:6px;padding:6px 10px}"
-        "#status{flex-basis:100%;font-size:10px}}"
-        "[hidden]{display:none!important}"
-        f"{overprint.BRIDGE_STYLE}</style></head>{overprint.BODY}"
-        "<nav><strong>Campaigns</strong><form><label>Read credential "
-        "<input id=token type=password autocomplete=off required></label>"
-        "<button>Connect</button></form><select id=campaign aria-label=Campaign hidden></select>"
-        "<select id=cohort aria-label='Comparison cohort' hidden></select>"
-        "<button id=refresh>Refresh</button>"
+        f"<title>Swarm · workbench</title><style>{shell_css}</style></head>{overprint.BODY}"
+        "<div class=wb-login-wrap id=login-wrap>"
+        "<div class='op-panel wb-login-card'>"
+        "<div class=op-meta>Autoresearch Swarm · Overprint</div>"
+        "<h2>Connect to campaign workspace</h2>"
+        "<form><div class=op-stack>"
+        "<label class=op-field>Read credential"
+        "<input id=token class=op-input type=password autocomplete=off required "
+        "placeholder='Paste bearer token'></label>"
+        "<div class=op-row><button class=op-button data-tone=primary>Connect</button>"
+        "<span id=login-status role=status>Credentials stay in memory only.</span></div>"
+        "</div></form></div></div>"
+        "<header class='op-shell-bar wb-header' id=shell-bar hidden>"
+        "<div class=wb-brand>"
+        "<h1 id=active-title>Campaigns</h1>"
+        "<select id=campaign class=op-input aria-label=Campaign hidden></select>"
+        "<select id=cohort class=op-input aria-label='Comparison cohort' hidden></select>"
+        "<span id=status>Connect to your workspace.</span>"
+        "</div>"
+        "<div class='op-tablist wb-nav-tabs' role=tablist aria-label='Workbench views'>"
+        "<button type=button class=op-tab role=tab data-shell-tab=overview "
+        "aria-selected=true>Overview</button>"
+        "<button type=button class=op-tab role=tab data-shell-tab=trials "
+        "aria-selected=false tabindex=-1>Trials &amp; diffs</button>"
+        "<button type=button class=op-tab role=tab data-shell-tab=lineage "
+        "aria-selected=false tabindex=-1>Lineage</button>"
+        "<button type=button class=op-tab role=tab data-shell-tab=brain "
+        "aria-selected=false tabindex=-1>Brain</button>"
+        "</div>"
+        "<div class=wb-header-actions>"
         "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox> Auto-refresh (3s)</label>"
-        "<button id=disconnect hidden>Disconnect</button>"
-        "<span id=status>Connect to your workspace.</span>" + overprint.THEME_CONTROL + "</nav>"
-        "<details id=submit-drawer hidden><summary>Submit candidate</summary>"
-        "<form id=submit-form>"
-        "<label>Candidate ID <input id=cand-id required maxlength=128 autocomplete=off "
-        "placeholder='e.g. manual-1'></label>"
-        "<label>Params JSON <textarea id=cand-params rows=2 "
-        "placeholder='{\"lr\": 0.01}'></textarea></label>"
-        "<label>Unified diff <textarea id=cand-diff rows=4 "
-        "placeholder='--- a/app.py&#10;+++ b/app.py'></textarea></label>"
-        "<div class=submit-actions><button type=submit id=cand-submit>Submit candidate</button>"
-        "<span id=submit-status role=status></span></div></form></details>"
-        "<iframe title='Campaign view' "
+        "<button type=button id=submit-open class=op-button data-tone=primary hidden>"
+        "+ Submit</button>"
+        "<button type=button id=refresh class=op-button>Refresh</button>"
+        + overprint.THEME_CONTROL
+        + "<button type=button id=audit-open class=op-button data-tone=quiet>Audit</button>"
+        "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
+        "Disconnect</button>"
+        "</div></header>"
+        "<iframe class=wb-shell-frame title='Campaign view' "
         "sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' hidden></iframe>"
+        "<nav class='op-dock wb-dock' id=shell-dock aria-label='Views' hidden>"
+        "<button type=button data-shell-dock=overview aria-current=page>Overview</button>"
+        "<button type=button data-shell-dock=trials>Trials</button>"
+        "<button type=button data-shell-dock=lineage>Lineage</button>"
+        "<button type=button data-shell-dock=brain>Brain</button>"
+        "</nav>"
+        "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog>"
+        "<div class=wb-drawer-head><h2>Submit candidate</h2>"
+        "<button type=button id=submit-close class=op-button data-tone=quiet>Close</button></div>"
+        "<div class=wb-drawer-body>"
+        "<form id=submit-form>"
+        "<label class=op-field>Candidate ID <input id=cand-id class=op-input required "
+        "maxlength=128 autocomplete=off placeholder='e.g. manual-1'></label>"
+        "<label class=op-field>Params JSON <textarea id=cand-params class=op-input rows=3 "
+        "placeholder='{\"lr\": 0.01}'></textarea></label>"
+        "<label class=op-field>Unified diff <textarea id=cand-diff class=op-input rows=8 "
+        "placeholder='--- a/app.py&#10;+++ b/app.py'></textarea></label>"
+        "<div class=op-row><button type=submit id=cand-submit class=op-button data-tone=primary>"
+        "Submit candidate</button><span id=submit-status role=status></span></div>"
+        "</form></div></dialog>"
         f"<script>{_SCRIPT}</script></body></html>"
     )
