@@ -31,23 +31,58 @@ Shingle = tuple[str, ...]
 Fingerprint = frozenset[Shingle]
 
 
+_AST = ast.AST
+_MISSING = object()
+_FIELD_CACHE: dict[type, tuple[str, tuple[tuple[str, str, str, str], ...]]] = {}
+
+
+def _field_info(cls: type) -> tuple[str, tuple[tuple[str, str, str, str], ...]]:
+    info = _FIELD_CACHE.get(cls)
+    if info is None:
+        info = (
+            cls.__name__,
+            tuple(
+                (name, f".{name}", f".{name}[", f".{name}=") for name in getattr(cls, "_fields", ())
+            ),
+        )
+        _FIELD_CACHE[cls] = info
+    return info
+
+
 def _walk_ast_tokens(node: ast.AST, out: list[str]) -> None:
-    out.append(type(node).__name__)
-    for field_name, value in ast.iter_fields(node):
-        if isinstance(value, ast.AST):
-            out.append(f".{field_name}")
-            _walk_ast_tokens(value, out)
-        elif isinstance(value, list):
-            if value:
-                out.append(f".{field_name}[")
-                for item in value:
-                    if isinstance(item, ast.AST):
-                        _walk_ast_tokens(item, out)
-                    else:
-                        out.append(repr(item))
-                out.append("]")
-        elif value is not None:
-            out.append(f".{field_name}={value!r}")
+    append = out.append
+    cache_get = _FIELD_CACHE.get
+    ast_type = _AST
+    missing = _MISSING
+    list_type = list
+
+    def walk(cur: ast.AST) -> None:
+        cls = type(cur)
+        info = cache_get(cls)
+        if info is None:
+            info = _field_info(cls)
+        name, fields = info
+        append(name)
+        for field_name, dot, bracket, eq in fields:
+            value = getattr(cur, field_name, missing)
+            if value is missing:
+                continue
+            if isinstance(value, ast_type):
+                append(dot)
+                walk(value)
+            elif isinstance(value, list_type):
+                if value:
+                    append(bracket)
+                    for item in value:
+                        if isinstance(item, ast_type):
+                            walk(item)
+                        else:
+                            append(repr(item))
+                    append("]")
+            elif value is not None:
+                append(eq + repr(value))
+
+    walk(node)
 
 
 def _ast_tokens(source: str) -> list[str] | None:
@@ -180,14 +215,15 @@ def _text_fingerprint(text: str) -> Fingerprint:
 
 
 def _jaccard(fp_a: Fingerprint, fp_b: Fingerprint) -> float:
-    if not fp_a and not fp_b:
-        return 1.0
-    if not fp_a or not fp_b:
+    len_a = len(fp_a)
+    len_b = len(fp_b)
+    if not len_a:
+        return 1.0 if not len_b else 0.0
+    if not len_b:
         return 0.0
-    union = len(fp_a | fp_b)
-    if union == 0:
-        return 0.0
-    return len(fp_a & fp_b) / union
+    inter = len(fp_a & fp_b) if len_a <= len_b else len(fp_b & fp_a)
+    union = len_a + len_b - inter
+    return inter / union if union else 0.0
 
 
 class NoveltyFilter:
@@ -216,6 +252,7 @@ class NoveltyFilter:
         }
         self._lock = threading.Lock()
         self._fingerprints: dict[str, Fingerprint] = {}
+        self._exact: dict[Fingerprint, list[str]] = {}
 
     def fingerprint(
         self,
@@ -274,18 +311,50 @@ class NoveltyFilter:
         fp_b = self.fingerprint(candidate_b, files=files_b)
         return _jaccard(fp_a, fp_b)
 
+    def _store_locked(self, cid: str, fp: Fingerprint) -> None:
+        previous = self._fingerprints.get(cid)
+        if previous is not None and previous != fp:
+            bucket = self._exact.get(previous)
+            if bucket is not None:
+                with_removed = [item for item in bucket if item != cid]
+                if with_removed:
+                    self._exact[previous] = with_removed
+                else:
+                    del self._exact[previous]
+        self._fingerprints[cid] = fp
+        bucket = self._exact.setdefault(fp, [])
+        if cid not in bucket:
+            bucket.append(cid)
+
     def _max_similarity_locked(
         self, fp: Fingerprint, *, exclude_id: str | None = None
     ) -> tuple[float, str | None]:
+        exact_hits = self._exact.get(fp)
+        if exact_hits:
+            for cid in exact_hits:
+                if exclude_id is None or cid != exclude_id:
+                    return 1.0, cid
+        len_fp = len(fp)
         best_sim = 0.0
         closest_id: str | None = None
         for cid, existing in self._fingerprints.items():
             if exclude_id is not None and cid == exclude_id:
                 continue
+            len_ex = len(existing)
+            if closest_id is not None:
+                if not len_fp or not len_ex:
+                    continue
+                if len_fp <= len_ex:
+                    if len_fp <= best_sim * len_ex:
+                        continue
+                elif len_ex <= best_sim * len_fp:
+                    continue
             sim = _jaccard(fp, existing)
             if closest_id is None or sim > best_sim:
                 best_sim = sim
                 closest_id = cid
+                if best_sim >= 1.0:
+                    break
         return best_sim, closest_id
 
     def is_novel(
@@ -318,7 +387,7 @@ class NoveltyFilter:
                     cid = candidate.candidate_id
                 else:
                     cid = f"item-{len(self._fingerprints)}"
-            self._fingerprints[cid] = fp
+            self._store_locked(cid, fp)
 
     def check_and_register(
         self,
@@ -330,10 +399,10 @@ class NoveltyFilter:
         fp = self.fingerprint(candidate, files=files)
         with self._lock:
             if not self._fingerprints:
-                self._fingerprints[candidate.candidate_id] = fp
+                self._store_locked(candidate.candidate_id, fp)
                 return True, 0.0, None
             max_sim, closest_id = self._max_similarity_locked(fp, exclude_id=candidate.candidate_id)
             if max_sim < self.threshold:
-                self._fingerprints[candidate.candidate_id] = fp
+                self._store_locked(candidate.candidate_id, fp)
                 return True, max_sim, closest_id
             return False, max_sim, closest_id
