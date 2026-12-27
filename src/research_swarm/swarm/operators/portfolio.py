@@ -13,7 +13,7 @@ from functools import partial
 from statistics import fmean
 from typing import Any, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from research_swarm.swarm.archive import (
     ArchiveRecord,
@@ -44,10 +44,31 @@ from research_swarm.swarm.operators.providers import ProviderError, UsageTotals
 from research_swarm.swarm.population import Ranked
 from research_swarm.swarm.resources import price_rates
 from research_swarm.swarm.schedule import ASHA
-from research_swarm.swarm.scratchpad import ProgramEvolver, Scratchpad, distill_scratchpad
+from research_swarm.swarm.scratchpad import (
+    ProgramEvolver,
+    ProgramState,
+    Scratchpad,
+    distill_scratchpad,
+)
 from research_swarm.swarm.selection import Parent, compare_seeds, island_parents
 
 ParentSelectionMode = Literal["island", "cmp", "pareto", "map_elites"]
+
+
+class SearchMemory(BaseModel):
+    """Meta-learning state for an exact prefix of accepted attempt results."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    format: Literal[1] = 1
+    result_count: int = Field(ge=0)
+    scratchpad: Scratchpad | None
+    program: ProgramState | None
+    observations_since_scratchpad: int = Field(ge=0)
+    scratchpad_rounds: int = Field(ge=0)
+    window_trials: int = Field(ge=0)
+    window_hits: int = Field(ge=0)
+    op_window_trials: dict[str, int]
+    op_window_hits: dict[str, int]
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -322,6 +343,41 @@ class SearchPortfolio:
                     op.novelty_filter = flt
                 else:
                     op.novelty_filter = shared_text_filter
+        if self.program_evolver is not None:
+            self._broadcast_research_program(self.program_evolver.prompt_text())
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        """Checkpoint memory only; archives/bandits are rebuilt by ordered result replay."""
+        return {
+            "format": 1,
+            "result_count": len(self._archive),
+            "scratchpad": self.scratchpad.model_dump() if self.scratchpad else None,
+            "program": (self.program_evolver.checkpoint_state() if self.program_evolver else None),
+            "observations_since_scratchpad": self._observations_since_scratchpad,
+            "scratchpad_rounds": self._scratchpad_rounds,
+            "window_trials": self._window_trials,
+            "window_hits": self._window_hits,
+            "op_window_trials": dict(self._op_window_trials),
+            "op_window_hits": dict(self._op_window_hits),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Apply after replaying exactly the checkpoint prefix, before any newer results."""
+        saved = SearchMemory.model_validate_json(json.dumps(state, allow_nan=False))
+        if saved.result_count != len(self._archive):
+            raise ValueError("Search checkpoint does not match replayed result prefix")
+        self.scratchpad = saved.scratchpad
+        if saved.program is not None:
+            if self.program_evolver is None:
+                raise ValueError("Search checkpoint requires a configured program evolver")
+            self.program_evolver.restore_state(saved.program.model_dump(mode="json"))
+        self._observations_since_scratchpad = saved.observations_since_scratchpad
+        self._scratchpad_rounds = saved.scratchpad_rounds
+        self._window_trials = saved.window_trials
+        self._window_hits = saved.window_hits
+        self._op_window_trials = Counter(saved.op_window_trials)
+        self._op_window_hits = Counter(saved.op_window_hits)
+        self._broadcast_scratchpad(self.scratchpad)
         if self.program_evolver is not None:
             self._broadcast_research_program(self.program_evolver.prompt_text())
 
@@ -670,6 +726,16 @@ class SearchPortfolio:
         return entry
 
     async def _refresh_meta(self, spec: CampaignSpec) -> None:
+        # A cancelled provider call must not consume an unevaluated hit-rate window.
+        # Provider usage remains separately accounted, even if memory rolls back.
+        previous = self.checkpoint_state()
+        try:
+            await self._refresh_meta_window(spec)
+        except BaseException:
+            self.restore_state(previous)
+            raise
+
+    async def _refresh_meta_window(self, spec: CampaignSpec) -> None:
         llm_op = next((op for op in self.operators.values() if isinstance(op, TextRewrite)), None)
         self._observations_since_scratchpad = 0
         window_trials = self._window_trials

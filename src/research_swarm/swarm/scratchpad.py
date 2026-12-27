@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from research_swarm.swarm.interfaces import Direction
-from research_swarm.swarm.operators.providers import Generate
+
+if TYPE_CHECKING:
+    from research_swarm.swarm.operators.providers import Generate
 
 _DEFAULT_MAX_PROGRAM_CHARS = 4000
 
@@ -125,6 +127,18 @@ class ProgramVersion:
     hit_rate: float | None = None
 
 
+class ProgramState(BaseModel):
+    """Complete strategy state, including the pending rollback decision."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    history: list[ProgramVersion]
+    active_version: ProgramVersion | None
+    best_version: ProgramVersion | None
+    best_hit_rate: float | None
+    pending_evaluation: bool
+    rollbacks: int = Field(ge=0)
+
+
 async def distill_scratchpad(
     generate: Generate,
     *,
@@ -200,6 +214,25 @@ class ProgramEvolver:
             self.history.append(v0)
             self._active_version = v0
             self._best_version = v0
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        return {
+            "history": [asdict(version) for version in self.history],
+            "active_version": asdict(self._active_version) if self._active_version else None,
+            "best_version": asdict(self._best_version) if self._best_version else None,
+            "best_hit_rate": self._best_hit_rate,
+            "pending_evaluation": self._pending_evaluation,
+            "rollbacks": self.rollbacks,
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        saved = ProgramState.model_validate_json(json.dumps(state, allow_nan=False))
+        self.history = saved.history
+        self._active_version = saved.active_version
+        self._best_version = saved.best_version
+        self._best_hit_rate = saved.best_hit_rate
+        self._pending_evaluation = saved.pending_evaluation
+        self.rollbacks = saved.rollbacks
 
     @property
     def current_program(self) -> str | None:

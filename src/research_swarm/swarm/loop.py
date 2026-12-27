@@ -207,12 +207,35 @@ class SwarmLoop:
         self._observed_trials: set[str] = set()
         self._needs_confirm: bool = False
 
+    def _checkpoint_search(self, proposer: Proposer) -> None:
+        snapshot = getattr(proposer, "checkpoint_state", None)
+        record = getattr(self.store, "record_search_checkpoint", None)
+        if callable(snapshot) and callable(record):
+            record(self.spec.campaign_id, snapshot())
+
+    def _record_rejection(
+        self, candidate: Candidate, rejection: VerificationResult, *, stage: str
+    ) -> None:
+        record = getattr(self.store, "record_verifier_rejection", None)
+        if callable(record):
+            record(
+                self.spec.campaign_id,
+                stage,
+                {
+                    "candidate_id": candidate.candidate_id,
+                    "candidate_key": candidate_key(candidate),
+                    "reason": rejection.reason,
+                    "flags": list(rejection.flags),
+                },
+            )
+
     async def _observe(self, proposer: Proposer, offset: int, *, confirm: bool = True) -> int:
         observations = self.store.results(self.spec.campaign_id, after=offset)
         for result in observations:
             self.population.add(result)
             self._observed_trials.add(result.attempt.trial.trial_id)
             proposer.tell(result)
+            self._checkpoint_search(proposer)
             if result.status == "ok":
                 if confirm or self.panels is None:
                     await self._select(confirm=True)
@@ -284,6 +307,7 @@ class SwarmLoop:
             ):
                 audit = await self.verifier.audit_promotion(self.spec, trial.candidate, best.score)
                 if not audit.approved:
+                    self._record_rejection(trial.candidate, audit, stage="audit")
                     self.verification_rejections.append((trial.candidate.candidate_id, audit))
                     _LOGGER.warning(
                         "Audit verifier rejected promotion of %s (%s): %s",
@@ -384,10 +408,21 @@ class SwarmLoop:
     ) -> int:
         s = self.spec
         incumbent = self.store.incumbent(s.campaign_id)
-        for result in recorded:
+        read_memory = getattr(self.store, "search_checkpoint", None)
+        restore_memory = getattr(proposer, "restore_state", None)
+        memory = read_memory(s.campaign_id) if callable(read_memory) else None
+        boundary = memory["result_count"] if memory is not None else None
+        if memory is not None and callable(restore_memory):
+            if type(boundary) is not int or not 0 <= boundary <= cursor + len(recorded):
+                raise ValueError("Search checkpoint exceeds durable result history")
+            if boundary == cursor:
+                restore_memory(memory)
+        for index, result in enumerate(recorded, start=cursor + 1):
             self.population.add(result)
             self._observed_trials.add(result.attempt.trial.trial_id)
             proposer.tell(result)
+            if memory is not None and callable(restore_memory) and index == boundary:
+                restore_memory(memory)
             if (
                 incumbent
                 and result.status == "ok"
@@ -443,6 +478,7 @@ class SwarmLoop:
                 approved.append(candidate)
             else:
                 rejected.append((candidate, check))
+                self._record_rejection(candidate, check, stage="static")
                 self.verification_rejections.append((candidate.candidate_id, check))
                 _LOGGER.warning(
                     "Static verifier rejected candidate %s (%s): %s",
@@ -508,6 +544,12 @@ class SwarmLoop:
                 record(s.campaign_id, self._panel_binding, calibration)
         checkpoints = self.store if isinstance(self.store, _PanelCheckpointStore) else None
         binding = self._panel_binding
+        read_rejections = getattr(self.store, "audit_rejections", None)
+        if callable(read_rejections):
+            self._audit_rejected.update(
+                entry["candidate_key"] for entry in read_rejections(s.campaign_id)
+            )
+            self._rejected.update(self._audit_rejected)
         cursor = await self._restore_campaign_history(
             proposer, recorded, cursor, defer_confirm, checkpoints, binding
         )
@@ -600,6 +642,7 @@ class SwarmLoop:
                         reason = "proposal_timeout"
                     finally:
                         _flush_proposer_usage()
+                        self._checkpoint_search(proposer)
                     if not isinstance(batch, Sequence) or isinstance(
                         batch, (str, bytes, bytearray)
                     ):
@@ -738,6 +781,7 @@ class SwarmLoop:
                 s.campaign_id, binding, json.dumps([binding, cursor, ranking])
             )
         _flush_proposer_usage()
+        self._checkpoint_search(proposer)
         archive = self.population.archive
         return RunSummary(
             s.campaign_id,

@@ -117,6 +117,7 @@ _QUEUE_COLUMNS: dict[str, dict[str, str]] = {
         "accepted_count": "INTEGER",
         "panel_evidence": "TEXT",
         "proposer_usage": "TEXT",
+        "payload": "TEXT",
     },
 }
 

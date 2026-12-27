@@ -381,6 +381,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             ) from error
         _emit_json({"worker_id": args.worker_id, "ran": ran})
         return 0
+    from research_swarm.swarm.cli_ux import make_progress_printer
     from research_swarm.swarm.command import run_campaign
     from research_swarm.swarm.private_files import campaign_database
 
@@ -390,7 +391,12 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         args.state_dir or args.spec.parent, project_directory=args.state_dir is None
     )
     try:
-        result, code = run_campaign(args.spec, database, retry_exhausted=args.retry_exhausted)
+        result, code = run_campaign(
+            args.spec,
+            database,
+            retry_exhausted=args.retry_exhausted,
+            on_result=make_progress_printer(quiet=args.quiet),
+        )
     except ValueError as error:
         raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
     _emit_json(result)

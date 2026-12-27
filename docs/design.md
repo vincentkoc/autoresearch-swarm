@@ -118,6 +118,37 @@ Replaying a completed finite campaign reuses its recorded trials.
 Resuming preserves the original wall-clock deadline. After that deadline,
 the queue refuses new claims and the coordinator collects active attempts.
 
+### Search memory recovery
+
+`SearchPortfolio` checkpoints its distilled scratchpad, refresh round and observation
+window counters, per-operator window hit counts, and the complete `ProgramEvolver`
+history, active/best versions, best hit rate, rollback count and pending-evaluation
+flag. These are search-only state: held-out scores are not added to proposal memory.
+
+Checkpoints identify an exact prefix of accepted attempt results. Resume first replays
+that prefix to reconstruct archives, novelty registrations and measured bandit history,
+then restores memory counters and strategy state, and finally replays newer results.
+This avoids counting pre-checkpoint observations again in the current refresh window.
+The loop checkpoints after observing results, after proposal calls (including a
+timeout/interruption that unwinds the call), and on clean completion. An interrupted
+meta-refresh restores its pre-refresh memory, retaining the window needed for
+rollback evaluation; any provider usage is still accounted separately. A hard kill
+during a proposal can lose memory updates since the last checkpoint; accepted trial
+results remain durable and are replayed. In-flight provider calls are not resumed.
+
+The existing events table gains an additive nullable `payload` JSON column, with
+`kind=search_checkpoint` distinguishing the memory record. Panel evidence and usage
+retain their dedicated columns and accounting semantics. The six tables and schema
+version 1 remain unchanged. Read-only inspection of older files returns unavailable
+memory without migrating them; opening the writable store installs the additive column.
+
+Verifier rejection events use `verifier_static_rejected` and
+`verifier_audit_rejected` kinds with candidate identity, reason and flags in
+`payload`. Counts represent rejection decisions, not unique recipes or failed trials;
+static rejects never spend trial budget. Audit rejects are loaded before selection on
+resume, preserving exclusion without another audit call. Historical rejections from
+before this event logging was introduced cannot be reconstructed.
+
 ## Queue and result publication
 
 SQLite serializes claims and results. The swarm store uses six tables.

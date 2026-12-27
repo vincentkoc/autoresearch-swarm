@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 from research_swarm.swarm.db import QUEUE_SCHEMA as _SCHEMA  # noqa: F401
 from research_swarm.swarm.db import LegacyDatabaseError as LegacyDatabaseError
 from research_swarm.swarm.db import connection, proposer_usage_totals, read_proposer_usage
+from research_swarm.swarm.events import event_payloads, search_checkpoint
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.panels import Calibration, Decision
 from research_swarm.swarm.resources import PRICE_FIELDS
@@ -325,6 +326,40 @@ class SQLiteStore:
     def deadline(self, campaign_id: str) -> float | None:
         with connection(self.path) as db:
             return _deadline(db, campaign_id, _spec(db, campaign_id).get("max_hours"))
+
+    def search_checkpoint(self, campaign_id: str) -> dict[str, Any] | None:
+        with connection(self.path) as db:
+            return search_checkpoint(db, campaign_id)
+
+    def record_search_checkpoint(self, campaign_id: str, state: dict[str, Any]) -> None:
+        """Save an exact result-prefix checkpoint, avoiding unchanged duplicate events."""
+        payload = _json(state)
+        with connection(self.path, write=True) as db:
+            _spec(db, campaign_id)
+            previous = search_checkpoint(db, campaign_id)
+            if previous is not None and _json(previous) == payload:
+                return
+            db.execute(
+                "INSERT INTO swarm_events(campaign_id,kind,at,payload) "
+                "VALUES(?, 'search_checkpoint', ?, ?)",
+                (campaign_id, time.time(), payload),
+            )
+
+    def record_verifier_rejection(
+        self, campaign_id: str, stage: str, evidence: dict[str, Any]
+    ) -> None:
+        if stage not in {"static", "audit"}:
+            raise ValueError("Unknown verifier rejection stage")
+        with connection(self.path, write=True) as db:
+            _spec(db, campaign_id)
+            db.execute(
+                "INSERT INTO swarm_events(campaign_id,kind,at,payload) VALUES(?,?,?,?)",
+                (campaign_id, f"verifier_{stage}_rejected", time.time(), _json(evidence)),
+            )
+
+    def audit_rejections(self, campaign_id: str) -> list[dict[str, Any]]:
+        with connection(self.path) as db:
+            return event_payloads(db, campaign_id, "verifier_audit_rejected")
 
     def record_proposer_usage(
         self,

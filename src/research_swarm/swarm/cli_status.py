@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING, Any, TextIO
 from pydantic import TypeAdapter
 
 from research_swarm.swarm.db import read_proposer_usage
+from research_swarm.swarm.events import rejection_counts, search_checkpoint
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.report import _read
+from research_swarm.swarm.scratchpad import Scratchpad
 
 if TYPE_CHECKING:
     from research_swarm.client import ResearchClient
@@ -72,6 +74,7 @@ def format_trial_progress(
     max_trials: int,
     *,
     metric: str | None = None,
+    elapsed_seconds: float | None = None,
 ) -> str:
     """Format one crisp stderr progress line for a completed attempt."""
     candidate = result.attempt.trial.candidate
@@ -92,6 +95,8 @@ def format_trial_progress(
         elif is_best:
             parts.append("★ BEST")
 
+    if elapsed_seconds is not None:
+        parts.append(f"elapsed={max(0.0, elapsed_seconds):.1f}s")
     parts.append(f"op={candidate.operator}")
     parts.append(f"id={candidate.candidate_id}")
 
@@ -113,9 +118,20 @@ def make_progress_printer(
     if quiet:
         return None
     target = stream if stream is not None else sys.stderr
+    started = time.monotonic()
 
     def _emit(result: Result, incumbent: Ranked | None, completed: int, max_trials: int) -> None:
-        line = format_trial_progress(result, incumbent, completed, max_trials, metric=metric) + "\n"
+        line = (
+            format_trial_progress(
+                result,
+                incumbent,
+                completed,
+                max_trials,
+                metric=metric,
+                elapsed_seconds=time.monotonic() - started,
+            )
+            + "\n"
+        )
         buffer = getattr(target, "buffer", None)
         if buffer is None:
             target.write(line)
@@ -220,6 +236,33 @@ def _ranked_population(spec: CampaignSpec, results: list[Result]) -> list[Ranked
     return fallback.ranked()
 
 
+def _memory_summary(checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+    if checkpoint is None:
+        return None
+    raw_pad = checkpoint.get("scratchpad")
+    scratchpad = (
+        Scratchpad.model_validate(raw_pad).as_prompt_dict(max_items=2, max_item_chars=120)
+        if raw_pad is not None
+        else None
+    )
+    program = checkpoint.get("program")
+    active = program.get("active_version") if program else None
+    return {
+        "result_count": checkpoint["result_count"],
+        "rounds": checkpoint["scratchpad_rounds"],
+        "observations_since_refresh": checkpoint["observations_since_scratchpad"],
+        "scratchpad": scratchpad,
+        "program": {
+            "version": active["version"] if active else None,
+            "versions": len(program["history"]),
+            "rollbacks": program["rollbacks"],
+            "pending_evaluation": program["pending_evaluation"],
+        }
+        if program
+        else None,
+    }
+
+
 def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str, Any]:
     """Read campaign progress, counts, operator breakdown and top-5 leaderboard."""
     _ensure_database_exists(database)
@@ -264,6 +307,8 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
         )
 
         proposer_usage = read_proposer_usage(db, resolved_id)
+        memory = _memory_summary(search_checkpoint(db, resolved_id))
+        rejections = rejection_counts(db, resolved_id)
         results = _load_results(db, resolved_id)
         ranked = _ranked_population(spec, results)
 
@@ -368,6 +413,8 @@ def campaign_status(database: Path, campaign_id: str | None = None) -> dict[str,
         "operators": ordered_operators,
         "leaderboard": leaderboard,
         "proposer_usage": proposer_usage,
+        "search_memory": memory,
+        "verifier_rejections": rejections,
     }
 
 
@@ -383,6 +430,29 @@ def render_status(data: dict[str, Any]) -> str:
             f"queued={counts['queued']}, running={counts['running']})"
         ),
     ]
+
+    rejections = data.get("verifier_rejections")
+    if isinstance(rejections, dict):
+        lines.append(
+            f"Verifier: {rejections['total']} rejected "
+            f"(static={rejections['static']}, audit={rejections['audit']})"
+        )
+    memory = data.get("search_memory")
+    if isinstance(memory, dict):
+        lines.append(
+            f"Memory: {memory['rounds']} refreshes, "
+            f"{memory['observations_since_refresh']} observations since refresh"
+        )
+        program = memory.get("program")
+        if program:
+            lines.append(
+                f"  Program: v{program['version']} / {program['versions']} versions, "
+                f"{program['rollbacks']} rollbacks"
+                + (" (pending evaluation)" if program["pending_evaluation"] else "")
+            )
+        for category, items in (memory.get("scratchpad") or {}).items():
+            if items:
+                lines.append(f"  {category.replace('_', ' ')}: {'; '.join(items)}")
 
     proposer_usage = data.get("proposer_usage")
     if isinstance(proposer_usage, dict) and int(proposer_usage.get("requests", 0)) > 0:
@@ -470,6 +540,8 @@ def _watch_signature(data: dict[str, Any], revision: int) -> tuple[Any, ...]:
         (selected["candidate_id"], selected.get("score")) if selected is not None else None,
         tuple((row["candidate_id"], row["score"], row["replicates"]) for row in leaderboard),
         usage_sig,
+        json.dumps(data.get("search_memory"), sort_keys=True),
+        json.dumps(data.get("verifier_rejections"), sort_keys=True),
     )
 
 
@@ -662,6 +734,9 @@ def _client_watch_state(
         "leaderboard": leaderboard,
         "proposer_usage": proposer_usage,
     }
+    for field in ("search_memory", "verifier_rejections"):
+        if field in snapshot:
+            data[field] = snapshot[field]
     raw_rev = snapshot.get("campaign_revision")
     revision = int(raw_rev) if isinstance(raw_rev, int) else 0
     return data, _watch_signature(data, revision)

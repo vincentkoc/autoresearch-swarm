@@ -274,3 +274,23 @@ Older controller commands use receipts and a separate event model. Open
 their versioned reference when inspecting an existing manifest-based run.
 
 [Earlier controller guides](https://github.com/vincentkoc/autoresearch-swarm/tree/b8b44174b925483c8b202163fef12b733517fa49/docs)
+
+
+### Search memory and verifier progress
+
+Both `research run` and `research swarm run` print per-result progress to stderr;
+`--quiet` suppresses these lines while leaving the JSON result on stdout.
+`elapsed=...s` is monotonic time since this invocation's progress callback was
+created, including proposal/evaluation waiting, not cumulative campaign age.
+
+Local `research status` (including `--json`) and `research watch` display the latest
+durable search-memory checkpoint: refresh count, observations since refresh, active
+program version, version count, rollback count and whether evaluation is pending.
+Scratchpad categories show at most two entries of 120 characters each. Full strategy
+documents/history stay in SQLite rather than flooding the terminal.
+
+The verifier summary separates static and promotion-audit rejection decisions.
+It is independent of failed trial counts and remains available after restart.
+Old campaigns with no checkpoints show no memory summary; pre-feature verifier
+rejections are not backfilled. Remote watch displays these fields only if the
+controller snapshot supplies them; this change does not extend the HTTP report API.

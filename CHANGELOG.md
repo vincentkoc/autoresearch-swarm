@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Persist search scratchpads, refresh windows, and complete strategy-version/rollback
+  state in SQLite event checkpoints. Resume replays the checkpoint prefix before
+  restoring memory, then consumes newer results once. Old campaigns still replay
+  normally; no schema-version bump or new table is required.
+- Both `research run` and `research swarm run` now emit elapsed progress on stderr
+  and honor `--quiet`. Local status/watch include bounded search-memory summaries
+  and durable static/audit verifier rejection counts. Audit-rejected recipes remain
+  excluded on resume instead of being re-audited.
+
 - **Anti-reward-hacking verifier gate (`verify:`)**: Added `VerifierConfig`,
   `VerificationResult`, `StaticVerifier`, `AuditVerifier`, and `VerifierGate` in
   `research_swarm.swarm.verifier`, wired into `CampaignSpec.verify`, eager YAML
