@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -22,6 +22,7 @@ from pydantic import (
     field_validator,
 )
 
+from research_swarm.api import campaign_ui
 from research_swarm.api.campaign import CandidateSubmission, submit_candidate
 from research_swarm.service.artifacts import (
     build_campaign_result,
@@ -47,7 +48,9 @@ from research_swarm.service.supervisor import CampaignSupervisor
 from research_swarm.swarm.canonical import canonical_bytes
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Direction
 from research_swarm.swarm.private_files import private_state_directory
-from research_swarm.swarm.report import CampaignReader
+from research_swarm.swarm.records import MetricDefinition
+from research_swarm.swarm.report import CampaignReader, capture
+from research_swarm.swarm.report.view import render_report_html
 from research_swarm.swarm.spec import validate_seed
 from research_swarm.swarm.store import SearchWorkLimit
 from research_swarm.swarm.store_backend import open_store
@@ -415,6 +418,18 @@ def service_app(
     def health() -> dict[str, str]:
         return {"status": "alive", "mode": "service"}
 
+    @app.get("/", response_class=HTMLResponse)
+    def home() -> HTMLResponse:
+        return HTMLResponse(
+            campaign_ui.service_html(),
+            headers={
+                "Content-Security-Policy": campaign_ui.service_shell_csp(),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
     @app.get("/v1/projects/{project_id}", dependencies=protected)
     def project_info(request: Request) -> dict[str, Any]:
         return project_for(request).public_view()
@@ -576,6 +591,48 @@ def service_app(
     def campaign_snapshot(campaign_id: str, request: Request) -> dict[str, Any]:
         _, db_path = _campaign_db(project_for(request), campaign_id)
         return CampaignReader(db_path).snapshot(campaign_id)
+
+    @app.get(
+        "/v1/projects/{project_id}/campaigns/{campaign_id}/report",
+        dependencies=protected,
+        response_class=HTMLResponse,
+    )
+    def campaign_report(
+        campaign_id: str,
+        request: Request,
+        tab: Annotated[str | None, Query(max_length=32)] = None,
+        cohort: Annotated[str | None, Query(max_length=256)] = None,
+        focus: Annotated[str | None, Query(max_length=200)] = None,
+        embed: bool = True,
+    ) -> HTMLResponse:
+        if tab is not None and tab not in {"overview", "trials", "lineage", "brain"}:
+            raise ValueError(f"Unknown report tab {tab!r}")
+        _, db_path = _campaign_db(project_for(request), campaign_id)
+        reader = CampaignReader(db_path)
+        result = capture(reader.database, campaign_id, focus_candidate=focus or None)
+        if cohort is None and len(result["observed_cohorts"]) > 1:
+            raise ValueError("Select a cohort from the campaign snapshot")
+        selected_cohort = result["comparison_digest"] if cohort is None else cohort
+        if not any(
+            item["comparison_digest"] == selected_cohort for item in result["observed_cohorts"]
+        ):
+            raise ValueError("Unknown campaign comparison cohort")
+        metric = MetricDefinition.model_validate(result["research"]["objective"]["primary_metric"])
+        return HTMLResponse(
+            render_report_html(
+                [result],
+                comparison_digest=selected_cohort,
+                metric=metric,
+                title=campaign_id,
+                embedded=embed,
+            ),
+            headers={
+                "Content-Security-Policy": campaign_ui.report_csp(),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
 
     @app.get("/v1/projects/{project_id}/campaigns/{campaign_id}/budget", dependencies=protected)
     def campaign_budget(campaign_id: str, request: Request) -> dict[str, Any]:
