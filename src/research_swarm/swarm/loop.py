@@ -28,6 +28,13 @@ from research_swarm.swarm.interfaces import (
 from research_swarm.swarm.panels import PanelStudy
 from research_swarm.swarm.population import Population, Ranked
 from research_swarm.swarm.resources import _price
+from research_swarm.swarm.selection import (
+    ConstraintEvaluation,
+    FalsificationRecord,
+    ReplicatedEvaluation,
+    evaluate_constraints,
+    evaluate_replicated,
+)
 from research_swarm.swarm.spec import search_work, validate_seed
 from research_swarm.swarm.verifier import (
     CandidateVerifier,
@@ -198,12 +205,16 @@ class SwarmLoop:
         self.verifier = verifier
         self.on_result = on_result
         self._panel_binding: str | None = None
-        self.population = Population(spec, min_replicates=spec.min_replicates)
+        effective_replicates = max(spec.min_replicates, spec.confirmation_replicates)
+        self.population = Population(spec, min_replicates=effective_replicates)
         self.incumbent: Ranked | None = None
         self._rejected: set[str] = set()
         self._audit_rejected: set[str] = set()
         self._audit_approved: set[str] = set()
         self.verification_rejections: list[tuple[str, VerificationResult]] = []
+        self.falsified: dict[str, FalsificationRecord] = {}
+        self.constraint_disqualified: dict[str, ConstraintEvaluation] = {}
+        self._use_multiseed_gate = selection is None and spec.confirmation_replicates > 1
         self._observed_trials: set[str] = set()
         self._needs_confirm: bool = False
 
@@ -257,12 +268,55 @@ class SwarmLoop:
         )
 
     def _nominate(self) -> Ranked | None:
+        if self._use_multiseed_gate:
+            archive = tuple(r for r in self.population.archive if self._eligible(r))
+            if not archive:
+                return None
+            evaluation = evaluate_replicated(
+                self.spec,
+                archive,
+                key_fn=candidate_key,
+                min_replicates=max(self.spec.min_replicates, self.spec.confirmation_replicates),
+                min_improvement_margin=max(self.spec.min_delta, self.spec.min_improvement_margin),
+            )
+            self.falsified.update(evaluation.falsified)
+            self.constraint_disqualified.update(evaluation.disqualified)
+            if evaluation.selected is None:
+                return None
+            result, score, replicates = evaluation.selected
+            return Ranked(result, score, replicates)
         if self.selection is None:
-            return next((r for r in self.population.ranked() if self._eligible(r.result)), None)
+            return next(
+                (
+                    r
+                    for r in self.population.ranked(
+                        require_baseline_floor=self.spec.baseline_floor is not None
+                    )
+                    if self._eligible(r.result)
+                ),
+                None,
+            )
         archive = tuple(r for r in self.population.archive if self._eligible(r))
         if not archive:
             return None
+        if self.spec.constraints and not hasattr(self.selection, "evaluate"):
+            bad_keys: set[str] = set()
+            for r in archive:
+                if r.status == "ok":
+                    ce = evaluate_constraints(r.metrics, self.spec.constraints)
+                    if not ce.satisfied:
+                        bad_keys.add(candidate_key(r.attempt.trial.candidate))
+            if bad_keys:
+                archive = tuple(
+                    r for r in archive if candidate_key(r.attempt.trial.candidate) not in bad_keys
+                )
+                if not archive:
+                    return None
         chosen = self.selection(archive)
+        last_eval = getattr(self.selection, "last_evaluation", None)
+        if isinstance(last_eval, ReplicatedEvaluation):
+            self.falsified.update(last_eval.falsified)
+            self.constraint_disqualified.update(last_eval.disqualified)
         if chosen is None:
             return None
         result = chosen.result if isinstance(chosen, Ranked) else chosen
@@ -281,23 +335,36 @@ class SwarmLoop:
         if self.panels is not None and not confirm:
             return
         previous = self.incumbent
-        if previous and self.selection is None:
+        if previous and self.selection is None and not self._use_multiseed_gate:
             prior = previous.result.attempt.trial
-            previous = self.population.measure(prior.fidelity, prior.candidate.candidate_id)
-            if previous != self.incumbent:
-                self._save(previous)
+            if not self.population.disqualified(prior.fidelity, prior.candidate.candidate_id):
+                previous = self.population.measure(prior.fidelity, prior.candidate.candidate_id)
+                if previous != self.incumbent and self.population.meets_baseline_floor(
+                    previous.score
+                ):
+                    self._save(previous)
+            else:
+                previous = None
         old_key = candidate_key(previous.result.attempt.trial.candidate) if previous else None
         while (best := self._nominate()) is not None:
             trial = best.result.attempt.trial
             key = candidate_key(trial.candidate)
-            if previous and key != old_key and self.selection is None and self.spec.min_delta > 0:
+            if self.spec.baseline_floor is not None and not self.population.meets_baseline_floor(
+                best.score
+            ):
+                return
+            margin = max(self.spec.min_delta, self.spec.min_improvement_margin)
+            if (
+                previous
+                and key != old_key
+                and self.selection is None
+                and not self._use_multiseed_gate
+                and margin > 0
+            ):
                 gain = best.score - previous.score
                 if self.spec.direction == "minimize":
                     gain = -gain
-                if (
-                    previous.result.attempt.trial.fidelity == trial.fidelity
-                    and gain < self.spec.min_delta
-                ):
+                if previous.result.attempt.trial.fidelity == trial.fidelity and gain < margin:
                     return
             if (
                 isinstance(self.verifier, PromotionAuditor)
