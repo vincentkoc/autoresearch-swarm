@@ -110,6 +110,10 @@ grid-template-rows:300px 350px}.graph-note{font-size:9px}.header-meta{max-width:
 _STYLE = overprint.STYLE + _STYLE + PANEL_STYLE + overprint.BRIDGE_STYLE
 
 _SCRIPT = """
+if (parent !== window) {
+  document.querySelector('header')?.classList.add('embedded-header');
+  document.querySelector('main')?.setAttribute('data-embedded', 'true');
+}
 const tabs = [...document.querySelectorAll('[data-tab]')];
 const selHeadline = document.querySelector('.graph-selection');
 const inspBody = document.querySelector('[data-inspector-body]');

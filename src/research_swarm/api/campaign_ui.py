@@ -123,9 +123,8 @@ async function showView(current = ++generation) {
   clearView();
   status.textContent = 'Loading campaign…';
   try {
-    const params = new URLSearchParams({embed: '1'});
-    if (cohorts.value) params.set('comparison_digest', cohorts.value);
-    const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/view?' + params;
+    const query = cohorts.value ? '?comparison_digest=' + encodeURIComponent(cohorts.value) : '';
+    const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/view' + query;
     const html = await read(path, true);
     if (current !== generation) return;
     const nextFrame = frame.cloneNode(false);
