@@ -65,6 +65,9 @@ async def test_fresh_wheel_runs_native_research_and_mcp_without_source_imports(
             uv,
             "export",
             "--locked",
+            # Resolve against the interpreter under test, not the checkout's .python-version.
+            "--python",
+            sys.executable,
             "--no-dev",
             "--no-emit-project",
             "--no-hashes",
