@@ -770,17 +770,13 @@ export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
       return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
     })()`), 'Switched report shown');
     stale = await iframeIds();
-    await cdp.evaluate(`window.__routeLog = [history.length, location.hash];
-      addEventListener('popstate', () => window.__routeLog.push('pop ' + location.hash));
-      addEventListener('hashchange', () => window.__routeLog.push('hash ' + location.hash));
-      history.back();`);
-    try {
-      await waitUntil(async () => (await place()).camp === 'old-run', 'Back restores the campaign');
-    } catch (error) {
-      error.message += ' ' + JSON.stringify([await place(), await cdp.evaluate('window.__routeLog'),
-        await cdp.evaluate('window.__smokeErrors')]);
-      throw error;
-    }
+    // The browser's own Back: step to the previous joint-history entry.
+    const {currentIndex, entries} = await cdp.send('Page.getNavigationHistory');
+    const previous = entries[currentIndex - 1];
+    assert.equal(new URL(previous.url).hash, linked,
+      'The campaign switch added one entry: ' + JSON.stringify(entries.slice(-3).map(e => e.url)));
+    await cdp.send('Page.navigateToHistoryEntry', {entryId: previous.id});
+    await waitUntil(async () => (await place()).camp === 'old-run', 'Back restores the campaign');
     await waitUntil(async () => (await place()).hash === linked, 'Back keeps the full link');
     assert.deepEqual(await place(), expected, 'Back restores the full link');
     opened = await drawer(stale);
