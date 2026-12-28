@@ -159,6 +159,19 @@ class RunnerProfile(BaseModel):
                 raise ValueError(f"Environment variable {name!r} cannot be forwarded via allowlist")
         return value
 
+    @field_validator("search")
+    @classmethod
+    def _valid_search_models(cls, value: dict[str, Any]) -> dict[str, Any]:
+        models = value.get("models")
+        if models is None:
+            return value
+        if not isinstance(models, list) or not models:
+            raise ValueError("search.models must be a non-empty list")
+        from research_swarm.swarm.operators.config import model_entry_labels
+
+        model_entry_labels(models)
+        return value
+
     @field_validator("metric_regex")
     @classmethod
     def _valid_metric_regex(cls, value: str | None) -> str | None:
