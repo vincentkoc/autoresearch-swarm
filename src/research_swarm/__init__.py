@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from research_swarm.client import AsyncResearchClient as AsyncResearchClient
     from research_swarm.client import ResearchClient as ResearchClient
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["AsyncResearchClient", "ResearchClient"]
 

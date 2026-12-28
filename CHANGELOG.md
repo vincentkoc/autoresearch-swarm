@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-28
+
 - Add an opt-in `require_auth: false` service setting for trusted private networks: the
   API and web workbench need no credential and act with admin scope. Authentication
   stays on by default; token files remain configured so it can be re-enabled.
