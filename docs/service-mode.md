@@ -41,6 +41,55 @@ Standalone local execution (`research run`, `research swarm run`, `research serv
   - `created`, `running`, `paused`, or `failed` -> `cancel` -> `cancelled` (terminal; rejects `start`, `resume`, and candidate submission with `409`)
 - `GET .../artifacts` and `GET .../artifacts/{artifact_id}` serve only verified content-addressed files inside that campaign's `swarm.sqlite.files` directory with an `X-Artifact-SHA256` header (`sha256:<64-hex>`). `ResearchClient.download_campaign_artifact()` verifies the SHA-256 digest before atomically moving the file into place.
 
+## Publishing campaigns run elsewhere
+
+A campaign can run normally on any machine, with that machine's own keys and
+hardware, and still appear on the shared service. The machine connects out to the
+service; the service never connects to it. Enable this per project:
+
+```yaml
+projects:
+  example-project:
+    # ...existing project settings...
+    allow_published: true          # default false
+    max_published_bytes: 268435456 # default 256 MiB
+```
+
+Then, on the machine running the campaign:
+
+```sh
+research run spec.yaml --db local.sqlite \
+  --publish https://service.example.ts.net --project example-project \
+  --publish-token-file ~/.config/research/example-project.token
+# or, alongside an already running job:
+research publish --db local.sqlite --campaign CAMPAIGN_ID \
+  --service https://service.example.ts.net --project example-project \
+  --token-file ~/.config/research/example-project.token --every 30
+```
+
+`research publish` copies the campaign with SQLite's online backup API (other
+campaigns in the same file are removed from the copy) and uploads it with
+`PUT /v1/projects/{project_id}/published/{campaign_id}` only when its evidence
+revision (events, trials, observations) changed. Unreachable or failing services are
+retried with backoff; the local campaign never waits on them. With `--every` it
+exits once the campaign completes, or after `--idle-exit` seconds (default 900)
+without progress or active trials. `research run --publish` uploads in the
+background and makes a final bounded attempt when the run ends.
+
+The service streams the upload into the project's state directory (`413` above the
+size cap), opens it read-only with `trusted_schema=OFF`, runs `quick_check`, rejects
+views, triggers, generated columns, unknown tables and WAL-mode files, and requires
+exactly that campaign (`400` otherwise). An upload whose evidence counters are lower
+than the stored copy returns `409`; otherwise the stored copy is replaced atomically.
+The campaign is listed with `desired_state` and `runtime_state` `published`, and its
+provenance records the reported `host_label`, upload time, revision and SHA-256.
+Every read route works unchanged; `start`, `pause`, `resume`, `cancel` and candidate
+submission return `409`, as does publishing over a campaign the service runs itself.
+
+The service only sees what the publishing machine reports: published results are
+not reproduced or verified server-side and are tagged with the machine's
+self-reported label. Artifact files stay on the publishing machine.
+
 ## Authenticated review evidence
 
 All review routes use the existing project bearer/admin authorization and resolve
