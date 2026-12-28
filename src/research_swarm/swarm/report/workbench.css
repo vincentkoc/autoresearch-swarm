@@ -758,7 +758,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .op .wb-table-scope { margin: 0; color: var(--op-muted); }
 /* Compare: the delta strip and A and B diffs, shown once two rows are picked. */
 .wb-table-panel .wb-compare { gap: 0; padding-bottom: 6px; }
-.wb-table-panel .wb-compare .wb-diff { max-height: min(260px, 32dvh); }
+/* Short panes keep the table's rows on screen; the drawer reads a diff in full. */
+.wb-table-panel .wb-compare .wb-diff { max-height: min(180px, 22dvh); }
 .wb-delta-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
