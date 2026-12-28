@@ -380,6 +380,7 @@ _SCRIPT = (
     if (parent === window || event.source !== parent) return;
     if (event.data?.type === 'swarm-live') {
       live = true;
+      document.querySelectorAll('[data-full-evidence]').forEach(button => button.hidden = false);
       if (browsers[0]) browse(browsers[0]);
     } else if (event.data?.type === 'swarm-trials-page' && event.data.id === requestId) {
       if (event.data.error) {
@@ -493,6 +494,11 @@ _SCRIPT = (
     traceLineage(drawer.run, next);
     showCandidate(drawer.run, next);
   }
+  document.querySelectorAll('[data-full-evidence]').forEach(button =>
+    button.addEventListener('click', () => {
+      if (live && drawer.cid) parent.postMessage(
+        {type: 'swarm-evidence', candidate_id: drawer.cid}, '*');
+    }));
   if (candDrawer) {
     candDrawer.querySelector('[data-drawer-prev]')
       .addEventListener('click', () => stepCandidate(-1));
@@ -652,6 +658,9 @@ _SCRIPT = (
       if (preEl) preEl.textContent = btn.dataset.progContent || '';
     }));
   });
+
+  // Initialize layout from the server-selected panel (including deep-linked lineage).
+  activateTab(document.querySelector('[role=tab][aria-selected=true]').dataset.tab);
 
   // Multi-campaign selector.
   const runSelector = document.querySelector('[data-run-selector]');
@@ -1850,6 +1859,11 @@ def _trial_browser(inks: Mapping[str, str] | None = None) -> str:
     )
 
 
+def _receipt_order(item: JsonObject) -> tuple[int, str]:
+    sequence = (item.get("commit_event") or {}).get("sequence")
+    return (sequence if type(sequence) is int else -1, str(item.get("id", "")))
+
+
 def render_report_html(
     snapshots: Sequence[JsonObject],
     *,
@@ -1859,8 +1873,12 @@ def render_report_html(
     labels: Sequence[str] | None = None,
     project_repository: str | None = None,
     embedded: bool = False,
+    initial_tab: str = "overview",
 ) -> str:
     """Render the unified four-view Overprint research workbench."""
+    tabs = ("overview", "trials", "lineage", "brain")
+    if initial_tab not in tabs:
+        raise ValueError("Initial tab must be overview, trials, lineage or brain")
     project_link = ""
     if project_repository is not None:
         match = re.fullmatch(
@@ -1928,6 +1946,7 @@ def render_report_html(
         first_seq: dict[str, int] = {}
         trial_ordinal: dict[str, int] = {}
         latest_obs_by_cand: dict[str, JsonObject] = {}
+        observations_by_id: dict[str, JsonObject] = {}
         point_by_cand: dict[str, Any] = {}
         for eval_item in snapshot.get("recent_evaluations") or []:
             if not isinstance(eval_item, dict):
@@ -1935,13 +1954,23 @@ def render_report_html(
             data = eval_item.get("data") or {}
             cid = data.get("candidate_id")
             seq = (eval_item.get("commit_event") or {}).get("sequence")
-            if isinstance(cid, str):
+            observations_by_id[str(eval_item.get("id"))] = eval_item
+            if isinstance(cid, str) and eval_item.get("comparison_digest") == comparison_digest:
                 if isinstance(seq, int):
                     first_seq[cid] = min(first_seq.get(cid, seq), seq)
-                latest_obs_by_cand[cid] = eval_item
+                previous = latest_obs_by_cand.get(cid)
+
+                if previous is None or _receipt_order(eval_item) > _receipt_order(previous):
+                    latest_obs_by_cand[cid] = eval_item
         for pos, point in enumerate(run.points, 1):
-            trial_ordinal.setdefault(point.candidate_id, pos)
-            point_by_cand[point.candidate_id] = point
+            # Keep the earliest plotted extremum, not the last seed/retry.
+            previous_point = point_by_cand.get(point.candidate_id)
+            if previous_point is None or (
+                point.value != previous_point.value
+                and extremum(point.value, previous_point.value) == point.value
+            ):
+                point_by_cand[point.candidate_id] = point
+                trial_ordinal[point.candidate_id] = pos
 
         reference_cid = (
             run.baseline.candidate_id
@@ -1958,7 +1987,13 @@ def render_report_html(
         rank_of = {cid: rank for rank, (cid, _) in enumerate(ordered, 1)}
         for cid in [*graph.by_id, *(c for c in scores if c not in graph.by_id)]:
             crow = graph.by_id.get(cid, {})
-            odata = (latest_obs_by_cand.get(cid) or {}).get("data") or {}
+            timed = point_by_cand.get(cid)
+            primary = (
+                observations_by_id[timed.evaluation_id]
+                if timed is not None
+                else latest_obs_by_cand.get(cid) or {}
+            )
+            odata = primary.get("data") or {}
             operator = str(crow["operator"]) if isinstance(crow.get("operator"), str) else ""
             cand = _Cand(
                 cid=cid,
@@ -1976,10 +2011,7 @@ def render_report_html(
                 ink=inks.get(operator, "none"),
                 state=str(crow.get("state") or ""),
                 # An eligible score is itself the evidence that the evaluation succeeded.
-                status=str(
-                    odata.get("status")
-                    or ("ok" if cid in scores else crow.get("state") or "unscored")
-                ),
+                status=str(odata.get("status") or ("ok" if cid in scores else "unscored")),
                 selected=cid in selected,
                 gen=graph.depth.get(cid, 0),
                 primary=graph.primary.get(cid),
@@ -2087,6 +2119,36 @@ def render_report_html(
                 chips.append(cand.status)
             if not cand.parents:
                 chips.append("parent not captured" if cand.has_parents else "root")
+            timed = point_by_cand.get(cid)
+            primary = (
+                observations_by_id[timed.evaluation_id]
+                if timed is not None
+                else latest_obs_by_cand.get(cid) or {}
+            )
+            latest = latest_obs_by_cand.get(cid) or {}
+            receipt_data = primary.get("data") or {}
+            receipt = {
+                "evaluation_id": primary.get("id"),
+                "trial_id": receipt_data.get("trial_id"),
+                "seed": receipt_data.get("observed_seed"),
+                "fidelity": receipt_data.get("fidelity"),
+                "comparison_digest": primary.get("comparison_digest"),
+                "status": cand.status,
+            }
+            evidence_note = (
+                ("Best observed receipt" if timed is not None else "Latest captured receipt")
+                + f": {primary.get('id')} · trial {receipt_data.get('trial_id', 'unknown')}"
+                + f" · seed {receipt_data.get('observed_seed', 'unknown')}"
+                + f" · {comparison_digest} · {cand.status}."
+                if primary
+                else "No captured observation in the selected cohort."
+            )
+            if latest and latest.get("id") != primary.get("id"):
+                evidence_note += (
+                    f" Latest captured receipt: {latest.get('id')} · "
+                    f"{(latest.get('data') or {}).get('status', 'unknown')}; "
+                    "not the measurement displayed above."
+                )
             counts = cand.tests
             record: JsonObject = {
                 "id": cid,
@@ -2102,7 +2164,9 @@ def render_report_html(
                 "chips": chips,
                 "step": step,
                 "metrics": _metric_rows(cand, reference, kind, metric, unit_clean),
-                "summary": cand.summary,
+                "summary": " ".join(part for part in (cand.summary, evidence_note) if part),
+                "receipt": receipt,
+                "status": cand.status,
                 "failing": ", ".join(cand.failing),
                 "params": cand.params,
                 "diff": cand.diff,
@@ -2544,7 +2608,11 @@ def render_report_html(
             + f"<p class=op-meta>{_e(graph.scope)} · "
             + f"{len(graph.missing)} uncaptured parent edges; not a full ancestry claim. "
             + f"Focus: {_e(projection.get('focus_candidate') or 'selection')}. "
-            + f"Known missing ancestors: {_e(projection.get('known_missing_ancestors', []))}"
+            + f"Known missing ancestors: {_e(projection.get('known_missing_ancestors', []))}. "
+            + f"Focus evidence: {_e(projection.get('focus_receipts', 0))} receipts "
+            + f"(limit {_e(projection.get('focus_receipt_limit', 18))}); "
+            + f"{_e(projection.get('focus_ancestry_pending', 0))} pending ancestry references; "
+            + f"{_e(projection.get('focus_latest_receipts_omitted', 0))} latest receipts omitted."
             + "</p>"
             + "<div class=wb-lineage-toolbar><label class=wb-lineage-filter>"
             + "<span>Filter captured nodes</span>"
@@ -2692,16 +2760,21 @@ def render_report_html(
         + project_link
         + "</span></div>"
         "<div class='op-tablist wb-nav-tabs' role=tablist aria-label='Workbench views'>"
-        "<button id=tab-overview class=op-tab role=tab data-tab=overview aria-selected=true "
-        "aria-controls=panel-overview>Overview</button>"
-        "<button id=tab-trials class=op-tab role=tab data-tab=trials aria-selected=false "
-        f"aria-controls=panel-trials tabindex=-1>Trials &amp; diffs "
-        f"<span class=wb-tab-count>{total_trials}</span></button>"
-        "<button id=tab-lineage class=op-tab role=tab data-tab=lineage aria-selected=false "
-        "aria-controls=panel-lineage tabindex=-1>Lineage</button>"
-        "<button id=tab-brain class=op-tab role=tab data-tab=brain aria-selected=false "
-        "aria-controls=panel-brain tabindex=-1>Brain</button></div>"
-        "<div class=wb-header-actions>"
+        + "".join(
+            f"<button id=tab-{tab} class=op-tab role=tab data-tab={tab} "
+            f"aria-selected={'true' if tab == initial_tab else 'false'} "
+            f"aria-controls=panel-{tab} tabindex={'0' if tab == initial_tab else '-1'}>"
+            + {
+                "overview": "Overview",
+                "trials": f"Trials &amp; diffs <span class=wb-tab-count>{total_trials}</span>",
+                "lineage": "Lineage",
+                "brain": "Brain",
+            }[tab]
+            + "</button>"
+            for tab in tabs
+        )
+        + "</div>"
+        + "<div class=wb-header-actions>"
         + (
             f"<select data-run-selector class=op-input aria-label='Campaign'>{selectors}</select>"
             if len(runs) > 1
@@ -2713,26 +2786,28 @@ def render_report_html(
         )
         + "</div></header>"
         "<main class=wb-main>"
-        "<section data-panel=overview id=panel-overview role=tabpanel aria-labelledby=tab-overview>"
-        + "".join(overview_runs)
-        + "</section>"
-        "<section data-panel=trials id=panel-trials role=tabpanel "
-        "aria-labelledby=tab-trials hidden>" + "".join(trials_runs) + "</section>"
-        "<section data-panel=lineage id=panel-lineage role=tabpanel "
-        "aria-labelledby=tab-lineage hidden>" + "".join(lineage_runs) + "</section>"
-        "<section data-panel=brain id=panel-brain role=tabpanel aria-labelledby=tab-brain hidden>"
-        + "".join(brain_runs)
-        + "</section>"
-        "<div class='op-sr-only graph-selection' aria-live=polite>"
+        + "".join(
+            f"<section data-panel={tab} id=panel-{tab} role=tabpanel "
+            f"aria-labelledby=tab-{tab}"
+            + (" hidden>" if tab != initial_tab else ">")
+            + "".join(contents)
+            + "</section>"
+            for tab, contents in zip(
+                tabs, (overview_runs, trials_runs, lineage_runs, brain_runs), strict=True
+            )
+        )
+        + "<div class='op-sr-only graph-selection' aria-live=polite>"
         "Select a candidate to inspect its diff and observed score.</div>"
         + "".join(registries)
         + "</main>"
         "<nav class='op-dock wb-dock' aria-label='Views'>"
-        "<button type=button data-dock-tab=overview aria-current=page>Overview</button>"
-        "<button type=button data-dock-tab=trials>Trials</button>"
-        "<button type=button data-dock-tab=lineage>Lineage</button>"
-        "<button type=button data-dock-tab=brain>Brain</button>"
-        "</nav>"
+        + "".join(
+            f"<button type=button data-dock-tab={tab}"
+            + (" aria-current=page" if tab == initial_tab else "")
+            + f">{tab.title()}</button>"
+            for tab in tabs
+        )
+        + "</nav>"
         "<dialog class='op-dialog op-drawer wb-drawer' id=candidate-drawer "
         "aria-labelledby=candidate-drawer-title>"
         "<div class=wb-drawer-head><div class=wb-drawer-heading>"
@@ -2741,7 +2816,9 @@ def render_report_html(
         "<h2 id=candidate-drawer-title data-drawer-title>Candidate</h2></div>"
         "<div class=wb-id-line><code data-drawer-id></code>"
         "<button type=button class=wb-link data-copy-id>Copy</button>"
-        "<span data-copy-status role=status></span></div></div>"
+        "<span data-copy-status role=status></span>"
+        "<button type=button class=wb-link data-full-evidence hidden>Full evidence</button>"
+        "</div></div>"
         "<div class=wb-drawer-nav>"
         "<button type=button class=op-button data-tone=quiet data-drawer-prev "
         "aria-label='Previous candidate' title='Previous candidate (K)'>‹ <kbd>K</kbd></button>"

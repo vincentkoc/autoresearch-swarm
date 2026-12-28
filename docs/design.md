@@ -586,6 +586,35 @@ independent measurements for the question being asked.
 
 [Benchmark workloads and comparison protocol](../benchmarks/README.md) · [Measured outcomes and outstanding qualifications](run-a-campaign.md#report-what-the-run-qualifies)
 
+### Bounded report evidence
+
+The four-view report accepts a validated `initial_tab` (`overview`, `trials`,
+`lineage`, or `brain`; default `overview`). Navigation, dock and panel visibility
+are rendered consistently before JavaScript runs; startup initializes that view's layout.
+
+Candidate detail uses one explicit primary receipt in the selected comparison cohort:
+the earliest plotted best observation, or (without a plotted score) the latest captured
+cohort receipt. Score, status, time, secondary metrics and feedback come from that same
+receipt. The drawer identifies its receipt, trial, seed and cohort. A later captured
+receipt is identified separately, including failures; it cannot replace the best
+receipt's diagnostics. Best observations are not replicate means or held-out wins.
+A candidate without captured evidence in that cohort stays unscored, even if another
+cohort has a successful result.
+
+`capture(..., focus_candidate=canonical_id, comparison_digest=selected_digest)`
+prioritizes a bounded explicit-parent ancestry window before recent receipts fill the
+projection. It preserves selection, baseline, best and ordinal-sample anchors and adds
+up to 18 focused receipts across up to 18 ancestry candidates (100 ancestry checks,
+50 candidates and 50 observation receipts overall). Each focused candidate first gets
+its best successful cohort receipt, or latest receipt if no successful score exists.
+Remaining reserved space includes later receipts separately. Cycles terminate; missing
+parents remain missing. IDs and parents are never reconstructed from aliases or prefixes.
+The projection discloses the focus cohort, bounds, pending ancestry references and omitted
+latest receipts; candidate/observation totals still describe the complete stored archive.
+The snapshot is not the full stored-detail API, nor does capture bound SQLite's scalar
+history scans. A hosted drawer reveals a “Full evidence” action only after the parent
+announces live mode; it sends the canonical candidate ID to the host, never credentials.
+
 ## Extension points
 
 | Interface | Responsibility |

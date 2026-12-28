@@ -13,6 +13,11 @@
   project/campaign/trial-scoped traversal preserves historical diagnostics and
   existing ambiguity-aware aliases without changing the campaign schema.
 
+- Keep report candidate scores, status, metrics and feedback on one explicit selected-cohort
+  receipt; identify later captured failures separately. Prioritize bounded focus/ancestor
+  receipts without dropping baseline, selection or best anchors. Render deep-linked initial
+  tabs before JavaScript, and add a live-host-only full-evidence drawer action.
+
 - Add opt-in shared-service `admin_token_file` support with `GET /v1/projects` and a live
   project switcher in the Overprint web workbench (leave Project ID blank when connecting with
   an admin key), preserving strict per-project isolation for project tokens.
