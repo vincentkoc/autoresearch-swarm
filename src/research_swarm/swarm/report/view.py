@@ -925,6 +925,7 @@ _SCRIPT = (
       plane.style.width = '';
       sizer.style.width = '';
       sizer.style.height = '';
+      sizer.style.marginTop = '';
       baseW = plane.offsetWidth;
       baseH = plane.offsetHeight;
       if (baseW) plane.style.width = baseW + 'px';
@@ -941,6 +942,11 @@ _SCRIPT = (
       plane.style.transform = scale === 1 ? '' : 'scale(' + scale + ')';
       sizer.style.width = baseW * scale + 'px';
       sizer.style.height = baseH * scale + 'px';
+      // A graph shorter than the viewport sits in its middle instead of hugging the top.
+      const pad = getComputedStyle(viewport);
+      const roomY = viewport.clientHeight - parseFloat(pad.paddingTop) -
+        parseFloat(pad.paddingBottom);
+      sizer.style.marginTop = Math.max(0, (roomY - baseH * scale) / 2) + 'px';
       viewport.scrollLeft = cx * scale + sizer.offsetLeft - px;
       viewport.scrollTop = cy * scale + sizer.offsetTop - py;
       net.dataset.zoom = scale.toFixed(3);

@@ -160,12 +160,11 @@ async function assertLineageToolbar(cdp, width) {
   assert.equal(state.label, 'Browse trials', 'Browsing does not claim omitted candidates');
   const size = width < 760 ? 44 : 40;
   assert.ok(state.input.height >= size && state.button.height >= size, 'Usable control heights');
-  if (width < 760) {
-    assert.ok(state.button.top >= state.input.bottom + 8, 'Mobile controls stack with separation');
-    assert.ok(Math.abs(state.input.width - state.button.width) < 1, 'Mobile controls share a width');
-  } else {
-    assert.ok(Math.abs(state.input.bottom - state.button.bottom) < 1, 'Desktop controls align');
-  }
+  // One aligned row at every width, so the graph keeps the screen height on phones.
+  assert.ok(Math.abs(state.input.bottom - state.button.bottom) < 1, 'Controls align on one row');
+  assert.ok(state.button.left >= state.input.right + 8 && state.button.right <= width + 1,
+    'Filter and Browse sit side by side inside the viewport');
+  if (width < 760) assert.ok(state.input.width >= 120, 'Phone filter stays usable');
 }
 
 async function assertPanel(cdp, panel, width) {
