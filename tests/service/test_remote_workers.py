@@ -714,3 +714,38 @@ def test_remote_runner_requires_a_pinned_git_project(tmp_path: Path) -> None:
         ServiceConfig.model_validate(
             {**config.model_dump(), "projects": {"lab": project.model_dump()}}
         )
+
+
+def test_rejected_proposal_fails_the_attempt_instead_of_expiring(tmp_path: Path) -> None:
+    from research_swarm.service.remote_worker import (
+        ClaimedAttemptQueue,
+        ClaimOutcome,
+        ServiceSession,
+    )
+
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(422, json={"detail": "Proposal diff may only change x"})
+        return httpx.Response(200, json=True)
+
+    settings = WorkerSettings(
+        service="http://127.0.0.1:1",
+        project_id="lab",
+        runner_id="remote-llm",
+        worker_id="mac-a",
+        repo=tmp_path,
+        cache_dir=tmp_path / "cache",
+    )
+    claim = _claim("a" * 40, "b" * 40, "c" * 64)
+    outcome = ClaimOutcome(candidate=Candidate(candidate_id="x", diff="d", parents=("p",)))
+    with httpx.Client(base_url="http://service", transport=httpx.MockTransport(handler)) as http:
+        queue = ClaimedAttemptQueue(ServiceSession(http, settings), claim, outcome)
+        ok = Result(attempt=claim.attempt, status="ok", metrics={"score": 1.0})
+        assert queue.report(ok) is True
+    assert bodies[0]["candidate"]["diff"] == "d"
+    assert bodies[1]["candidate"] is None
+    assert bodies[1]["observation"]["status"] == "failed"
+    assert "rejected the worker's proposal" in bodies[1]["observation"]["error"]

@@ -297,6 +297,20 @@ class ClaimedAttemptQueue:
                 if response.status_code in (401, 410):
                     _LOGGER.warning("Attempt expired before its report; the trial was requeued")
                     return False
+                if response.status_code == 422 and payload["candidate"] is not None:
+                    # Fail the attempt now rather than leaving it to expire; a retry
+                    # proposes again from the same ticket.
+                    detail = response.text[:512]
+                    _LOGGER.warning("Service rejected the proposal: %s", detail)
+                    observation = {
+                        **observation,
+                        "status": "failed",
+                        "metrics": {},
+                        "failure_class": None,
+                        "error": f"service rejected the worker's proposal: {detail}",
+                    }
+                    payload = {**payload, "observation": observation, "candidate": None}
+                    continue
                 if response.status_code in (409, 422):
                     _LOGGER.warning("Service rejected the report: %s", response.text[:512])
                     return False
