@@ -27,6 +27,11 @@ from research_swarm.swarm.resources import (
     observe_starts,
 )
 
+# Default lease for resident workers. A controller requeues an attempt whose last
+# heartbeat is older than this, so it must stay well above the heartbeat interval.
+HEARTBEAT_SECONDS = 5.0
+LOST_AFTER_SECONDS = 30.0
+
 
 @runtime_checkable
 class _DeviceBackend(Protocol):
@@ -74,8 +79,8 @@ class WorkerLoop:
         meter: Meter | None = None,
         pool: ResourcePool | None = None,
         demand: Demand | None = None,
-        heartbeat_seconds: float = 5.0,
-        lost_after_seconds: float = 30.0,
+        heartbeat_seconds: float = HEARTBEAT_SECONDS,
+        lost_after_seconds: float = LOST_AFTER_SECONDS,
     ) -> None:
         if not worker_id or not 0 < heartbeat_seconds < lost_after_seconds < math.inf:
             raise ValueError("set a worker id and a heartbeat interval below the loss timeout")

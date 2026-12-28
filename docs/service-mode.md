@@ -146,6 +146,174 @@ Use the existing `GET .../events?after=...&campaign_after=...&limit=...` route f
 the separately paginated lifecycle and campaign event streams; trial evidence
 does not duplicate events or imply a new feedback-submission endpoint.
 
+## Remote workers: trials on enrolled machines
+
+A runner profile with `execution: remote` keeps the campaign on the service but runs
+every trial on an enrolled worker, for example a Mac on the same tailnet. Workers
+connect **out** to the service over HTTPS; the service never opens a connection, SSH
+session or command on a worker.
+
+- **The service** owns campaign state, search (operator, model and parent selection),
+  archive, budgets, leases and the leaderboard. Its coordinator child never executes a
+  trial and, for remote runners, never calls a model API, so it needs no provider keys.
+- **A worker** claims one attempt at a time. An `evaluate` claim runs a stored candidate
+  (seeds, submitted candidates, replicates, retries). A `propose` claim carries the
+  bounded context the arm's operator would see: search settings, objective, editable
+  path(s), `program_file` text, the chosen parent recipes with their diffs, and an
+  excerpt of the best and most recent observations (search metric only). The worker runs
+  the existing operator locally with its **own** provider credentials, evaluates the
+  candidate it produced and reports candidate, observation and proposer token usage
+  together.
+- **Validation**: the service accepts a proposal only for the ticket the attempt holds.
+  Parents must come from that ticket; a code diff may only touch the editable path(s),
+  must apply to the pinned snapshot and must build on the campaign revision; text,
+  diff and params are size-limited. The candidate keeps the ticket's ID and arm.
+- **Workspace**: workers use their own clone. Before the first trial of a campaign the
+  worker checks that the pinned commit exists in `--repo` and that its tree equals the
+  campaign's, exports that commit (never the working tree, index or untracked files)
+  into a private cache and verifies the export against the service's manifest digest.
+  On any mismatch it refuses to run and reports the attempt as failed. Nothing is
+  uploaded or downloaded.
+- **Leases**: a worker heartbeats through proposal and evaluation. If it goes offline,
+  its attempt expires after `worker_lease_seconds` and is requeued under the same trial
+  ID; a late report from the expired attempt is rejected. A trial is never lost or
+  counted twice.
+
+### Configure a remote runner
+
+```yaml
+worker_lease_seconds: 60.0
+
+runners:
+  mac-llm:
+    execution: remote
+    worker_labels: [macos-arm64]   # a worker must present every label
+    command: [python3, eval.py]    # runs on the worker, in its export of the commit
+    apply_diff: true
+    evaluation_mode: direct
+    max_workers: 4                 # concurrent remote attempts per campaign
+    trial_timeout_seconds: 600.0
+    proposal_timeout_seconds: 300.0
+    search:
+      objective: Make train.py reach a lower validation loss.
+      path: train.py
+      program_file: program.md
+      operators: [llm-code-diff, llm-code-crossover]
+      models:                      # names only; endpoints and keys stay on workers
+        - anthropic:claude-sonnet-4-5
+        - openai:gpt-5
+
+projects:
+  example-project:
+    workspace: /var/lib/autoresearch-swarm/repos/example-project
+    allowed_runners: [mac-llm]
+    require_git: true              # required for remote runners
+    require_pinned_revision: true  # required for remote runners
+    workers:
+      - worker_id: studio-macos-arm64
+        token_file: /etc/autoresearch-swarm/tokens/example-project-studio.worker-token
+        labels: [macos-arm64]
+```
+
+Each enrollment's token file (`0600`) must differ from every project, admin and other
+worker token. `worker_id: "*"` lets a pool share one bearer. With `require_auth: false`
+the claim route accepts unauthenticated workers, but every attempt route still requires
+the attempt-scoped token returned by the claim, so one worker cannot report another's
+attempt.
+
+Remote runners reject settings that would make the service call a model or choose where
+a worker sends its credentials: `proposer` hooks, promotion audit models, and in
+`search` (or any `models` entry) `host`, `port`, `base_url`, `api_key_env`,
+`agent_command`, `binary`, `extra_args`, the `agent` provider, `scratchpad_interval`,
+`evolve_program` and `novelty_threshold`. `backend`, `worker`, warm backends and
+calibrated panels are also rejected.
+
+### Run a worker on a Mac
+
+```sh
+git clone https://github.com/example/example-project ~/src/example-project
+git -C ~/src/example-project fetch origin   # the campaign's pinned commit must be present
+
+op run --env-file ~/.config/research-swarm/worker.env -- \
+  research --token-file ~/.config/research-swarm/example-project.worker-token \
+    swarm worker \
+    --service https://research.example-tailnet.ts.net \
+    --project example-project \
+    --runner mac-llm \
+    --repo ~/src/example-project \
+    --worker-id studio-macos-arm64 \
+    --labels macos-arm64
+```
+
+The host platform label (for example `macos-arm64`) is always sent; `--labels` adds more
+(comma separated or repeated). `--worker-id` defaults to the short host name plus that
+label. Use `--provider-base-url PROVIDER=URL` for a worker-local endpoint such as a
+proxy; Ollama uses `OLLAMA_HOST` or `127.0.0.1:11434` on the worker. `--once` claims a
+single attempt. The workspace cache defaults to `~/.cache/research-swarm/worker`.
+
+**Key handling.** Provider keys live only in the worker's own environment or keychain,
+for example injected by `op run` from 1Password (`worker.env` holds references such as
+`ANTHROPIC_API_KEY=op://Private/Anthropic/credential`) or used by a logged-in
+`claude`/`codex` CLI provider. The service sends provider and model names but never an
+endpoint or key variable name, and the worker never sends its environment. Trial
+commands run with a minimal environment (`PATH`, a private `HOME` and `TMPDIR`, locale,
+`PYTHONPATH`/`VIRTUAL_ENV`) plus the runner's `env_allowlist`, from which credential-like
+names (`*KEY`, `*TOKEN`, `*SECRET`, `*PASSWORD`, `*CREDENTIALS`, `OP_*`, `AWS_*`,
+`GH_*`) are always dropped, so an evaluation cannot print a key into the logs it
+reports. Evaluations still run as the worker's OS user; use a dedicated macOS account
+for untrusted workloads.
+
+To keep a worker running, save a LaunchAgent as
+`~/Library/LaunchAgents/org.autoresearch-swarm.worker.plist` and load it with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.autoresearch-swarm.worker.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.autoresearch-swarm.worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/op</string><string>run</string>
+    <string>--env-file</string><string>/Users/me/.config/research-swarm/worker.env</string>
+    <string>--</string>
+    <string>/Users/me/.local/bin/research</string>
+    <string>--token-file</string>
+    <string>/Users/me/.config/research-swarm/example-project.worker-token</string>
+    <string>swarm</string><string>worker</string>
+    <string>--service</string><string>https://research.example-tailnet.ts.net</string>
+    <string>--project</string><string>example-project</string>
+    <string>--runner</string><string>mac-llm</string>
+    <string>--repo</string><string>/Users/me/src/example-project</string>
+    <string>--worker-id</string><string>studio-macos-arm64</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/Users/me/Library/Logs/research-swarm-worker.log</string>
+</dict>
+</plist>
+```
+
+`op run` needs a 1Password service account token (or the unlocked desktop app) in the
+LaunchAgent's environment; alternatively put keys in the login keychain and read them
+from a small wrapper script. `SIGTERM` (`launchctl bootout`) stops the worker after it
+reports its current attempt as cancelled; a remaining attempt requeues.
+
+### Limits
+
+- Proposals on workers do not run service-side scratchpad distillation, program
+  evolution, novelty filtering or failure-diagnosis repair, and do not receive
+  coordinator rationales or contrastive pairs; the operator rebuilds its memory from the
+  archive excerpt. Blind context policies retrieve lineage from that excerpt.
+- A worker runs one attempt at a time; run more worker processes (distinct
+  `--worker-id`) for more parallelism, up to the campaign's `max_workers`.
+- The archive excerpt holds up to 8 best and 24 most recent observations and the claim
+  context is capped at 4 MiB.
+- Workers trust the service with code execution: the runner command and the produced
+  candidate run in the worker's clone export under its OS user.
+
 ## Running behind private HTTPS / Tailscale
 
 Bind the service to loopback (`127.0.0.1:8765`) under a dedicated service account and terminate TLS with Tailscale Serve or a private reverse proxy. See:

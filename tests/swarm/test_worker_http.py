@@ -421,3 +421,25 @@ def test_multiple_distinct_worker_grants_and_validation(tmp_path: Path) -> None:
             assert queue_b.report(Result(attempt=attempt_b, status="ok", metrics={"loss": 0.2}))
 
     assert {r.attempt.worker_id for r in store.results("test")} == {"worker-a", "worker-b"}
+
+
+def test_requeue_uses_the_grant_loss_timeout(tmp_path: Path) -> None:
+    path = tmp_path / "campaign.sqlite"
+    store = SQLiteStore(path)
+    store.create_campaign(spec(max_attempts=2))
+    store.submit(trial(1))
+    attempt = store.claim("test", "worker-1")
+    assert attempt is not None
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE swarm_attempts SET heartbeat_at=? WHERE attempt_id=?",
+            (time.time() - 20, attempt.attempt_id),
+        )
+    token = bearer("test-worker-token")
+    with worker_http(path) as http:  # default: the resident worker's 30s loss timeout
+        assert http.post("/v1/worker/requeue", headers=token).json() == 0
+    short = WorkerGrant("test", "worker-1", "test-worker-token", lost_after_seconds=10)
+    with worker_http(path, worker=short) as http:
+        assert http.post("/v1/worker/requeue", headers=token).json() == 1
+    with pytest.raises(ValueError, match="heartbeat"):
+        WorkerGrant("test", "worker-1", "tok", lost_after_seconds=5)

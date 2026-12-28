@@ -463,3 +463,47 @@ def stage_campaign_workspace(
         workspace_dir = campaign_root / "workspace"
         _copy_snapshot_to_workspace(snapshot_dir / "files", workspace_dir)
     return snapshot_dir, workspace_dir, manifest
+
+
+def git_commit_tree(repo: Path, commit: str) -> str:
+    """Return the tree object of a pinned commit in a local git repository."""
+    _validate_revision_string(commit)
+    if not _GIT_SHA_RE.fullmatch(commit):
+        raise ValueError("Pinned git revision must be a lowercase hexadecimal commit SHA")
+    resolved: list[str] = []
+    for kind in ("commit", "tree"):
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{commit}^{{{kind}}}"],
+            cwd=repo,
+            env=_git_env(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        resolved.append(proc.stdout.strip() if proc.returncode == 0 else "")
+    if resolved[0] != commit:
+        raise ValueError(f"Commit {commit} is not present in {repo}")
+    if not _GIT_SHA_RE.fullmatch(resolved[1]):
+        raise ValueError("Resolved git tree is invalid")
+    return resolved[1]
+
+
+def export_git_revision(
+    repo: Path, destination: Path, commit: str, *, max_files: int, max_bytes: int
+) -> str:
+    """Extract one pinned commit of a local clone with the service staging rules.
+
+    Returns the manifest digest of the extracted files. The clone's working tree,
+    index and untracked files are never read, so a worker's checkout state cannot
+    change what a trial runs.
+    """
+    if not _GIT_SHA_RE.fullmatch(commit):
+        raise ValueError("Pinned git revision must be a lowercase hexadecimal commit SHA")
+    destination.mkdir(mode=0o700)
+    resolved, entries, _ = _stage_git_commit(
+        repo, destination, commit, require_pinned=True, max_files=max_files, max_bytes=max_bytes
+    )
+    if resolved != commit or not entries:
+        raise ValueError(f"Commit {commit} could not be exported from {repo}")
+    return _manifest_digest(entries)

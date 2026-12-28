@@ -39,6 +39,14 @@
   any panel study sharing the file are stripped from the copy. Enable per project with
   `allow_published: true`.
 
+- Run service trials on enrolled pull workers: a runner with `execution: remote` keeps
+  campaign state, search, budgets and leases on the service while workers such as Macs
+  connect out, claim attempts, generate LLM proposals with their own provider keys and
+  evaluate them in a verified export of the pinned commit from their own clone. The
+  service validates each reported candidate, makes no model calls for these runners and
+  never receives worker keys. Start a worker with `research swarm worker --service URL
+  --project P --runner R --repo PATH`.
+
 ## 0.2.0 - 2026-12-28
 
 - Accept the bundled `skills/` agent skills in release sdist validation, matching the

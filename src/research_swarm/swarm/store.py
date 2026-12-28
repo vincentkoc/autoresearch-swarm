@@ -25,6 +25,7 @@ from research_swarm.swarm.db import connection, proposer_usage_totals, read_prop
 from research_swarm.swarm.events import event_payloads, search_checkpoint
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.panels import Calibration, Decision
+from research_swarm.swarm.remote_proposals import is_proposal_ticket
 from research_swarm.swarm.resources import PRICE_FIELDS
 from research_swarm.swarm.spec import search_work
 from research_swarm.swarm.store_backend import HeartbeatUpdate, StoreOptions
@@ -687,6 +688,74 @@ class SQLiteStore:
             spec = _spec(db, row["campaign_id"])
             self._finish(db, row, result, spec["max_attempts"])
             return True
+
+    def report_remote(
+        self,
+        result: Result,
+        *,
+        candidate: Candidate | None = None,
+        proposer_usage: tuple[int, int, int, float] | None = None,
+    ) -> Result | None:
+        """Finish the current attempt once, with its proposal and proposer usage.
+
+        A supplied candidate replaces the claimed trial's proposal ticket under the
+        same candidate ID. The replacement, the usage record and the observation
+        commit together, so an expired or replayed attempt cannot change either.
+        Returns the stored result, or None when the attempt is no longer open.
+        """
+        with connection(self.path, options=self.options, write=True) as db:
+            query = (
+                _ATTEMPT + " WHERE a.attempt_id=? AND a.observation IS NULL "
+                "AND a.number=t.attempt_count"
+            )
+            row = db.execute(query, (result.attempt.attempt_id,)).fetchone()
+            if row is None:
+                return None
+            if result.status not in ("ok", "failed", "lost") or _attempt(row) != result.attempt:
+                raise ValueError("Observation does not match the claimed attempt")
+            campaign_id = row["campaign_id"]
+            if candidate is not None:
+                ticket = _trial(row).candidate
+                if not is_proposal_ticket(ticket) or candidate.candidate_id != ticket.candidate_id:
+                    raise ValueError("The claimed trial holds no open proposal for this candidate")
+                materialized = replace(candidate, seed=None, fidelity=None)
+                db.execute(
+                    "UPDATE swarm_candidates SET payload=? WHERE campaign_id=? AND candidate_id=?",
+                    (_json(asdict(materialized)), campaign_id, ticket.candidate_id),
+                )
+                row = db.execute(query, (result.attempt.attempt_id,)).fetchone()
+                result = replace(result, attempt=_attempt(row))
+            if proposer_usage is not None:
+                requests, input_tokens, output_tokens, charge = proposer_usage
+                usage = {
+                    "requests": _nonnegative_int(requests, "requests"),
+                    "input_tokens": _nonnegative_int(input_tokens, "input_tokens"),
+                    "output_tokens": _nonnegative_int(output_tokens, "output_tokens"),
+                    "cost": _cost(charge),
+                }
+                if any(usage.values()):
+                    db.execute(
+                        "INSERT INTO swarm_events(campaign_id,kind,at,proposer_usage) "
+                        "VALUES(?, 'proposer_usage', ?, ?)",
+                        (campaign_id, time.time(), _json(usage)),
+                    )
+            self._finish(db, row, result, _spec(db, campaign_id)["max_attempts"])
+            return result
+
+    def candidates(self, campaign_id: str, candidate_ids: Iterable[str]) -> dict[str, Candidate]:
+        """Read stored candidates by ID; unknown IDs are omitted."""
+        found: dict[str, Candidate] = {}
+        with connection(self.path, options=self.options) as db:
+            for candidate_id in dict.fromkeys(candidate_ids):
+                row = db.execute(
+                    "SELECT payload FROM swarm_candidates WHERE campaign_id=? AND candidate_id=?",
+                    (campaign_id, candidate_id),
+                ).fetchone()
+                if row is not None:
+                    data = json.loads(row["payload"])
+                    data["parents"] = tuple(data["parents"])
+                    found[candidate_id] = Candidate(**data)
+        return found
 
     def requeue_expired(self, campaign_id: str, before: float) -> int:
         with connection(self.path, options=self.options, write=True) as db:
