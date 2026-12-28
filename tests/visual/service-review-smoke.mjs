@@ -605,10 +605,14 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
       const conn = document.querySelector('#conn-state');
       return {fits: bar.scrollWidth <= bar.clientWidth + 1, shown: state.width > 0,
         clear: state.right <= settings.left + 1, settings: settings.right <= innerWidth,
-        whole: conn.scrollWidth <= conn.clientWidth + 1};
+        whole: conn.scrollWidth <= conn.clientWidth + 1,
+        widths: [...bar.querySelectorAll(':scope > *, :scope > * > *')]
+          .filter(node => node.getBoundingClientRect().width > 0)
+          .map(node => (node.id || node.className) + ':' + Math.round(node.getBoundingClientRect().width))};
     })()`);
-    assert.deepEqual(header, {fits: true, shown: true, clear: true, settings: true, whole: true},
-      'Offline state fits the phone header untruncated');
+    const {widths, ...fit} = header;
+    assert.deepEqual(fit, {fits: true, shown: true, clear: true, settings: true, whole: true},
+      'Offline state fits the phone header untruncated: ' + widths.join(' '));
     await shot('service-offline-mobile.png');
 
     await cdp.send('Emulation.setDeviceMetricsOverride',

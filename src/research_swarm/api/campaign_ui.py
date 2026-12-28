@@ -2276,7 +2276,8 @@ def service_html(*, open_access: bool = False) -> str:
         "#shell-bar .wb-brand{flex:1 1 auto;min-width:0;gap:6px}"
         "#shell-bar .wb-header-actions{flex:0 1 auto;min-width:0;gap:6px}"
         # Room for Copy link and Settings beside the workspace trigger on phones.
-        "#shell-bar .wb-ws-trigger{max-width:calc(100vw - 124px)}"
+        "#shell-bar .wb-ws-trigger{max-width:calc(100vw - 124px);min-width:0;flex:0 1 auto;"
+        "overflow:hidden}"
         "#shell-bar #settings-open{flex:none}"
         "}"
     )
