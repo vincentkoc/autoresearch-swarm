@@ -21,8 +21,16 @@ The step line tracks the best score seen
 so far. Select a dot to inspect that candidate without changing the selection.
 **Play** replays the observations from the first trial; drag the scrubber to any point.
 
-- **Trials & diffs** lets you compare two candidates and inspect any recorded
-  patches. A parameter-only run may have no code diff.
+- **Trials & diffs** is one table of every captured candidate: rank, candidate,
+  model, status, score, change against its parent and the baseline, key metrics,
+  elapsed time and generation. It fills the window; its header stays put while
+  the rows scroll, and on phones the rank and candidate columns stay in view while
+  the table scrolls sideways. Click a column to sort, and narrow the rows with the
+  search box and the status and model filters; rows come 25 to a page. ↑ and ↓
+  move between rows and Enter opens one in the candidate drawer with its diff,
+  parameters and metrics. Tick two rows, or Shift-click them, to compare A and B:
+  the delta strip and both diffs appear above the table. A parameter-only run may
+  have no code diff.
 - **Lineage** traces recorded parent links across generations. A link records
   ancestry, not a score improvement. Missing parents are not inferred.
   Zoom with the corner buttons, Ctrl/⌘ + scroll or a pinch; drag or scroll to pan.
@@ -68,7 +76,17 @@ visible report only once it is ready. The tab, scroll position, inspected
 candidate and open candidate drawer carry over. Leaderboard rows, trial rows,
 lineage nodes and chart points that are new since the previous render fade in
 once; readers who prefer reduced motion see no animation. The header shows
-`updated hh:mm:ss · +N trials` after each change.
+`updated hh:mm:ss · +N trials` after each change. The trials table keeps its
+search, filters, sort, page, focused row, compared pair and scroll position.
+
+In a live shell the trials table reads the service's trial pages, 100 at a time
+through the shell, which holds the credential. Each trial takes its alias, model,
+score and changes from the captured candidate when the capture holds it; **Load
+more** fetches the next page. The search box searches the service; sorting and
+the status and model filters apply to the rows loaded so far, and the line above
+the table says so, for example `Live · 100 loaded of 340 trials`. A live trial
+outside the capture still opens in the drawer, and **Full evidence** shows that
+trial's attempts, feedback and logs.
 
 If the service is unreachable or returns a 5xx, 408 or 429 response, the last
 good view and the credential stay. The header shows `Offline — retrying in Ns`.
@@ -83,7 +101,9 @@ cancelled, and is marked stale while the header shows Offline.
 
 Legends, trial operator cells, the lineage rail and the hero show operators as
 `provider:model`. Operators that share a model share one ink and one legend entry.
-Tooltips, candidate drawers and evidence keep the full operator name.
+Tooltips, candidate drawers and evidence keep the full operator name. Provider
+marks sit in one fixed-width slot in the trials table, leaderboard, lineage nodes
+and legends, so a name after one mark starts where a name after two marks does.
 
 The URL hash is a shareable link to the current place:
 `#/p/<project>/c/<campaign>/<tab>?candidate=<id>` in shared-service mode and
@@ -93,8 +113,13 @@ that project, campaign, tab and candidate drawer. An unknown project or campaign
 shows a note and falls back to the newest. Tab and drawer changes replace the
 current history entry; campaign and project changes add one, so Back returns to
 the previous campaign. **Copy link** in the header copies the current URL. The
-hash holds only these identifiers, never a credential. An exported report
-supports `#<tab>` and `#<tab>/candidate/<id>` on its own.
+trials table adds its state to the same query:
+`?q=<search>&status=<status>&model=<provider:model>&sort=<column>&row=<trial>&compare=<a>,<b>`,
+where a leading `-` sorts descending. Table changes replace the history entry, and
+a link or reload restores the search, filters, sort, focused row and compared
+pair. The hash holds only these identifiers and choices, never a credential. An
+exported report supports `#<tab>`, `#<tab>/candidate/<id>` and the same table
+query on its own.
 
 The picker loads up to 100 campaigns at a time. Choose **More campaigns**
 to load the next page when available.

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Replace the Trials & diffs browser, compare section and captured table with one
+  data table: rank, candidate, model, status, score, change against parent and
+  baseline, key metrics, elapsed time and generation. It fills the window with a
+  sticky header and an internally scrolling body (sticky rank and candidate columns
+  on phones), sorts by column, filters by search, status and model, pages 25 rows at
+  a time, and moves by ↑/↓ with Enter to open the candidate drawer. Tick or
+  Shift-click two rows to compare their metrics and diffs. Live shells page the
+  trials API 100 at a time and say how many rows the sort and filters cover; new
+  trials fade in once. Table state joins the shareable link, survives reloads and
+  live refreshes, and an exported report keeps it in its own hash.
+
+- Give provider marks one fixed-width slot in the trials table, leaderboard,
+  lineage nodes and legends, so names after one or two marks line up.
+
 - Remember the workbench theme, auto-refresh choice and last tab across reloads in
   both live shells. One `localStorage` key holds only these whitelisted display
   values; credentials, project and campaign IDs and evidence never reach storage.
