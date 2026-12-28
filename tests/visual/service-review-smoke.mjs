@@ -367,3 +367,449 @@ export async function serviceOpenAccessSmoke(cdp, shell, report, waitUntil) {
     await new Promise(resolve => server.close(resolve));
   }
 }
+
+// Live refresh, sticky display preferences and offline resilience on the real service shell.
+export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
+  const live = {html: earlier, trials: 45, revision: 1, runtime: 'running', outage: false,
+    revoked: false};
+  const snapshots = [];
+  const errorsBefore = cdp.errors.length;
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname === '/') return res.end(shell);
+    if (req.headers.authorization !== 'Bearer synthetic-live-token') {
+      res.writeHead(401); return res.end();
+    }
+    if (u.pathname.endsWith('/snapshot')) {
+      snapshots.push({at: Date.now(), code: live.outage ? 503 : live.revoked ? 401 : 200});
+    }
+    if (live.outage) {
+      res.writeHead(503, {'Content-Type': 'application/json'});
+      return res.end(JSON.stringify({detail: 'Service unavailable'}));
+    }
+    if (live.revoked) { res.writeHead(401); return res.end(); }
+    res.setHeader('Content-Type', 'application/json');
+    const send = data => res.end(JSON.stringify(data));
+    const campaign = {campaign_id: 'live-run', runtime_state: live.runtime,
+      desired_state: live.runtime, summary: {trials: live.trials}, updated_at: Date.now() / 1000 - 30};
+    if (u.pathname === '/v1/projects') return send({projects: [{project_id: 'alpha'}]});
+    if (/\/campaigns$/.test(u.pathname)) return send({items: [campaign], next_cursor: null});
+    if (u.pathname.endsWith('/snapshot')) return send({campaign_revision: live.revision,
+      meter: {trials: live.trials}, observed_cohorts: []});
+    if (u.pathname.endsWith('/report')) {
+      res.setHeader('Content-Type', 'text/html'); return res.end(live.html);
+    }
+    if (u.pathname.endsWith('/events')) return send({lifecycle: {items: [], next_cursor: null},
+      campaign: {items: [], next_cursor: null}});
+    if (u.pathname.endsWith('/trials')) return send({trials: [], total: 0, next_cursor: null});
+    return send(campaign);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port + '/';
+  const conn = () => cdp.evaluate(`({state: document.querySelector('#conn-state').dataset.state || '',
+    text: document.querySelector('#conn-state').textContent,
+    hidden: document.querySelector('#conn-state').hidden})`);
+  async function open() {
+    const nav = await cdp.send('Page.navigate', {url});
+    await waitUntil(() => cdp.loaded.has(nav.loaderId), 'Live shell load');
+  }
+  async function signIn() {
+    await cdp.evaluate(`document.querySelector('#token').value='synthetic-live-token';
+      document.querySelector('form').requestSubmit()`);
+    await waitUntil(() => cdp.evaluate(`(() => {
+      const frame = document.querySelector('iframe.wb-shell-frame');
+      return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
+    })()`), 'Live report shown');
+  }
+  async function iframeIds() {
+    const {targetInfos} = await cdp.send('Target.getTargets');
+    return targetInfos.filter(info => info.type === 'iframe').map(info => info.targetId);
+  }
+  async function frameSession(exclude = []) {
+    const target = await waitUntil(async () => {
+      const {targetInfos} = await cdp.send('Target.getTargets');
+      return targetInfos.find(info => info.type === 'iframe' && !exclude.includes(info.targetId));
+    }, 'Live report frame');
+    const {sessionId} = await cdp.send('Target.attachToTarget', {targetId: target.targetId, flatten: true});
+    await cdp.send('Runtime.enable', {}, sessionId);
+    return {targetId: target.targetId, async eval(expression) {
+      const result = await cdp.send('Runtime.evaluate',
+        {expression, returnByValue: true, awaitPromise: true}, sessionId);
+      assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
+      return result.result.value;
+    }};
+  }
+  async function shot(name) {
+    const {data} = await cdp.send('Page.captureScreenshot', {format: 'png'});
+    writeFileSync('artifacts/report-view/' + name, Buffer.from(data, 'base64'));
+  }
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride',
+      {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
+    // Start from an empty origin even if an earlier server reused this port.
+    await open();
+    await cdp.evaluate('localStorage.clear()');
+    await open();
+    await signIn();
+    // Sticky settings: theme, tab and auto-refresh survive a reload; credentials never do.
+    await cdp.evaluate(`{ const theme = document.querySelector('#swarm-theme');
+      theme.value = 'night'; theme.dispatchEvent(new Event('change'));
+      document.querySelector('[data-shell-tab=trials]').click();
+      const auto = document.querySelector('#auto-refresh');
+      auto.checked = false; auto.dispatchEvent(new Event('change')); }`);
+    const stored = await cdp.evaluate('JSON.stringify(Object.fromEntries(Object.entries(localStorage)))');
+    const entries = JSON.parse(stored);
+    assert.deepEqual(Object.keys(entries), ['swarm-workbench-prefs'], 'One namespaced key');
+    assert.deepEqual(JSON.parse(entries['swarm-workbench-prefs']),
+      {theme: 'night', autoRefresh: false, tab: 'trials'}, 'Display preferences only');
+    for (const secret of ['synthetic-live-token', 'Bearer', 'alpha', 'live-run']) {
+      assert.ok(!stored.includes(secret), 'Storage never holds ' + secret);
+    }
+    const reloaded = await iframeIds();
+    await open();
+    assert.deepEqual(await cdp.evaluate(`({
+      night: document.body.classList.contains('overprint-night'),
+      pop: document.body.classList.contains('overprint-pop'),
+      theme: document.querySelector('#swarm-theme').value,
+      auto: document.querySelector('#auto-refresh').checked,
+      token: document.querySelector('#token').value,
+      login: !document.querySelector('#login-wrap').hidden,
+    })`), {night: true, pop: false, theme: 'night', auto: false, token: '', login: true},
+    'Reload restores display preferences and asks for the credential again');
+    await signIn();
+    assert.equal(await cdp.evaluate(
+      "document.querySelector('[data-shell-tab][aria-selected=true]').dataset.shellTab"), 'trials');
+    const view = await frameSession(reloaded);
+    assert.deepEqual(await view.eval(`({night: document.body.classList.contains('overprint-night'),
+      trials: !document.querySelector('[data-panel=trials]').hidden})`), {night: true, trials: true},
+    'The sandboxed report receives the stored theme and tab');
+    await shot('service-sticky-night.png');
+
+    // Live Elapsed ticks every second while the campaign runs and freezes once it completes.
+    await cdp.evaluate(`{ const auto = document.querySelector('#auto-refresh');
+      auto.checked = true; auto.dispatchEvent(new Event('change')); }`);
+    const elapsed = () => view.eval(`(() => {
+      const el = document.querySelector('[data-elapsed-origin]');
+      return {text: el.textContent, ticking: el.hasAttribute('data-ticking'),
+        final: el.dataset.elapsedFinal, numerals: getComputedStyle(el).fontVariantNumeric};
+    })()`);
+    const seconds = text => text.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+    await waitUntil(async () => (await elapsed()).ticking, 'Elapsed ticks while running');
+    const started = await elapsed();
+    await new Promise(resolve => setTimeout(resolve, 2_200));
+    const advanced = await elapsed();
+    const step = seconds(advanced.text) - seconds(started.text);
+    assert.ok(step >= 1 && step <= 4, 'Elapsed advances live: ' + JSON.stringify([started, advanced]));
+    assert.equal(started.numerals, 'tabular-nums', 'Ticking digits keep their width');
+    live.runtime = 'completed';
+    await waitUntil(async () => !(await elapsed()).ticking, 'Elapsed stops once completed', 8_000);
+    const frozen = await elapsed();
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    assert.equal(frozen.text, frozen.final, 'A completed campaign shows its captured elapsed time');
+    assert.equal((await elapsed()).text, frozen.text, 'A completed campaign stays fixed');
+
+    // Seamless live refresh: a new capture swaps in place, keeping the reader's place.
+    await cdp.evaluate("document.querySelector('[data-shell-tab=overview]').click()");
+    await waitUntil(() => view.eval("!document.querySelector('[data-panel=overview]').hidden"),
+      'Overview before refresh');
+    const before = await view.eval(`(() => {
+      const main = document.querySelector('.wb-main');
+      const scroller = main.scrollHeight > main.clientHeight ? main : document.scrollingElement;
+      scroller.scrollTop = 240;
+      document.querySelectorAll('.wb-rank-row')[2].click();
+      return {main: main.scrollTop, page: document.scrollingElement.scrollTop,
+        ranks: document.querySelectorAll('.wb-rank-row').length,
+        cid: document.querySelector('#candidate-drawer [data-drawer-id]').textContent,
+        open: document.querySelector('#candidate-drawer').open,
+        arrived: document.querySelectorAll('[data-arrived]').length};
+    })()`);
+    assert.ok(before.main + before.page > 0 && before.open && before.arrived === 0, JSON.stringify(before));
+    await cdp.evaluate(`window.__frameGaps = 0; window.__reveals = 0;
+      new MutationObserver(records => {
+        const shown = [...document.querySelectorAll('iframe.wb-shell-frame')]
+          .filter(f => !f.hidden && !f.dataset.preload && f.hasAttribute('srcdoc'));
+        if (shown.length !== 1) window.__frameGaps++;
+        for (const record of records) {
+          if (record.attributeName === 'data-preload' && !record.target.dataset.preload) {
+            window.__reveals++;
+          }
+        }
+      }).observe(document.body, {subtree: true, childList: true, attributes: true,
+        attributeFilter: ['hidden', 'srcdoc', 'data-preload']});`);
+    Object.assign(live, {html: report, trials: 48, revision: 2});
+    await waitUntil(() => cdp.evaluate(`(() => {
+      const pill = document.querySelector('#live-pill');
+      return !pill.hidden && /^updated \\d{1,2}:\\d\\d:\\d\\d · \\+3 trials$/.test(pill.textContent);
+    })()`), 'Live update pill', 10_000);
+    const swapped = await frameSession([...reloaded, view.targetId]);
+    const after = await swapped.eval(`(() => {
+      const main = document.querySelector('.wb-main');
+      return {overview: !document.querySelector('[data-panel=overview]').hidden,
+        main: main.scrollTop, page: document.scrollingElement.scrollTop,
+        open: document.querySelector('#candidate-drawer').open,
+        cid: document.querySelector('#candidate-drawer [data-drawer-id]').textContent,
+        night: document.body.classList.contains('overprint-night'),
+        ranks: [...document.querySelectorAll('.wb-rank-row[data-arrived]')]
+          .map(row => row.dataset.selectCandidate).sort(),
+        dots: document.querySelectorAll('[data-observation][data-arrived]').length,
+        rows: document.querySelectorAll('tr[data-select-candidate][data-arrived]').length,
+        // The hidden Trials panel has not played its arrival yet, so its rows still carry it.
+        waiting: document.querySelectorAll('tr[data-select-candidate].wb-arrive').length,
+        unmarked: document.querySelectorAll('.wb-rank-row:not([data-arrived])').length};
+    })()`);
+    assert.deepEqual(after, {overview: true, main: before.main, page: before.page, open: true,
+      cid: before.cid, night: true,
+      ranks: ['synthetic-run-A-candidate-45', 'synthetic-run-A-candidate-46',
+        'synthetic-run-A-candidate-47'], dots: 3, rows: 3, waiting: 3, unmarked: before.ranks},
+    'Tab, scroll, drawer and theme carry over; only new rows and points arrive');
+    await shot('service-live-swap-desktop.png');
+    assert.deepEqual(await cdp.evaluate('[window.__frameGaps, window.__reveals]'), [0, 1],
+      'The visible report is never hidden or blanked during the swap');
+    assert.equal(await cdp.evaluate("document.querySelectorAll('iframe.wb-shell-frame').length"), 1);
+    await waitUntil(() => swapped.eval(
+      "document.querySelectorAll('[data-panel=overview] .wb-arrive').length === 0"),
+      'Visible arrivals play once');
+    await swapped.eval("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
+    await cdp.evaluate("document.querySelector('[data-shell-tab=trials]').click()");
+    await waitUntil(() => swapped.eval(
+      "document.querySelectorAll('tr.wb-arrive').length === 0 && document.querySelectorAll('tr[data-arrived]').length === 3"),
+      'Trial rows play their arrival once when shown');
+    await cdp.evaluate("document.querySelector('[data-shell-tab=overview]').click()");
+
+    // Offline: keep the last good view and credential, back off, then recover by itself.
+    await cdp.evaluate("document.querySelector('iframe.wb-shell-frame').dataset.smoke = 'kept'");
+    live.outage = true;
+    await waitUntil(async () => (await conn()).state === 'offline', 'Offline indicator', 8_000);
+    assert.match((await conn()).text, /^Offline — retrying in [123]s$/);
+    await waitUntil(async () => /retrying in [456]s$/.test((await conn()).text),
+      'Second failure doubles the retry delay', 8_000);
+    const kept = await cdp.evaluate(`(() => {
+      const frames = [...document.querySelectorAll('iframe.wb-shell-frame')];
+      return {count: frames.length, kept: frames[0].dataset.smoke,
+        visible: !frames[0].hidden && frames[0].hasAttribute('srcdoc'),
+        signedIn: document.querySelector('#login-wrap').hidden,
+        token: token === 'synthetic-live-token'};
+    })()`);
+    assert.deepEqual(kept, {count: 1, kept: 'kept', visible: true, signedIn: true, token: true},
+      'Transient failures never wipe the view or the credential');
+    await shot('service-offline-desktop.png');
+    await cdp.send('Emulation.setDeviceMetricsOverride',
+      {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
+
+    await waitUntil(async () => /^Offline · \d+s$/.test((await conn()).text),
+      'Phones show the short countdown', 3_000);
+    const header = await cdp.evaluate(`(() => {
+      const bar = document.querySelector('#shell-bar');
+      const state = document.querySelector('#conn-state').getBoundingClientRect();
+      const settings = document.querySelector('#settings-open').getBoundingClientRect();
+      const conn = document.querySelector('#conn-state');
+      return {fits: bar.scrollWidth <= bar.clientWidth + 1, shown: state.width > 0,
+        clear: state.right <= settings.left + 1, settings: settings.right <= innerWidth,
+        whole: conn.scrollWidth <= conn.clientWidth + 1,
+        widths: [...bar.querySelectorAll(':scope > *, :scope > * > *')]
+          .filter(node => node.getBoundingClientRect().width > 0)
+          .map(node => (node.id || node.className) + ':' + Math.round(node.getBoundingClientRect().width))};
+    })()`);
+    const {widths, ...fit} = header;
+    assert.deepEqual(fit, {fits: true, shown: true, clear: true, settings: true, whole: true},
+      'Offline state fits the phone header untruncated: ' + widths.join(' '));
+    await shot('service-offline-mobile.png');
+
+    await cdp.send('Emulation.setDeviceMetricsOverride',
+      {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
+    live.outage = false;
+    await waitUntil(async () => (await conn()).text === 'Reconnected', 'Reconnected', 10_000);
+    const failed = snapshots.filter(item => item.code === 503).map(item => item.at);
+    const recovered = snapshots.find(item => item.code === 200 && item.at > failed.at(-1));
+    assert.equal(failed.length, 2, 'Two failed polls before recovery');
+    assert.ok(failed[1] - failed[0] >= 2_500, 'First retry waits about 3s');
+    assert.ok(recovered.at - failed[1] >= 5_500, 'Second retry waits about 6s');
+    assert.equal(await cdp.evaluate("document.querySelector('iframe.wb-shell-frame').dataset.smoke"),
+      'kept', 'An unchanged snapshot keeps the same report after reconnecting');
+
+    // Access problems surface as such and stop polling, without blanking the report.
+    live.revoked = true;
+    await waitUntil(async () => (await conn()).state === 'auth', 'Auth problem', 8_000);
+    assert.match((await conn()).text, /^Access denied \(401\)/);
+    const polled = snapshots.length;
+    await new Promise(resolve => setTimeout(resolve, 3_500));
+    assert.equal(snapshots.length, polled, 'No polling after 401');
+    assert.equal(await cdp.evaluate(`(() => {
+      const frame = document.querySelector('iframe.wb-shell-frame');
+      return frame.dataset.smoke === 'kept' && !frame.hidden;
+    })()`), true, 'The report stays readable after 401');
+    live.revoked = false;
+    await cdp.evaluate("document.querySelector('#refresh').click()");
+    await waitUntil(async () => (await conn()).text === 'Reconnected', 'Refresh after 401', 8_000);
+    assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), []);
+    const thrown = cdp.errors.slice(errorsBefore).filter(entry => entry.exceptionId !== undefined);
+    assert.deepEqual(thrown, [], 'No exceptions in the shell or either report frame');
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+// Deep links: a shared URL opens its project, campaign, tab and candidate after sign-in,
+// survives a reload, and Back returns to the previous campaign. No credential is in the URL.
+export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
+  const now = Date.now() / 1000;
+  const projects = {
+    alpha: [{campaign_id: 'new-run', runtime_state: 'completed', desired_state: 'completed',
+      summary: {trials: 48}, updated_at: now - 60},
+    {campaign_id: 'old-run', runtime_state: 'completed', desired_state: 'completed',
+      summary: {trials: 48}, updated_at: now - 600}],
+    beta: [{campaign_id: 'beta-run', runtime_state: 'completed', desired_state: 'completed',
+      summary: {trials: 48}, updated_at: now - 60}],
+  };
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname === '/') return res.end(shell);
+    if (req.headers.authorization !== 'Bearer synthetic-link-token') {
+      res.writeHead(401); return res.end();
+    }
+    res.setHeader('Content-Type', 'application/json');
+    const send = data => res.end(JSON.stringify(data));
+    if (u.pathname === '/v1/projects') {
+      return send({projects: Object.keys(projects).map(project_id => ({project_id}))});
+    }
+    const match = /^\/v1\/projects\/([^/]+)\/campaigns(?:\/([^/]+))?(\/.*)?$/.exec(u.pathname);
+    const items = match ? projects[decodeURIComponent(match[1])] || [] : [];
+    if (match && !match[2]) return send({items, next_cursor: null});
+    const campaign = match && items.find(item => item.campaign_id === decodeURIComponent(match[2]));
+    if (!campaign) { res.writeHead(404); return send({detail: 'Campaign not found'}); }
+    if (!match[3]) return send(campaign);
+    if (match[3] === '/snapshot') {
+      return send({campaign_revision: 'r', meter: {trials: 48}, observed_cohorts: []});
+    }
+    if (match[3] === '/report') {
+      res.setHeader('Content-Type', 'text/html'); return res.end(report);
+    }
+    if (match[3] === '/events') return send({lifecycle: {items: [], next_cursor: null},
+      campaign: {items: [], next_cursor: null}});
+    return send({trials: [], total: 0, next_cursor: null});
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port + '/';
+  const cid = 'synthetic-run-A-candidate-3';
+  const linked = '#/p/alpha/c/old-run/lineage?candidate=' + encodeURIComponent(cid);
+  async function load(url) {
+    const nav = await cdp.send('Page.navigate', {url});
+    await waitUntil(() => cdp.loaded.has(nav.loaderId), 'Deep link load');
+  }
+  async function signIn() {
+    await cdp.evaluate(`document.querySelector('#token').value='synthetic-link-token';
+      document.querySelector('form').requestSubmit()`);
+    await waitUntil(() => cdp.evaluate(`(() => {
+      const frame = document.querySelector('iframe.wb-shell-frame');
+      return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
+    })()`), 'Linked report shown');
+  }
+  const place = () => cdp.evaluate(`({camp: document.querySelector('#workspace-camp').textContent,
+    proj: document.querySelector('#workspace-proj').textContent,
+    tab: document.querySelector('[data-shell-tab][aria-selected=true]').dataset.shellTab,
+    hash: location.hash, leaked: location.href.includes('synthetic-link-token')})`);
+  async function drawer(exclude = []) {
+    const target = await waitUntil(async () => {
+      const {targetInfos} = await cdp.send('Target.getTargets');
+      return targetInfos.find(info => info.type === 'iframe' && !exclude.includes(info.targetId));
+    }, 'Linked report frame');
+    const {sessionId} = await cdp.send('Target.attachToTarget', {targetId: target.targetId, flatten: true});
+    await cdp.send('Runtime.enable', {}, sessionId);
+    const read = async () => (await cdp.send('Runtime.evaluate', {returnByValue: true, expression: `({
+      lineage: !document.querySelector('[data-panel=lineage]').hidden,
+      open: document.querySelector('#candidate-drawer').open,
+      id: document.querySelector('#candidate-drawer [data-drawer-id]').textContent})`},
+    sessionId)).result.value;
+    return {targetId: target.targetId, state: await waitUntil(async () => {
+      const state = await read();
+      return state.open ? state : false;
+    }, 'Linked candidate drawer')};
+  }
+  const iframeIds = async () => (await cdp.send('Target.getTargets')).targetInfos
+    .filter(info => info.type === 'iframe').map(info => info.targetId);
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride',
+      {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
+    let stale = await iframeIds();
+    await load(base + linked);
+    assert.equal(await cdp.evaluate('location.hash'), linked, 'The link waits for sign-in');
+    await signIn();
+    const expected = {camp: 'old-run', proj: 'alpha / ', tab: 'lineage', hash: linked, leaked: false};
+    assert.deepEqual(await place(), expected, 'Deep link opens project, campaign and tab');
+    let opened = await drawer(stale);
+    assert.deepEqual(opened.state, {lineage: true, open: true, id: cid}, 'And the candidate drawer');
+    await cdp.send('Page.captureScreenshot', {format: 'png'}).then(({data}) =>
+      writeFileSync('artifacts/report-view/service-deep-link.png', Buffer.from(data, 'base64')));
+
+    // Reload keeps the place; the credential is asked for again and never stored in the URL.
+    stale = await iframeIds();
+    const loads = cdp.loaded.size;
+    await cdp.send('Page.reload', {});
+    await waitUntil(() => cdp.loaded.size > loads, 'Deep link reload');
+    await waitUntil(() => cdp.evaluate("!document.querySelector('#login-wrap').hidden"),
+      'Reload asks for the credential again');
+    assert.equal(await cdp.evaluate("document.querySelector('#token').value"), '');
+    assert.equal(await cdp.evaluate('location.hash'), linked, 'Reload keeps the link');
+    await signIn();
+    assert.deepEqual(await place(), expected, 'Reload returns to the same place');
+    opened = await drawer(stale);
+    assert.equal(opened.state.id, cid, 'Reload reopens the candidate');
+
+    // Switching campaign pushes history; Back restores the previous campaign and candidate.
+    stale = await iframeIds();
+    // A real click, as a reader makes it: history entries need user activation to stay
+    // reachable with Back.
+    await cdp.evaluate("document.querySelector('#workspace-open').click()");
+    await waitUntil(() => cdp.evaluate("document.querySelector('#workspace-drawer').open"),
+      'Workspace drawer');
+    const row = await cdp.evaluate(`(async () => {
+      const drawer = document.querySelector('#workspace-drawer');
+      await Promise.all(drawer.getAnimations().map(a => a.finished.catch(() => {})));
+      const r = document.querySelector('[data-campaign-id="new-run"]').getBoundingClientRect();
+      return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await cdp.send('Input.dispatchMouseEvent', {type, ...row, button: 'left', clickCount: 1});
+    }
+    await waitUntil(async () => (await place()).camp === 'new-run', 'Campaign switch');
+    await waitUntil(async () => (await place()).hash === '#/p/alpha/c/new-run/lineage',
+      'Campaign switch updates the link');
+    await waitUntil(() => cdp.evaluate(`(() => {
+      const frame = document.querySelector('iframe.wb-shell-frame');
+      return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
+    })()`), 'Switched report shown');
+    stale = await iframeIds();
+    // The browser's own Back: step to the previous joint-history entry.
+    const {currentIndex, entries} = await cdp.send('Page.getNavigationHistory');
+    const previous = entries[currentIndex - 1];
+    assert.equal(new URL(previous.url).hash, linked,
+      'The campaign switch added one entry: ' + JSON.stringify(entries.slice(-3).map(e => e.url)));
+    await cdp.send('Page.navigateToHistoryEntry', {entryId: previous.id});
+    await waitUntil(async () => (await place()).camp === 'old-run', 'Back restores the campaign');
+    await waitUntil(async () => (await place()).hash === linked, 'Back keeps the full link');
+    assert.deepEqual(await place(), expected, 'Back restores the full link');
+    opened = await drawer(stale);
+    assert.equal(opened.state.id, cid, 'Back reopens the candidate');
+
+    // Tab changes replace the entry rather than adding history.
+    const depth = await cdp.evaluate('history.length');
+    await cdp.evaluate("document.querySelector('[data-shell-tab=brain]').click()");
+    await waitUntil(async () => (await place()).hash.startsWith('#/p/alpha/c/old-run/brain'),
+      'Tab change updates the link');
+    assert.equal(await cdp.evaluate('history.length'), depth, 'Tab changes do not add history');
+
+    // An unknown campaign says so and falls back to the newest one.
+    await load(base + '?fresh=1#/p/alpha/c/missing-run/overview');
+    await signIn();
+    const missing = await cdp.evaluate(`({camp: document.querySelector('#workspace-camp').textContent,
+      note: document.querySelector('#route-note').textContent,
+      shown: !document.querySelector('#route-note').hidden, hash: location.hash})`);
+    assert.deepEqual(missing, {camp: 'new-run', note: 'Campaign missing-run not found · showing newest',
+      shown: true, hash: '#/p/alpha/c/new-run/overview'}, 'Unknown campaign falls back clearly');
+    assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}

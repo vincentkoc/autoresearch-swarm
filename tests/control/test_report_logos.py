@@ -231,8 +231,12 @@ def test_inline_svg_logos_across_all_overprint_views_and_csp_safety() -> None:
     assert "data-llm='deepseek,mistral'" in scatter_key
     assert "data-llm='openai'" in scatter_key
     assert "data-llm='anthropic,openrouter'" in scatter_key
-    assert "data-ink=blue></i>seed</span>" in scatter_key
-    assert "></i>optuna</span>" in scatter_key
+    # Built-in operators keep their fixed ink; model operators show provider:model only.
+    assert "data-ink=yellow></i>seed</span>" in scatter_key
+    assert "data-ink=green></i>optuna</span>" in scatter_key
+    assert "</svg></span>openai:gpt-5.4-mini</span>" in scatter_key
+    assert "title='llm-code-diff@openai:gpt-5.4-mini'" in scatter_key
+    assert ">llm-code-diff@" not in scatter_key
 
     # Trials: static offline table + live/offline paginated browser.
     trials = panel(html, "trials")

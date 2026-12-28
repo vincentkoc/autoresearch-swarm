@@ -67,6 +67,12 @@ _SCRIPT = (
     square.dataset.ink = ink || 'none';
     return square;
   }
+  // provider:model for `operator@provider:model`; the full name stays in the tooltip.
+  function opLabel(op) {
+    const at = String(op || '').indexOf('@');
+    const spec = at >= 0 ? op.slice(at + 1).trim() : '';
+    return spec || op;
+  }
   const pendingCopies = new Map();
   let copySeq = 0;
   function flashCopied(btn, ok) {
@@ -302,6 +308,8 @@ _SCRIPT = (
     if (tabName === 'lineage') centerLineage();
     if (parent !== window) {
       parent.postMessage({type: 'swarm-tab-active', tab: tabName}, '*');
+    } else {
+      writeReportHash();
     }
   }
 
@@ -391,9 +399,10 @@ _SCRIPT = (
     const delta = make('span', 'wb-delta', rec.step ? rec.step.text : '');
     delta.dataset.tone = rec.step ? rec.step.tone : 'neutral';
     const meta = make('span', 'wb-rail-meta');
+    if (rec.operator) meta.title = rec.operator;
     const marks = llmMarks(rec.operator);
     if (marks) meta.append(marks);
-    meta.append((rec.operator || 'no operator') + ' · gen ' + rec.gen);
+    meta.append((opLabel(rec.operator) || 'no operator') + ' · gen ' + rec.gen);
     btn.append(
       inkSquare(rec.ink),
       make('span', 'wb-rail-id', rec.short),
@@ -417,6 +426,25 @@ _SCRIPT = (
     }
     list.replaceChildren(...chain.map(railStep));
   }
+  // The reader's own inspection, kept across live refreshes; the server default is not.
+  let traced = null;
+  // An exported report keeps its tab and open candidate in `#tab/candidate/id`; a live
+  // shell owns the URL, so an embedded report reports changes to it instead.
+  let hashArmed = false;
+  function writeReportHash() {
+    if (!hashArmed || parent !== window) return;
+    const tab = navTabs.find(btn => btn.getAttribute('aria-selected') === 'true');
+    if (!tab) return;
+    const open = candDrawer && candDrawer.open && drawer.cid;
+    const hash = '#' + tab.dataset.tab +
+      (open ? '/candidate/' + encodeURIComponent(drawer.cid) : '');
+    if (hash === location.hash) return;
+    try { history.replaceState(null, '', hash); } catch {}
+  }
+  function noteCandidate(cid) {
+    if (parent !== window) parent.postMessage({type: 'swarm-candidate', id: cid || null}, '*');
+    else writeReportHash();
+  }
   function traceLineage(run, cid) {
     const view = runView('lineage', run);
     const graph = view ? view.querySelector('.lineage') : null;
@@ -424,6 +452,7 @@ _SCRIPT = (
     const nodes = [...graph.querySelectorAll('[data-candidate]')];
     const target = nodes.find(el => el.dataset.candidate === cid);
     if (!target) return;
+    traced = {run, cid};
     const ancestors = new Set([cid]);
     const edges = [...graph.querySelectorAll('[data-parent]')];
     for (let i = 0; i < nodes.length; i++) {
@@ -452,6 +481,20 @@ _SCRIPT = (
   let live = false;
   let requestId = 0;
   let pendingBrowser = null;
+  // Live refresh: rows new since the shell's previous capture arrive once, after reveal.
+  const seenTrials = new Set();
+  const arrivals = [];
+  let knownTrials = null;
+  let revealed = parent === window;
+  function animateArrival(el) {
+    el.classList.add('wb-arrive');
+    el.addEventListener('animationend', () => el.classList.remove('wb-arrive'), {once: true});
+  }
+  function arrive(el) {
+    el.dataset.arrived = 'true';
+    if (revealed) animateArrival(el);
+    else arrivals.push(el);
+  }
   const browsers = [...document.querySelectorAll('[data-trial-browser]')];
   function browse(box, cursor = null) {
     const q = box.querySelector('[data-browse-query]').value.trim();
@@ -547,11 +590,17 @@ _SCRIPT = (
       opWrap.append(inkSquare(ink));
       const marks = llmMarks(op);
       if (marks) opWrap.append(marks);
-      opWrap.append(make('span', 'wb-op-label', op || '—'));
+      if (op) opWrap.title = op;
+      opWrap.append(make('span', 'wb-op-label', opLabel(op) || '—'));
       opCell.append(opWrap);
       row.append(cell, opCell, make('td', '', trial.trial_id), make('td', '', trial.status),
         make('td', 'op-number', trial.score == null ? '—' : String(trial.score)));
       body.append(row);
+      if (live && typeof trial.trial_id === 'string' && trial.trial_id) {
+        row.dataset.trialId = trial.trial_id;
+        if (knownTrials && !knownTrials.has(trial.trial_id)) arrive(row);
+        seenTrials.add(trial.trial_id);
+      }
     }
     const next = box.querySelector('[data-browse-next]');
     next.disabled = !page.next_cursor;
@@ -690,7 +739,16 @@ _SCRIPT = (
     if (registry.order.indexOf(drawer.cid) < 0 || next === undefined) return;
     traceLineage(drawer.run, next);
     showCandidate(drawer.run, next);
+    noteCandidate(next);
   }
+  function openCandidate(run, cid) {
+    traceLineage(run, cid);
+    if (!showCandidate(run, cid)) return false;
+    openDialog(candDrawer);
+    noteCandidate(cid);
+    return true;
+  }
+  if (candDrawer) candDrawer.addEventListener('close', () => noteCandidate(''));
   document.querySelectorAll('[data-full-evidence]').forEach(button =>
     button.addEventListener('click', () => {
       if (live && drawer.cid) parent.postMessage(
@@ -737,9 +795,9 @@ _SCRIPT = (
       || node.dataset.detailCandidate || '';
     if (!cid) return;
     const run = node.closest('#candidate-drawer') ? drawer.run : runOf(node);
-    traceLineage(run, cid);
-    if (showCandidate(run, cid)) openDialog(candDrawer);
-    else if (selHeadline) selHeadline.textContent = node.getAttribute('aria-label') || cid;
+    if (!openCandidate(run, cid) && selHeadline) {
+      selHeadline.textContent = node.getAttribute('aria-label') || cid;
+    }
   }
   // Capture phase: synthetic clicks that do not bubble still reach the workbench.
   document.addEventListener('click', event => {
@@ -1160,6 +1218,174 @@ _SCRIPT = (
       centerLineage();
     });
   }
+
+  // Live Elapsed: while the shell reports a running campaign, count up from the campaign start
+  // on the capture's own clock (immune to local clock skew); freeze at the capture otherwise.
+  const elapsedEls = [...document.querySelectorAll('[data-elapsed-origin]')];
+  const elapsedLoaded = performance.now();
+  const tickingStates = ['running', 'starting', 'stopping'];
+  let runState = '';
+  let offline = false;
+  let elapsedTimer = 0;
+  function elapsedBase(el) {
+    const origin = Date.parse(el.dataset.elapsedOrigin);
+    const captured = Date.parse(el.dataset.elapsedCaptured);
+    return Number.isFinite(origin) && Number.isFinite(captured) && captured >= origin
+      ? (captured - origin) / 1000 : null;
+  }
+  function tickElapsed() {
+    const since = (performance.now() - elapsedLoaded) / 1000;
+    elapsedEls.forEach(el => {
+      const base = elapsedBase(el);
+      if (base !== null) el.textContent = fmtClock(base + since);
+    });
+  }
+  function syncElapsed() {
+    elapsedEls.forEach(el => {
+      const run = live && tickingStates.includes(runState || el.dataset.elapsedState);
+      el.toggleAttribute('data-ticking', run);
+      el.toggleAttribute('data-stale', run && offline);
+      el.title = run && offline ? 'Offline: counting from the campaign start' : '';
+      if (!run) el.textContent = el.dataset.elapsedFinal || el.textContent;
+    });
+    const run = elapsedEls.some(el => el.hasAttribute('data-ticking'));
+    if (run && !elapsedTimer) {
+      tickElapsed();
+      elapsedTimer = setInterval(tickElapsed, 1000);
+    } else if (!run && elapsedTimer) {
+      clearInterval(elapsedTimer);
+      elapsedTimer = 0;
+    }
+  }
+  window.addEventListener('message', event => {
+    if (parent === window || event.source !== parent) return;
+    if (event.data?.type === 'swarm-live') {
+      syncElapsed();
+    } else if (event.data?.type === 'swarm-run-state') {
+      runState = typeof event.data.state === 'string' ? event.data.state.slice(0, 32) : '';
+      offline = event.data.offline === true;
+      syncElapsed();
+    }
+  });
+
+  // Live refresh bridge. The shell asks the visible frame for the reader's place and what it
+  // shows, hands both to the preloaded replacement, then reveals it. Ids and scroll offsets
+  // only: no credentials, and nothing here touches storage or the network.
+  const arrivalKinds = {
+    ranks: ['.wb-rank-row[data-select-candidate]', 'selectCandidate'],
+    rows: ['tr[data-select-candidate]', 'selectCandidate'],
+    nodes: ['.lineage [data-candidate]', 'candidate'],
+    dots: ['[data-observation]', 'observation'],
+  };
+  function inventory() {
+    const shown = {trials: [...seenTrials].slice(-2000)};
+    for (const [kind, [selector, key]] of Object.entries(arrivalKinds)) {
+      shown[kind] = [...document.querySelectorAll(selector)].map(el => el.dataset[key]);
+    }
+    return shown;
+  }
+  function lineageViewport() {
+    return document.querySelector(
+      '[data-panel=lineage] [data-run]:not([hidden]) .op-net-viewport');
+  }
+  function uiState() {
+    const main = document.querySelector('.wb-main');
+    const viewport = lineageViewport();
+    const net = viewport ? viewport.closest('.wb-lineage') : null;
+    const query = browsers[0] ? browsers[0].querySelector('[data-browse-query]') : null;
+    const tab = navTabs.find(btn => btn.getAttribute('aria-selected') === 'true');
+    return {
+      tab: tab ? tab.dataset.tab : null,
+      run: runSelector ? runSelector.value : null,
+      mainTop: main ? main.scrollTop : 0,
+      pageTop: document.scrollingElement ? document.scrollingElement.scrollTop : 0,
+      traced,
+      lineage: viewport ? {left: viewport.scrollLeft, top: viewport.scrollTop,
+        zoom: net && net.wbZoom ? net.wbZoom.scale() : 1} : null,
+      drawer: candDrawer && candDrawer.open && drawer.cid ? {run: drawer.run, cid: drawer.cid,
+        top: candDrawer.querySelector('.wb-drawer-body').scrollTop} : null,
+      query: query ? query.value : '',
+    };
+  }
+  function restoreState(state) {
+    if (!state || typeof state !== 'object') return;
+    if (runSelector && typeof state.run === 'string' && state.run !== runSelector.value &&
+        [...runSelector.options].some(option => option.value === state.run)) {
+      runSelector.value = state.run;
+      runSelector.dispatchEvent(new Event('change'));
+    }
+    if (state.traced && typeof state.traced.cid === 'string') {
+      traceLineage(String(state.traced.run), state.traced.cid);
+    }
+    const query = browsers[0] ? browsers[0].querySelector('[data-browse-query]') : null;
+    if (query && typeof state.query === 'string') query.value = state.query.slice(0, 200);
+    const viewport = lineageViewport();
+    if (viewport && state.lineage && typeof state.lineage === 'object') {
+      const net = viewport.closest('.wb-lineage');
+      const zoom = Number(state.lineage.zoom);
+      if (net && net.wbZoom && Number.isFinite(zoom) && zoom !== 1) net.wbZoom.apply(zoom);
+      viewport.scrollLeft = Number(state.lineage.left) || 0;
+      viewport.scrollTop = Number(state.lineage.top) || 0;
+    }
+    if (state.drawer && typeof state.drawer.cid === 'string' &&
+        showCandidate(String(state.drawer.run), state.drawer.cid)) {
+      openDialog(candDrawer);
+      candDrawer.querySelector('.wb-drawer-body').scrollTop = Number(state.drawer.top) || 0;
+    }
+    const main = document.querySelector('.wb-main');
+    if (main) main.scrollTop = Number(state.mainTop) || 0;
+    if (document.scrollingElement) {
+      document.scrollingElement.scrollTop = Number(state.pageTop) || 0;
+    }
+  }
+  function markArrivals(known) {
+    if (!known || typeof known !== 'object') return 0;
+    let count = 0;
+    for (const [kind, [selector, key]] of Object.entries(arrivalKinds)) {
+      if (!Array.isArray(known[kind])) continue;
+      const seen = new Set(known[kind]);
+      document.querySelectorAll(selector).forEach(el => {
+        if (!seen.has(el.dataset[key])) { arrive(el); count++; }
+      });
+    }
+    if (Array.isArray(known.trials)) knownTrials = new Set(known.trials);
+    return count;
+  }
+  window.addEventListener('message', event => {
+    if (parent === window || event.source !== parent) return;
+    const data = event.data;
+    if (data?.type === 'swarm-state-request' && Number.isInteger(data.id)) {
+      parent.postMessage({type: 'swarm-state', id: data.id, state: uiState(),
+        inventory: inventory()}, '*');
+    } else if (data?.type === 'swarm-restore' && Number.isInteger(data.id)) {
+      if (typeof data.tab === 'string') activateTab(data.tab);
+      restoreState(data.state);
+      const count = markArrivals(data.known);
+      parent.postMessage({type: 'swarm-restored', id: data.id, arrivals: count,
+        candidate: candDrawer && candDrawer.open ? drawer.cid : ''}, '*');
+    } else if (data?.type === 'swarm-reveal') {
+      revealed = true;
+      arrivals.splice(0).forEach(animateArrival);
+    } else if (data?.type === 'swarm-show-candidate') {
+      // The shell followed a link or Back to this candidate, or away from any.
+      if (typeof data.id === 'string' && data.id) openCandidate(activeRun(), data.id.slice(0, 200));
+      else closeDialog(candDrawer);
+    }
+  });
+  if (parent === window) {
+    const followHash = () => {
+      const match = /^#(overview|trials|lineage|brain)(?:\/candidate\/(.+))?$/.exec(location.hash);
+      if (!match) return;
+      let cid = '';
+      try { cid = match[2] ? decodeURIComponent(match[2]) : ''; } catch {}
+      activateTab(match[1]);
+      if (cid) openCandidate(activeRun(), cid);
+      else closeDialog(candDrawer);
+    };
+    followHash();
+    hashArmed = true;
+    addEventListener('hashchange', followHash);
+  }
 })();
 """
 )
@@ -1489,22 +1715,35 @@ def _leaders(
     )
 
 
-def _operator_inks(names: Iterable[str]) -> dict[str, str]:
-    """Map each operator to one Overprint spot ink, the same in every view of a report.
+def _operator_label(operator: str) -> str:
+    """Short display label: provider:model for `operator@provider:model`, else the name.
 
-    Built-in operators keep a fixed ink. Any other name prefers the ink its hash
-    picks and falls through to the next free one; beyond five operators inks repeat.
+    Suffixes after the model (for example a reasoning tier) stay in the label; the full
+    operator string remains in tooltips, drawers and evidence.
     """
-    inks: dict[str, str] = {}
-    for name in sorted(set(names)):
-        preferred = _KNOWN_INKS.get(name)
+    _, has_at, spec = operator.partition("@")
+    return spec.strip() if has_at and spec.strip() else operator
+
+
+def _operator_inks(names: Iterable[str]) -> dict[str, str]:
+    """Map each operator to the spot ink of its label, the same in every view of a report.
+
+    Operators sharing a provider:model share one ink. Built-in operators claim their
+    fixed ink first. Any other label prefers the ink its hash picks and falls through to
+    the next free one; beyond five labels inks repeat.
+    """
+    by_label: dict[str, str] = {}
+    unique = set(names)
+    labels = {_operator_label(name) for name in unique}
+    for label in sorted(labels, key=lambda label: (label not in _KNOWN_INKS, label)):
+        preferred = _KNOWN_INKS.get(label)
         start = (
             _INKS.index(preferred)
             if preferred is not None
-            else hashlib.sha256(name.encode("utf-8")).digest()[0] % len(_INKS)
+            else hashlib.sha256(label.encode("utf-8")).digest()[0] % len(_INKS)
         )
-        taken = set(inks.values())
-        inks[name] = next(
+        taken = set(by_label.values())
+        by_label[label] = next(
             (
                 _INKS[(start + step) % len(_INKS)]
                 for step in range(len(_INKS))
@@ -1512,7 +1751,19 @@ def _operator_inks(names: Iterable[str]) -> dict[str, str]:
             ),
             _INKS[start],
         )
-    return inks
+    return {name: by_label[_operator_label(name)] for name in unique}
+
+
+def _operator_key(operators: Iterable[str], inks: Mapping[str, str]) -> str:
+    """One legend entry per label; every full operator name stays in its tooltip."""
+    grouped: dict[str, list[str]] = {}
+    for name in sorted(set(operators)):
+        grouped.setdefault(_operator_label(name), []).append(name)
+    return "".join(
+        f"<span title='{_e(', '.join(names))}'>{_ink_square(inks.get(names[0], 'none'))}"
+        f"{render_llm_marks_html(names[0])}{_e(label)}</span>"
+        for label, names in sorted(grouped.items())
+    )
 
 
 def _ink_square(ink: str, title: str = "") -> str:
@@ -1838,10 +2089,7 @@ def _hill_climb_panel(
             if point.candidate_id in cands and cands[point.candidate_id].operator
         }
     )
-    key.extend(
-        f"<span>{_ink_square(inks.get(name, 'none'))}{render_llm_marks_html(name)}{_e(name)}</span>"
-        for name in plotted_operators
-    )
+    key.append(_operator_key(plotted_operators, inks))
     labels = ""
     if plot.best is not None:
         best_value, best_at = plot.best
@@ -1983,8 +2231,8 @@ def _rail_step(cand: _Cand, step: dict[str, str]) -> str:
         f"data-select-candidate='{_e(cand.cid)}'>{_ink_square(cand.ink)}"
         f"<span class=wb-rail-id>{_e(cand.short)}</span>"
         f"<strong class=number>{_e(cand.score_text or 'unscored')}</strong>"
-        f"<span class=wb-rail-meta>{marks}"
-        f"{_e(cand.operator or 'no operator')} · gen {cand.gen}</span>"
+        f"<span class=wb-rail-meta title='{_e(cand.operator)}'>{marks}"
+        f"{_e(_operator_label(cand.operator) or 'no operator')} · gen {cand.gen}</span>"
         f"<span class=wb-delta data-tone={step['tone']}>{_e(step['text'])}</span>"
         "</button></li>"
     )
@@ -2132,10 +2380,7 @@ def _lineage(
         cursor = graph.primary.get(cursor)
     rail = "".join(_rail_step(cands[cid], steps[cid]) for cid in chain)
     operators = sorted({cands[cid].operator for cid in graph.by_id if cands[cid].operator})
-    key = "".join(
-        f"<span>{_ink_square(inks.get(name, 'none'))}{render_llm_marks_html(name)}{_e(name)}</span>"
-        for name in operators
-    )
+    key = _operator_key(operators, inks)
     unscored = sum(1 for cid in graph.by_id if cands[cid].score is None)
     if unscored:
         key += "<span data-key=unscored>Unscored / failed · no score inferred</span>"
@@ -2886,6 +3131,14 @@ def render_report_html(
             if (best_percent or best_amount) and best_amount != "0"
             else _e(claim)
         )
+        elapsed_text = format_clock(run_span_hours * 3600) if run_span_hours > 0 else "—"
+        # A live shell ticks this from the campaign start; captures and exports stay fixed.
+        elapsed_attrs = (
+            f" data-elapsed-origin='{_e(run.origin)}' data-elapsed-captured='{_e(run.captured_at)}'"
+            f" data-elapsed-state='{_e(campaign_state)}' data-elapsed-final='{_e(elapsed_text)}'"
+            if run.origin and run.captured_at
+            else ""
+        )
         elapsed_sub = [
             f"first trial {ttft:.3g}s" if isinstance(ttft, (int, float)) else "",
             f"{len(workers)} {'worker' if len(workers) == 1 else 'workers'}" if workers else "",
@@ -2925,8 +3178,7 @@ def render_report_html(
             f"<span class=wb-stat-sub>{len(ordered)} of {len(graph.rows)} candidates scored"
             "</span></div>"
             "<div class=wb-stat><span class=wb-stat-label>Elapsed</span>"
-            "<strong class=wb-stat-value>"
-            f"{format_clock(run_span_hours * 3600) if run_span_hours > 0 else '—'}</strong>"
+            f"<strong class=wb-stat-value{elapsed_attrs}>{_e(elapsed_text)}</strong>"
             f"<span class=wb-stat-sub>{_e(' · '.join(part for part in elapsed_sub if part))}"
             "</span></div>"
             "<div class='wb-stat wb-stat-pick'><span class=wb-stat-label>"
@@ -2935,8 +3187,9 @@ def render_report_html(
             + (
                 f"{_ink_square(winner.ink, winner.operator)}"
                 f"<strong title='{_e(winner.cid)}'>{_e(winner.short)}</strong>"
-                f"<span class=wb-op-tag>{render_llm_marks_html(winner.operator)}"
-                f"{_e(winner.operator)}</span>"
+                f"<span class=wb-op-tag title='{_e(winner.operator)}'>"
+                f"{render_llm_marks_html(winner.operator)}"
+                f"{_e(_operator_label(winner.operator))}</span>"
                 if winner
                 else "<strong>none</strong>"
             )
@@ -3177,9 +3430,10 @@ def render_report_html(
                 "<td class=op-number><strong>"
                 f"{_e(cand.score_text or (cand.state or 'unscored'))}</strong></td>",
                 f"<td class=op-number>{_e(gap_text)}</td>",
-                f"<td><span class=wb-op-cell>{_ink_square(cand.ink)}"
-                f"{render_llm_marks_html(cand.operator)}"
-                f"<span class=wb-op-label>{_e(cand.operator or '—')}</span></span></td>",
+                f"<td><span class=wb-op-cell title='{_e(cand.operator)}'>"
+                f"{_ink_square(cand.ink)}{render_llm_marks_html(cand.operator)}"
+                f"<span class=wb-op-label>{_e(_operator_label(cand.operator) or '—')}</span>"
+                "</span></td>",
                 "<td class=op-number>"
                 + (f"t+{format_clock(cand.hours * 3600)}" if cand.hours is not None else "—")
                 + "</td>",

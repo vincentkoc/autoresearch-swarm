@@ -1535,6 +1535,65 @@ body.wb-embedded > .wb-dock { display: none !important; }
   overflow-wrap: anywhere;
 }
 .wb-frame-note[hidden] { display: none; }
+/* A replacement report lays out invisibly over the visible one until it is restored. */
+.wb-shell-frame[data-preload] { opacity: 0; pointer-events: none; }
+.wb-live-pill, .wb-conn {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 12px/1.4 var(--op-mono);
+  color: var(--op-muted);
+}
+.wb-live-pill[hidden], .wb-conn[hidden] { display: none; }
+.wb-conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--op-rule);
+  color: var(--op-ink);
+}
+.wb-conn::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  background: var(--op-good);
+}
+.wb-conn[data-state=offline]::before { background: var(--op-orange); }
+.wb-conn[data-state=auth]::before { background: var(--op-danger); }
+.wb-conn[data-state=notice]::before { background: var(--op-action); }
+.op .wb-icon-btn[data-copied=true] { border-color: var(--op-good); color: var(--op-good); }
+
+/* Live Elapsed keeps its width while it ticks and says when the shell is offline. */
+[data-elapsed-origin] { font-variant-numeric: tabular-nums; }
+[data-elapsed-origin][data-stale] { color: var(--op-muted); }
+[data-elapsed-origin][data-stale]::after {
+  content: "offline";
+  margin-left: 8px;
+  font: 12px/1 var(--op-mono);
+  color: var(--op-orange);
+  vertical-align: middle;
+}
+
+/* Live refresh: candidates, trials and points new since the previous capture arrive once. */
+@keyframes wb-arrive-row {
+  from { background-color: color-mix(in srgb, var(--op-action) 22%, transparent); }
+  to { background-color: transparent; }
+}
+@keyframes wb-arrive-dot {
+  0% { opacity: 0; }
+  40% { opacity: 1; }
+  70% { opacity: .45; }
+  100% { opacity: 1; }
+}
+.wb-arrive { animation: wb-arrive-row 600ms ease-out 1; }
+[data-observation].wb-arrive { animation: wb-arrive-dot 600ms ease-out 1; }
+@media (prefers-reduced-motion: reduce) {
+  .wb-arrive, [data-observation].wb-arrive { animation: none; }
+}
 
 @media (max-width: 1120px) {
   .wb-overview-grid {
@@ -1556,6 +1615,10 @@ body.wb-embedded > .wb-dock { display: none !important; }
   }
   .wb-header { padding: 0 12px; gap: 8px; }
   .wb-header .wb-nav-tabs { display: none; }
+  /* Phones keep the header for navigation; the connection state stays, freshness folds. */
+  .wb-header .wb-live-pill { display: none; }
+  /* The short connection state never truncates; the workspace trigger yields instead. */
+  .wb-header .wb-conn { flex: none; }
   .wb-brand { flex: 1 1 auto; }
   .wb-brand :is(h1, strong) { max-width: none; }
   .wb-header-actions { flex: none; }

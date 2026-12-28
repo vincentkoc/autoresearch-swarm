@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- Remember the workbench theme, auto-refresh choice and last tab across reloads in
+  both live shells. One `localStorage` key holds only these whitelisted display
+  values; credentials, project and campaign IDs and evidence never reach storage.
+  The sandboxed report receives the theme from the shell before it is shown.
+
+- Refresh live reports in place: the next report loads in a hidden frame and swaps in
+  once ready, keeping the tab, scroll position, inspected candidate and open drawer.
+  New leaderboard rows, trial rows, lineage nodes and chart points fade in once, with
+  no motion for reduced-motion readers, and the header shows `updated hh:mm:ss · +N trials`.
+
+- Keep the last good view and the credential while the service is unreachable or
+  returns 5xx: the header shows `Offline — retrying in Ns`, retries back off from 3s
+  to 60s, and `Reconnected` appears on recovery. A 401 or 403 response stops polling
+  and shows an access problem. Manual refresh no longer blanks a visible report.
+
+- Tick the Overview Elapsed value every second while the campaign runs, counted from
+  the campaign start on the capture's clock with tabular numerals; it freezes once the
+  campaign completes, pauses, fails or is cancelled, and is marked stale while offline.
+
+- Show operators as `provider:model` in legends, trial operator cells, the lineage rail
+  and the hero, so operators sharing a model share one ink and one legend entry. The full
+  operator name stays in tooltips, drawers and evidence.
+
+- Add shareable deep links: `#/p/<project>/c/<campaign>/<tab>?candidate=<id>` opens that
+  place after sign-in (or straight away with open access), survives reloads, and Back
+  returns to the previous campaign or project. Unknown projects or campaigns say so and
+  fall back to the newest. **Copy link** sits in the header. Exported reports support
+  `#<tab>` and `#<tab>/candidate/<id>`. Credentials never enter the URL.
+
 ## 0.2.0 - 2026-12-28
 
 - Accept the bundled `skills/` agent skills in release sdist validation, matching the

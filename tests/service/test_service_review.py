@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from research_swarm.api.campaign_ui import _SERVICE_SCRIPT, service_html
 from research_swarm.service.app import service_app
 from research_swarm.service.registry import ServiceRegistry
+from tests.api.test_workbench_prefs import assert_display_prefs_only
 from tests.service.test_shared_service import _build_two_project_config
 
 
@@ -103,5 +104,4 @@ def test_service_review_is_visible_private_and_scoped() -> None:
     assert "owner.generation" not in _SERVICE_SCRIPT
     assert "event.source !== frame?.contentWindow" in _SERVICE_SCRIPT
     assert "node.textContent = text" in _SERVICE_SCRIPT
-    assert "localStorage" not in _SERVICE_SCRIPT
-    assert "sessionStorage" not in _SERVICE_SCRIPT
+    assert_display_prefs_only(_SERVICE_SCRIPT)

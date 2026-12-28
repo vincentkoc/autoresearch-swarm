@@ -57,6 +57,45 @@ candidate submission, audit and Disconnect. Disconnect clears the credential
 and displayed evidence; reloading requires reconnecting. Remote deployments should use their existing authenticated TLS
 ingress.
 
+The theme, the auto-refresh choice and the last tab persist across reloads in one
+`localStorage` key, `swarm-workbench-prefs`. It holds only those three
+whitelisted values; credentials, project and campaign IDs and evidence never reach
+storage. The sandboxed report frame cannot use storage, so the shell sends it the
+theme before it is shown. Exported reports do not persist preferences.
+
+With auto-refresh on, a new snapshot loads in a hidden frame and replaces the
+visible report only once it is ready. The tab, scroll position, inspected
+candidate and open candidate drawer carry over. Leaderboard rows, trial rows,
+lineage nodes and chart points that are new since the previous render fade in
+once; readers who prefer reduced motion see no animation. The header shows
+`updated hh:mm:ss · +N trials` after each change.
+
+If the service is unreachable or returns a 5xx, 408 or 429 response, the last
+good view and the credential stay. The header shows `Offline — retrying in Ns`.
+Retries back off from 3 seconds, doubling to at most 60, and the header shows
+`Reconnected` on recovery. A 401 or 403 response stops polling and reports an
+access problem in the header; reconnect from Settings.
+
+While the shell reports a running campaign, the Overview Elapsed value counts up
+every second from the campaign start, measured on the capture's own clock. It
+freezes at the captured value once the campaign completes, pauses, fails or is
+cancelled, and is marked stale while the header shows Offline.
+
+Legends, trial operator cells, the lineage rail and the hero show operators as
+`provider:model`. Operators that share a model share one ink and one legend entry.
+Tooltips, candidate drawers and evidence keep the full operator name.
+
+The URL hash is a shareable link to the current place:
+`#/p/<project>/c/<campaign>/<tab>?candidate=<id>` in shared-service mode and
+`#/c/<campaign>/<tab>?candidate=<id>` for a single store. Every segment is
+URL-encoded. Opening a link signs in first when authentication is on, then shows
+that project, campaign, tab and candidate drawer. An unknown project or campaign
+shows a note and falls back to the newest. Tab and drawer changes replace the
+current history entry; campaign and project changes add one, so Back returns to
+the previous campaign. **Copy link** in the header copies the current URL. The
+hash holds only these identifiers, never a credential. An exported report
+supports `#<tab>` and `#<tab>/candidate/<id>` on its own.
+
 The picker loads up to 100 campaigns at a time. Choose **More campaigns**
 to load the next page when available.
 An empty store shows an empty state. Select a campaign to update the entire
