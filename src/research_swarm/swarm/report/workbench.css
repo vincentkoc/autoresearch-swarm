@@ -849,12 +849,15 @@ body.wb-embedded > .wb-dock { display: none !important; }
   border-right: var(--wb-hairline);
 }
 .op .wb-trials-table thead th:nth-child(-n + 2) { z-index: 3; }
+/* A block button so a long metric name ends in an ellipsis on either alignment. */
 .op .wb-sort {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: block;
   width: 100%;
   min-height: 36px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: inherit;
   padding: 0;
   border: 0;
   background: none;
@@ -864,11 +867,10 @@ body.wb-embedded > .wb-dock { display: none !important; }
   text-transform: inherit;
   cursor: pointer;
 }
-.op th.op-number .wb-sort { justify-content: flex-end; }
 .op .wb-sort:hover, .op th:not([aria-sort=none]) .wb-sort { color: var(--op-ink); }
 .op .wb-sort:focus-visible { outline: 2px solid var(--op-action); outline-offset: -2px; }
-.op th[aria-sort=ascending] .wb-sort::after { content: "\2191"; }
-.op th[aria-sort=descending] .wb-sort::after { content: "\2193"; }
+.op th[aria-sort=ascending] .wb-sort::after { content: " \2191"; }
+.op th[aria-sort=descending] .wb-sort::after { content: " \2193"; }
 .op .wb-trials-table tbody tr { background: none; cursor: pointer; outline: none; }
 .op .wb-trials-table tbody tr:is(:hover, :focus-within) > td { background: var(--op-well); }
 .op .wb-trials-table tbody tr[data-picked] > td {

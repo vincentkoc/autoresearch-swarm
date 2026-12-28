@@ -258,7 +258,10 @@ def test_inline_svg_logos_across_all_overprint_views_and_csp_safety() -> None:
     # model cells use the same fixed slot, reserved whenever any loaded row has marks, and
     # live operators outside the capture still get their ink.
     trials = panel(html, "trials")
-    assert "<button type=button class=wb-sort data-sort=model>Model</button>" in trials
+    assert (
+        "<button type=button class=wb-sort data-sort=model title='Sort by Model'>Model</button>"
+        in trials
+    )
     inks = json.loads(
         unescape(re.search(r"data-trials-table data-inks='([^']*)'", trials)[1])  # type: ignore[index]
     )
@@ -426,4 +429,5 @@ def test_live_campaign_api_and_embedded_view_render_llm_logos(tmp_path: Path) ->
         assert "data-llm='deepseek,mistral'" in view.text
         assert "data-llm='openai'" in view.text
         assert "aria-label='DeepSeek via Mistral'" in view.text
-        assert "data-trials-table" in view.text and "data-sort=model>Model</button>" in view.text
+        assert "data-trials-table" in view.text
+        assert "data-sort=model title='Sort by Model'>Model</button>" in view.text

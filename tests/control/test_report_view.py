@@ -887,6 +887,8 @@ def test_trials_view_is_one_sortable_table_over_every_captured_candidate() -> No
     section = trials.split("<section class='wb-panel wb-trials wb-table-panel'", 1)[1]
     assert "data-direction=minimize data-metric='loss' data-reference='candidate-0'" in section
     heads = re.findall(r"<th scope=col class='[^']+'([^>]*)>(?:<button[^>]*>)?([^<]*)<", section)
+    # A long metric name ends in an ellipsis; its button says the whole name.
+    assert "title='Sort by Loss'>Loss</button>" in section
     assert [label for _, label in heads] == [
         "#",
         "Candidate",
@@ -900,7 +902,7 @@ def test_trials_view_is_one_sortable_table_over_every_captured_candidate() -> No
         "Gen \u00b7 parent",
     ]
     # Every column but key metrics sorts; rank is the opening order.
-    assert re.findall(r"data-sort=(\w+)>", section) == [
+    assert re.findall(r"data-sort=(\w+) title='Sort by [^']+'>", section) == [
         "rank",
         "cand",
         "model",

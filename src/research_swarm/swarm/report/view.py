@@ -3240,7 +3240,8 @@ def _trials_table(
         f"<th scope=col class='{cls}'"
         + (
             f" data-sort-key={key} aria-sort={'ascending' if key == 'rank' else 'none'}>"
-            f"<button type=button class=wb-sort data-sort={key}>{_e(label)}</button>"
+            f"<button type=button class=wb-sort data-sort={key} title='Sort by {_e(label)}'>"
+            f"{_e(label)}</button>"
             if key
             else f">{_e(label)}"
         )
