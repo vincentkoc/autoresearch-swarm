@@ -610,6 +610,8 @@ async function testLineageZoom(cdp, width) {
     await cdp.evaluate("document.querySelector('[data-panel=lineage] .wb-lineage').scrollIntoView({block: 'start'})");
     await viewShot(cdp, `lineage-fit-${width}.png`);
   }
+  // Re-measure: the example screenshot may have scrolled the graph into view.
+  state = await read();
   const before = state.zoom;
   await cdp.send('Input.dispatchMouseEvent', {type: 'mouseWheel', x: state.cx, y: state.cy,
     deltaX: 0, deltaY: -40, modifiers: 2});
