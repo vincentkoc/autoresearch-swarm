@@ -814,7 +814,9 @@ async function main() {
       id: document.querySelector('#candidate-drawer [data-drawer-id]').textContent,
     })`), {lineage: true, open: true, id: 'synthetic-run-A-candidate-3'}, 'Report deep link');
     await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
-    assert.equal(await cdp.evaluate('location.hash'), '#lineage', 'Closing the drawer updates the hash');
+    // The dialog's close event is queued, so wait for it rather than racing it.
+    await waitUntil(async () => await cdp.evaluate('location.hash') === '#lineage',
+      'Closing the drawer updates the hash');
     await cdp.evaluate("document.querySelector('[data-tab=brain]').click()");
     assert.equal(await cdp.evaluate('location.hash'), '#brain', 'Tab changes update the hash');
     await cdp.evaluate("document.querySelector('.chart-node, .wb-rank-row').click()");
