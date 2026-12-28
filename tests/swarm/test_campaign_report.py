@@ -425,3 +425,172 @@ def test_resume_keeps_distinct_prices_and_nonprice_json_immutable(tmp_path: Path
         with pytest.raises(ValueError, match="different spec"):
             reopened.create_campaign(replace(restored, options={"setting": 1.0}))
         assert tuple(db.iterdump()) == before
+
+
+def test_focus_reserves_old_receipts_and_ancestor_measurements(tmp_path: Path) -> None:
+    from tests.control.test_report_view import records
+
+    database = tmp_path / "queue.sqlite"
+    queue = SQLiteStore(database)
+    queue.create_campaign(spec(max_trials=200, max_attempts=1))
+    focus_id = "64ed10c9-61fe-49aa-8d73-c1d248914a3b"
+    for index in range(1, 121):
+        item = trial(index)
+        if index == 4:
+            item = replace(
+                item,
+                candidate=replace(
+                    trial(4).candidate,
+                    candidate_id=focus_id,
+                    parents=("candidate-3", "missing-parent"),
+                ),
+            )
+        if index == 5:
+            item = replace(
+                item,
+                candidate=replace(
+                    trial(4).candidate,
+                    candidate_id=focus_id,
+                    parents=("candidate-3", "missing-parent"),
+                ),
+                seed=3,
+            )
+        if index == 6:
+            item = replace(
+                item,
+                candidate=replace(
+                    trial(4).candidate,
+                    candidate_id=focus_id,
+                    parents=("candidate-3", "missing-parent"),
+                ),
+                fidelity=0.5,
+            )
+        queue.submit(item)
+        attempt = queue.claim("test", "worker")
+        assert attempt is not None
+        assert queue.report(
+            Result(
+                attempt=attempt,
+                status="failed" if index in (3, 5) else "ok",
+                metrics={} if index in (3, 5) else {"loss": 200 - index},
+                feedback={"summary": f"receipt {index}"},
+            )
+        )
+    ordinary = capture(database, "test")
+    assert not any(
+        r["data"]["candidate_id"] == focus_id and r["comparison_digest"] == "campaign:test"
+        for r in ordinary["recent_evaluations"]
+    )
+    ordinary_metric = MetricDefinition.model_validate(
+        ordinary["research"]["objective"]["primary_metric"]
+    )
+    assert not records(
+        render_report_html(
+            [ordinary],
+            comparison_digest="campaign:test",
+            metric=ordinary_metric,
+        )
+    )[focus_id]["score"]
+    focused = capture(database, "test", focus_candidate=focus_id, comparison_digest="campaign:test")
+    evidence = {r["data"]["trial_id"]: r for r in focused["recent_evaluations"]}
+    assert evidence["test-4"]["data"]["candidate_id"] == focus_id
+    assert evidence["test-5"]["data"]["status"] == "failed"
+    assert evidence["test-3"]["data"]["status"] == "failed"
+    assert len(evidence) <= 50 and len(focused["research"]["candidates"]["items"]) <= 50
+    assert focused["projection"]["focus_candidate"] == focus_id
+    assert "missing-parent" in focused["projection"]["known_missing_ancestors"]
+    for digest, baseline in ordinary["research"]["baselines"].items():
+        assert focused["research"]["baselines"][digest] == baseline
+        assert any(r["id"] == baseline["evaluation_id"] for r in evidence.values())
+    assert "test-120" in evidence  # global best anchor retained
+    metric = MetricDefinition.model_validate(focused["research"]["objective"]["primary_metric"])
+    recs = records(
+        render_report_html(
+            [focused],
+            comparison_digest="campaign:test",
+            metric=metric,
+        )
+    )
+    assert recs[focus_id]["score"] == "196"
+    assert recs[focus_id]["receipt"]["trial_id"] == "test-4"
+    assert recs["candidate-3"]["status"] == "failed"
+    assert not recs["candidate-3"]["score"]
+    assert "missing-parent" not in recs
+    screen = capture(
+        database,
+        "test",
+        focus_candidate=focus_id,
+        comparison_digest="fidelity:0.5:campaign:test",
+    )
+    recs = records(
+        render_report_html(
+            [screen],
+            comparison_digest="fidelity:0.5:campaign:test",
+            metric=metric,
+        )
+    )
+    assert recs[focus_id]["receipt"]["trial_id"] == "test-6"
+    assert recs[focus_id]["score"] == "194"
+    assert not recs["candidate-3"]["score"]
+    missing = capture(database, "test", focus_candidate=focus_id[:8])
+    assert focus_id[:8] in missing["projection"]["known_missing_ancestors"]
+    assert focus_id[:8] not in {c["id"] for c in missing["research"]["candidates"]["items"]}
+    with pytest.raises(ValueError, match="Comparison digest"):
+        capture(database, "test", comparison_digest="fidelity:0.50:campaign:test")
+
+
+def test_deep_focus_projection_keeps_fixed_limits_and_anchor_receipts(tmp_path: Path) -> None:
+    database = tmp_path / "deep.sqlite"
+    queue = SQLiteStore(database)
+    queue.create_campaign(spec(max_trials=100))
+    for index in range(1, 81):
+        item = trial(index)
+        item = replace(
+            item,
+            candidate=replace(
+                item.candidate,
+                parents=(f"candidate-{index - 1}",) if index > 1 else ("absent",),
+            ),
+        )
+        queue.submit(item)
+        attempt = queue.claim("test", "worker")
+        assert attempt is not None
+        assert queue.report(Result(attempt=attempt, status="ok", metrics={"loss": 100 - index}))
+    queue.select("test", "test-40", score=60, replicates=1)
+    focused = capture(database, "test", focus_candidate="candidate-24")
+    receipts = {r["data"]["trial_id"] for r in focused["recent_evaluations"]}
+    assert {"test-1", "test-40", "test-80", "test-24", "test-23"} <= receipts
+    assert len(receipts) <= 50
+    assert len(focused["research"]["candidates"]["items"]) <= 50
+    assert focused["projection"]["focus_receipts"] == 18
+    assert focused["projection"]["focus_ancestry_pending"] > 0
+    assert focused["projection"]["ancestry_checks"] <= 100
+    assert focused["evaluation_window"]["complete"] is False
+
+
+def test_focus_on_omitted_cohort_preserves_existing_anchors(tmp_path: Path) -> None:
+    database = tmp_path / "cohorts.sqlite"
+    queue = SQLiteStore(database)
+    queue.create_campaign(spec(max_trials=100))
+    for index in range(1, 73):
+        item = replace(trial(index), fidelity=float((index - 1) % 12 + 1))
+        queue.submit(item)
+        attempt = queue.claim("test", "worker")
+        assert attempt is not None
+        assert queue.report(Result(attempt=attempt, status="ok", metrics={"loss": 100 - index}))
+    ordinary = capture(database, "test")
+    assert 5.0 not in ordinary["projection"]["anchor_fidelities"]
+    focused = capture(
+        database,
+        "test",
+        focus_candidate="candidate-5",
+        comparison_digest="fidelity:5.0:campaign:test",
+    )
+    assert set(ordinary["projection"]["anchor_fidelities"]) <= set(
+        focused["projection"]["anchor_fidelities"]
+    )
+    ids = {r["id"] for r in focused["recent_evaluations"]}
+    assert all(b["evaluation_id"] in ids for b in ordinary["research"]["baselines"].values())
+    assert len(ids) <= 50
+    assert len(focused["research"]["candidates"]["items"]) <= 50
+    assert any(r["data"]["trial_id"] == "test-5" for r in focused["recent_evaluations"])

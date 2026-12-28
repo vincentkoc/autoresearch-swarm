@@ -41,6 +41,62 @@ Standalone local execution (`research run`, `research swarm run`, `research serv
   - `created`, `running`, `paused`, or `failed` -> `cancel` -> `cancelled` (terminal; rejects `start`, `resume`, and candidate submission with `409`)
 - `GET .../artifacts` and `GET .../artifacts/{artifact_id}` serve only verified content-addressed files inside that campaign's `swarm.sqlite.files` directory with an `X-Artifact-SHA256` header (`sha256:<64-hex>`). `ResearchClient.download_campaign_artifact()` verifies the SHA-256 digest before atomically moving the file into place.
 
+## Authenticated review evidence
+
+All review routes use the existing project bearer/admin authorization and resolve
+the campaign through that project's registry before opening its database. Successful
+responses use `Cache-Control: no-store`. Unknown campaigns, candidates, or trials
+return `404`; missing/invalid tokens return `401` and another project's token
+returns `403`.
+
+- `GET /v1/projects/{project_id}/campaigns/{campaign_id}/candidate?identifier=...`
+  uses the same exact ID / campaign-wide alias resolution as `CampaignReader.candidate`.
+  Exact IDs take precedence. An ambiguous base alias returns `400` with the
+  disambiguated IDs/aliases in `detail`; unknown identifiers return `404`.
+  The response is `{campaign_id, candidate_id, candidate_alias, candidate}`.
+  `candidate` is the full stored JSON recipe, including params, parents, operator,
+  family, text, diff, source_revision, seed, and fidelity where stored. It is not a
+  diff preview or a bounded report projection.
+- `GET /v1/projects/{project_id}/campaigns/{campaign_id}/trials/{trial_id}/evidence?limit=25&cursor=...`
+  returns exactly `{campaign_id, trial_id, candidate, trial, attempts, total, next_cursor}`:
+  - `campaign_id`, `trial_id`: the requested durable identities.
+  - `candidate`: the complete stored candidate JSON, without projected aliases.
+  - `trial`: the stored trial record: `trial_id`, `campaign_id`, `candidate_id`,
+    `seed`, `fidelity`, `status`, and `attempt_count`.
+  - `attempts`: an array ordered by increasing attempt `number`, containing each
+    stored record's `attempt_id`, `trial_id`, `number`, `worker_id`,
+    `started_at`, `heartbeat_at`, `reserve`, `cost`, and `observation`.
+    Timestamps remain UTC epoch seconds. `observation` is decoded stored JSON,
+    or `null` while unfinished. Failed, lost, and successful attempts all appear.
+    Stored observation fields include `status`, `metrics`, `error`, `logs`,
+    `feedback`, `failure_class`, `cost`, `input_tokens`, `output_tokens`,
+    `peak_vram_mib`, and `elapsed_seconds` where recorded. Historical missing
+    fields remain absent; arbitrary additional diagnostic keys and nested feedback
+    are preserved. Nothing is summarized, truncated, or inferred.
+  - `total`: the number of attempts in the cursor's bounded traversal, including
+    those on preceding pages; not the number of successful trials.
+  - `next_cursor`: an opaque continuation string, or `null` after the last page.
+
+Page size defaults to 25 and must be 1–100 (`422` outside that range). Cursors
+bind to project, campaign, and trial and pin the highest attempt number visible
+on the initial request. Malformed or mismatched cursors return `400` (overlong
+query strings return `422`). Changing page size is allowed. Later retries do not
+extend an existing traversal; omit the cursor to refresh. Each response is read
+in one SQLite transaction, but multiple pages are **not** a historical snapshot:
+an unfinished observation may finish and the trial state may change between pages.
+An empty trial returns `attempts: []`, `total: 0`, `next_cursor: null`.
+
+These endpoints read saved evidence only; they do not load configuration, token
+files, environment values, or arbitrary artifact paths into the response. Evidence
+itself is unredacted: workloads must not write secrets into candidate text, logs,
+or feedback. Page size bounds record count, not bytes per record. The API cannot
+recover diagnostics already discarded by a producer. No campaign schema changes
+or migrations are performed by these readers.
+
+Use the existing `GET .../events?after=...&campaign_after=...&limit=...` route for
+the separately paginated lifecycle and campaign event streams; trial evidence
+does not duplicate events or imply a new feedback-submission endpoint.
+
 ## Running behind private HTTPS / Tailscale
 
 Bind the service to loopback (`127.0.0.1:8765`) under a dedicated service account and terminate TLS with Tailscale Serve or a private reverse proxy. See:
@@ -49,3 +105,18 @@ Bind the service to loopback (`127.0.0.1:8765`) under a dedicated service accoun
 - [`examples/service/autoresearch-swarm.service`](../examples/service/autoresearch-swarm.service)
 
 `ResearchClient.connect()` and `research service` enforce HTTPS for all non-loopback controller URLs.
+
+
+### Reviewing saved campaign evidence
+
+The service workbench selects the newest created campaign, not the alphabetically
+first ID. The campaign picker includes lifecycle state and loads additional runs
+on demand. Existing API callers retain ID ordering unless they request
+`order=newest`; newest-first cursors are scoped to the project and ordering.
+
+Use **Evidence** for full stored candidate/trial payloads, paged attempt history,
+full event payloads, run results, budgets, snapshot omission metadata, and artifact
+inventory. Report drawers offer bounded previews; missing producer provenance is
+not reconstructed. Switching project or disconnecting clears the evidence view.
+All reads remain bearer-authenticated in the parent shell; credentials are never
+sent to the report iframe or placed in links, browser storage, or downloaded HTML.

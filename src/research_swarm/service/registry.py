@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -322,21 +324,76 @@ class ServiceRegistry:
         return dict(row)
 
     def list_project(
-        self, project_id: str, *, cursor: str | None = None, limit: int = 100
+        self,
+        project_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+        order: Literal["id", "newest"] = "id",
     ) -> dict[str, Any]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
+        if order not in {"id", "newest"}:
+            raise ValueError("Unknown campaign order")
+        params: list[Any] = [project_id]
+        where = "project_id=?"
+        if order == "id":
+            if cursor and cursor.startswith("newest:"):
+                raise ValueError("Cursor order mismatch")
+            where += " AND campaign_id > ?"
+            params.append(cursor or "")
+            ordering = "campaign_id"
+        else:
+            ordering = "created_at DESC, campaign_id DESC"
+            if cursor:
+                try:
+                    if len(cursor) > 2048 or not cursor.startswith("newest:"):
+                        raise ValueError("Invalid campaign cursor")
+                    data = json.loads(base64.urlsafe_b64decode(cursor[7:]))
+                    if (
+                        not isinstance(data, dict)
+                        or data.get("project") != project_id
+                        or data.get("order") != "newest"
+                        or type(data.get("at")) not in (int, float)
+                        or not isinstance(data.get("id"), str)
+                    ):
+                        raise ValueError("Invalid campaign cursor scope")
+                    timestamp = float(data["at"])
+                    if not math.isfinite(timestamp) or not 0 <= timestamp <= 2**63 - 1:
+                        raise ValueError("Invalid campaign cursor timestamp")
+                    where += " AND (created_at < ? OR (created_at = ? AND campaign_id < ?))"
+                    params.extend([timestamp, timestamp, data["id"]])
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                    raise ValueError("Invalid campaign cursor") from exc
+        params.append(limit + 1)
         with _connect(self.path) as db:
             rows = db.execute(
-                "SELECT * FROM service_campaigns WHERE project_id=? AND campaign_id > ? "
-                "ORDER BY campaign_id LIMIT ?",
-                (project_id, cursor or "", limit + 1),
+                f"SELECT * FROM service_campaigns WHERE {where} ORDER BY {ordering} LIMIT ?",
+                params,
             ).fetchall()
         page = rows[:limit]
+        next_cursor = None
+        if len(rows) > limit:
+            last = page[-1]
+            if order == "id":
+                next_cursor = last["campaign_id"]
+            else:
+                data = {
+                    "project": project_id,
+                    "order": "newest",
+                    "at": last["created_at"],
+                    "id": last["campaign_id"],
+                }
+                next_cursor = (
+                    "newest:"
+                    + base64.urlsafe_b64encode(
+                        json.dumps(data, separators=(",", ":")).encode()
+                    ).decode()
+                )
         return {
             "project_id": project_id,
             "items": [public_campaign_view(dict(row)) for row in page],
-            "next_cursor": page[-1]["campaign_id"] if len(rows) > limit else None,
+            "next_cursor": next_cursor,
         }
 
     def events(

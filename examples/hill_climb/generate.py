@@ -4,7 +4,7 @@ import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from research_swarm.api.campaign_ui import campaign_shell
+from research_swarm.api.campaign_ui import campaign_shell, service_html
 from research_swarm.swarm.records import JsonObject, MetricDefinition
 from research_swarm.swarm.report.plot import render_hill_climb_svg
 from research_swarm.swarm.report.view import render_report_html
@@ -178,6 +178,7 @@ def main() -> None:
         encoding="utf-8",
     )
     html.with_name("synthetic-server-shell.html").write_text(campaign_shell(), encoding="utf-8")
+    html.with_name("synthetic-service-shell.html").write_text(service_html(), encoding="utf-8")
 
 
 if __name__ == "__main__":

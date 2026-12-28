@@ -8,7 +8,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -50,6 +50,7 @@ from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Direction
 from research_swarm.swarm.private_files import private_state_directory
 from research_swarm.swarm.records import MetricDefinition
 from research_swarm.swarm.report import CampaignReader, capture
+from research_swarm.swarm.report.evidence import trial_evidence
 from research_swarm.swarm.report.view import render_report_html
 from research_swarm.swarm.spec import validate_seed
 from research_swarm.swarm.store import SearchWorkLimit
@@ -429,7 +430,7 @@ def service_app(
     @app.exception_handler(ValueError)
     async def value_error_handler(_request: Request, error: ValueError) -> JSONResponse:
         message = str(error)
-        if message.startswith(("Unknown campaign ", "Unknown candidate ")):
+        if message.startswith(("Unknown campaign ", "Unknown candidate ", "Unknown trial ")):
             status = 404
         elif message == "Trial budget exhausted" or message.startswith("Conflicting "):
             status = 409
@@ -568,8 +569,11 @@ def service_app(
         request: Request,
         cursor: str | None = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        order: Literal["id", "newest"] = "id",
     ) -> dict[str, Any]:
-        return registry.list_project(project_for(request).project_id, cursor=cursor, limit=limit)
+        return registry.list_project(
+            project_for(request).project_id, cursor=cursor, limit=limit, order=order
+        )
 
     @app.get("/v1/projects/{project_id}/campaigns/{campaign_id}", dependencies=protected)
     def get_campaign(campaign_id: str, request: Request) -> dict[str, Any]:
@@ -638,7 +642,17 @@ def service_app(
             raise ValueError(f"Unknown report tab {tab!r}")
         _, db_path = _campaign_db(project_for(request), campaign_id)
         reader = CampaignReader(db_path)
-        result = capture(reader.database, campaign_id, focus_candidate=focus or None)
+        try:
+            result = capture(
+                reader.database,
+                campaign_id,
+                focus_candidate=focus or None,
+                comparison_digest=cohort,
+            )
+        except ValueError as error:
+            if str(error) == "Comparison digest does not match a campaign cohort":
+                raise ValueError("Unknown campaign comparison cohort") from error
+            raise
         if cohort is None and len(result["observed_cohorts"]) > 1:
             raise ValueError("Select a cohort from the campaign snapshot")
         selected_cohort = result["comparison_digest"] if cohort is None else cohort
@@ -654,6 +668,7 @@ def service_app(
                 metric=metric,
                 title=campaign_id,
                 embedded=embed,
+                initial_tab=tab or "overview",
             ),
             headers={
                 "Content-Security-Policy": campaign_ui.report_csp(),
@@ -680,6 +695,29 @@ def service_app(
     ) -> dict[str, Any]:
         _, db_path = _campaign_db(project_for(request), campaign_id)
         return CampaignReader(db_path).trials(campaign_id, cursor, limit, q, status, fidelity)
+
+    @app.get("/v1/projects/{project_id}/campaigns/{campaign_id}/candidate", dependencies=protected)
+    def campaign_candidate(
+        campaign_id: str,
+        request: Request,
+        identifier: Annotated[str, Query(min_length=1)],
+    ) -> dict[str, Any]:
+        _, db_path = _campaign_db(project_for(request), campaign_id)
+        return CampaignReader(db_path).candidate(campaign_id, identifier)
+
+    @app.get(
+        "/v1/projects/{project_id}/campaigns/{campaign_id}/trials/{trial_id}/evidence",
+        dependencies=protected,
+    )
+    def campaign_trial_evidence(
+        campaign_id: str,
+        trial_id: str,
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=100)] = 25,
+        cursor: Annotated[str | None, Query(max_length=2048)] = None,
+    ) -> dict[str, Any]:
+        _, db_path = _campaign_db(project_for(request), campaign_id)
+        return trial_evidence(db_path, campaign_id, trial_id, limit=limit, cursor=cursor)
 
     @app.get("/v1/projects/{project_id}/campaigns/{campaign_id}/events", dependencies=protected)
     def campaign_events(

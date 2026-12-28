@@ -293,6 +293,7 @@ def _projection(
     declared: float,
     total: int,
     focus: str | None,
+    comparison_digest: str | None,
 ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], dict[str, Any]]:
     """Bound Python payload decoding; SQLite still scans scalar history for anchors/sample."""
     source = (
@@ -302,12 +303,78 @@ def _projection(
         "JOIN swarm_attempts a ON a.attempt_id=e.attempt_id "
         "WHERE e.campaign_id=? AND t.campaign_id=? AND e.kind='finished'"
     )
+    focus_fidelity = declared
+    if comparison_digest is None:
+        default_cohort = db.execute(
+            "SELECT t.fidelity FROM swarm_events e JOIN swarm_trials t USING(trial_id) "
+            "WHERE e.campaign_id=? AND t.campaign_id=? AND e.kind IN ('finished','selected') "
+            "GROUP BY t.fidelity ORDER BY t.fidelity=? DESC, t.fidelity DESC LIMIT 1",
+            (campaign, campaign, declared),
+        ).fetchone()
+        if default_cohort:
+            focus_fidelity = float(default_cohort[0])
+    elif comparison_digest != f"campaign:{campaign}":
+        prefix, suffix = "fidelity:", f":campaign:{campaign}"
+        try:
+            value = float(comparison_digest.removeprefix(prefix).removesuffix(suffix))
+        except ValueError:
+            raise ValueError("Comparison digest does not match a campaign cohort") from None
+        if comparison_digest != f"{prefix}{value}{suffix}" or value == declared:
+            raise ValueError("Comparison digest does not match a campaign cohort")
+        match = db.execute(
+            "SELECT fidelity FROM swarm_trials WHERE campaign_id=? AND fidelity=? LIMIT 1",
+            (campaign, value),
+        ).fetchone()
+        if match is None:
+            raise ValueError("Comparison digest does not match a campaign cohort")
+        focus_fidelity = value
+    focus_digest = (
+        f"campaign:{campaign}"
+        if focus_fidelity == declared
+        else f"fidelity:{focus_fidelity}:campaign:{campaign}"
+    )
+    columns = (
+        "SELECT candidate_id, json_extract(payload,'$.parents') AS parents, "
+        "json_extract(payload,'$.operator') AS operator, "
+        "json_extract(payload,'$.family') AS family, "
+        "json_extract(payload,'$.diff') AS diff, "
+        "json_extract(payload,'$.params') AS params FROM swarm_candidates "
+        "WHERE campaign_id=? "
+    )
+    # Reserve a finite focus ancestry window before recency fills the projection.
+    # IDs are canonical and edges come only from stored parents; no alias/prefix inference.
+    focus_rows: dict[str, sqlite3.Row] = {}
+    focus_pending = [focus] if focus else []
+    focus_checked: set[str] = set()
+    focus_missing: list[str] = []
+    while focus_pending and len(focus_rows) < 18 and len(focus_checked) < 100:
+        cid = focus_pending.pop(0)
+        if cid in focus_checked:
+            continue
+        focus_checked.add(cid)
+        candidate = db.execute(columns + "AND candidate_id=?", (campaign, cid)).fetchone()
+        if candidate is None:
+            focus_missing.append(cid)
+            continue
+        focus_rows[cid] = candidate
+        focus_pending.extend(
+            p
+            for p in json.loads(candidate["parents"] or "[]")[:64]
+            if p not in focus_checked and p not in focus_pending
+        )
     cohorts = db.execute(
         "SELECT fidelity FROM swarm_trials WHERE campaign_id=? GROUP BY fidelity "
         "ORDER BY fidelity=? DESC, fidelity=(SELECT fidelity FROM swarm_trials "
         "WHERE campaign_id=? AND trial_id=?) DESC, fidelity DESC LIMIT 8",
         (campaign, declared, campaign, selected),
     ).fetchall()
+    if focus and focus_fidelity not in {row["fidelity"] for row in cohorts}:
+        cohorts.extend(
+            db.execute(
+                "SELECT DISTINCT fidelity FROM swarm_trials WHERE campaign_id=? AND fidelity=?",
+                (campaign, focus_fidelity),
+            ).fetchall()
+        )
     ids: dict[int, None] = {}
     baselines: dict[float, str] = {}
     selected_receipt = db.execute(
@@ -346,12 +413,36 @@ def _projection(
             (campaign, max(1, (total + 7) // 8)),
         )
         ids.update((r["id"], None) for r in samples)
+    focus_receipts: set[int] = set()
+    latest_focus: list[sqlite3.Row] = []
+    for cid in focus_rows:
+        args_focus = (campaign, campaign, cid, focus_fidelity)
+        candidate_source = source + " AND t.candidate_id=? AND t.fidelity=? "
+        latest = db.execute(candidate_source + "ORDER BY e.id DESC LIMIT 1", args_focus).fetchone()
+        best = db.execute(
+            candidate_source + "AND json_extract(a.observation,'$.status')='ok' "
+            "AND json_type(a.observation,?) IN ('integer','real') "
+            f"ORDER BY json_extract(a.observation,?) "
+            f"{'ASC' if direction == 'minimize' else 'DESC'}, e.id LIMIT 1",
+            (*args_focus, "$.metrics." + json.dumps(metric), "$.metrics." + json.dumps(metric)),
+        ).fetchone()
+        primary = best if best is not None else latest
+        if primary is not None:
+            focus_receipts.add(primary["id"])
+        if latest is not None:
+            latest_focus.append(latest)
+    # A later failure is separate evidence, never the metrics paired with a best score.
+    for latest in latest_focus:
+        if len(focus_receipts) >= 18:
+            break
+        focus_receipts.add(latest["id"])
+    ids.update((receipt, None) for receipt in sorted(focus_receipts))
     recent = db.execute(
         "SELECT id FROM swarm_events WHERE campaign_id=? AND kind='finished' "
         "ORDER BY id DESC LIMIT 50",
         (campaign,),
     )
-    cap = 32 if total > 50 else 50
+    cap = max(32, len(ids)) if total > 50 else 50
     for r in recent:
         if len(ids) >= cap:
             break
@@ -370,18 +461,10 @@ def _projection(
         candidate_ids = {selected_candidate[0]: None, **candidate_ids}
     if focus:
         candidate_ids = {focus: None, **candidate_ids}
-    columns = (
-        "SELECT candidate_id, json_extract(payload,'$.parents') AS parents, "
-        "json_extract(payload,'$.operator') AS operator, "
-        "json_extract(payload,'$.family') AS family, "
-        "json_extract(payload,'$.diff') AS diff, "
-        "json_extract(payload,'$.params') AS params FROM swarm_candidates "
-        "WHERE campaign_id=? "
-    )
-    candidates: dict[str, sqlite3.Row] = {}
-    missing: list[str] = []
-    pending = list(candidate_ids)
-    checked: set[str] = set()
+    candidates: dict[str, sqlite3.Row] = dict(focus_rows)
+    missing: list[str] = list(focus_missing)
+    pending = [*focus_pending, *candidate_ids]
+    checked: set[str] = set(focus_checked)
     # Finite breadth-first ancestry expansion, including cycles and nonexistent parents.
     while pending and len(candidates) < 50 and len(checked) < 100:
         cid = pending.pop(0)
@@ -413,6 +496,13 @@ def _projection(
         list(candidates.values()),
         {
             "focus_candidate": focus,
+            "focus_comparison_digest": focus_digest,
+            "focus_ancestry_candidates": len(focus_rows),
+            "focus_ancestry_candidate_limit": 18,
+            "focus_receipts": len(focus_receipts),
+            "focus_receipt_limit": 18,
+            "focus_ancestry_pending": len(set(focus_pending) - focus_checked),
+            "focus_latest_receipts_omitted": sum(row["id"] not in ids for row in latest_focus),
             "candidate_total": count,
             "known_missing_ancestors": missing,
             "ancestry_checks": len(checked),
@@ -425,7 +515,13 @@ def _projection(
     )
 
 
-def capture(database: Path, campaign: str, *, focus_candidate: str | None = None) -> dict[str, Any]:
+def capture(
+    database: Path,
+    campaign: str,
+    *,
+    focus_candidate: str | None = None,
+    comparison_digest: str | None = None,
+) -> dict[str, Any]:
     with _read(database) as db:
         row = _campaign_row(db, campaign, include_selection=True)
         spec = json.loads(row["spec"])
@@ -448,6 +544,7 @@ def capture(database: Path, campaign: str, *, focus_candidate: str | None = None
             declared_fidelity,
             events[2],
             focus_candidate,
+            comparison_digest,
         )
         selected_rows = db.execute(
             "SELECT e.*,t.candidate_id,t.fidelity FROM swarm_events e "
@@ -631,7 +728,7 @@ def capture(database: Path, campaign: str, *, focus_candidate: str | None = None
             "complete": len(finished) == events[2],
             "included": len(finished),
             "omitted": events[2] - len(finished),
-            "policy": "anchors + ordinal sample + recent",
+            "policy": "anchors + ordinal sample + bounded focus evidence + recent",
         },
         "projection": projection,
         "recent_evaluations": observations,

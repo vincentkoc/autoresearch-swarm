@@ -1010,3 +1010,116 @@ def test_report_script_keeps_its_security_invariants() -> None:
     assert not any(tag in {"img", "iframe", "link", "object"} for tag, _ in tags.tags)
     assert not any(key.startswith("on") for _, attrs in tags.tags for key in attrs)
     assert records(hostile)["candidate-1"]["diff"] == attack
+
+
+@pytest.mark.parametrize("tab", ["overview", "trials", "lineage", "brain"])
+def test_initial_tab_is_server_rendered_and_initializes_layout(tab: str) -> None:
+    html = render_report_html(
+        [evidence()],
+        comparison_digest="synthetic-cohort",
+        metric=METRIC,
+        initial_tab=tab,
+        embedded=True,
+    )
+    tags = Tags()
+    tags.feed(html)
+    for _, attrs in tags.tags:
+        if "data-panel" in attrs:
+            assert ("hidden" not in attrs) is (attrs["data-panel"] == tab)
+        if "data-tab" in attrs:
+            active = attrs["data-tab"] == tab
+            assert attrs["aria-selected"] == str(active).lower()
+            assert attrs["tabindex"] == ("0" if active else "-1")
+        if "data-dock-tab" in attrs:
+            assert ("aria-current" in attrs) is (attrs["data-dock-tab"] == tab)
+    assert (
+        "activateTab(document.querySelector('[role=tab][aria-selected=true]').dataset.tab)" in html
+    )
+    assert "data-full-evidence hidden>Full evidence</button>" in html
+    assert "{type: 'swarm-evidence', candidate_id: drawer.cid}" in html
+
+
+def test_initial_tab_rejects_invalid_names() -> None:
+    with pytest.raises(ValueError, match="Initial tab"):
+        render_report_html(
+            [evidence()],
+            comparison_digest="synthetic-cohort",
+            metric=METRIC,
+            initial_tab="<script>",
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("direction", ["minimize", "maximize"])
+def test_candidate_details_bind_one_best_receipt_in_selected_cohort(
+    reverse: bool,
+    direction: str,
+) -> None:
+    value = evidence()
+    rows = []
+    for index, (score, cohort, status, summary) in enumerate(
+        [
+            (2, "synthetic-cohort", "ok", "best receipt"),
+            (3, "synthetic-cohort", "ok", "another seed"),
+            (0, "other-cohort", "ok", "unrelated fidelity"),
+            (2, "synthetic-cohort", "ok", "tied later seed"),
+            (0, "synthetic-cohort", "failed", "later failure"),
+        ]
+    ):
+        row = deepcopy(value["recent_evaluations"][0])
+        row.update(id=f"measure-{index}", eligible=status == "ok", comparison_digest=cohort)
+        row["primary_metric"].update(
+            value=score if direction == "minimize" else -score,
+            direction=direction,
+        )
+        row["commit_event"].update(
+            sequence=index + 1,
+            recorded_at=f"2026-01-01T0{index + 1}:00:00.000Z",
+        )
+        row["data"].update(
+            candidate_id="candidate-0",
+            trial_id=f"trial-{index}",
+            observed_seed=index,
+            status=status,
+            summary=summary,
+            median_ms=10 + index,
+            elapsed_seconds=20 + index,
+            metrics={"diagnostic": 100 + index},
+            case_scores={"check": 1.0 if index == 0 else 0.0},
+        )
+        rows.append(row)
+    value["evaluation_count"] = len(rows)
+    value["recent_evaluations"] = list(reversed(rows)) if reverse else rows
+    metric = METRIC.model_copy(update={"direction": direction})
+    html = render_report_html([value], comparison_digest="synthetic-cohort", metric=metric)
+    rec = records(html)["candidate-0"]
+    assert rec["score"] == ("2" if direction == "minimize" else "-2")
+    assert rec["status"] == "ok"
+    assert rec["receipt"]["evaluation_id"] == "measure-0"
+    assert rec["receipt"]["seed"] == 0
+    assert "best receipt" in rec["summary"]
+    assert "measure-4 · failed; not the measurement displayed above" in rec["summary"]
+    assert "another seed" not in rec["summary"] and "unrelated fidelity" not in rec["summary"]
+    assert "exec 20.00s" in rec["chips"] and "t+1:00:00" in rec["chips"]
+    diagnostic = next(m for m in rec["metrics"] if m["label"] == "Diagnostic")
+    assert diagnostic["text"] == "100"
+    assert rec["tests"]["passed"] == 1
+    assert rec["tests"]["cases"] == [["check", True]]
+
+
+def test_failure_only_and_other_cohort_candidates_have_no_invented_score() -> None:
+    value = evidence()
+    first, second, third = value["recent_evaluations"]
+    first.update(eligible=False)
+    first["data"].update(status="failed", summary="failed here", metrics={"diagnostic": 9})
+    second.update(comparison_digest="other-cohort")
+    recs = records(render(value))
+    failed = recs[first["data"]["candidate_id"]]
+    assert not failed["score"]
+    assert failed["status"] == "failed"
+    assert failed["receipt"]["evaluation_id"] == first["id"]
+    other = recs[second["data"]["candidate_id"]]
+    assert not other["score"]
+    assert other["receipt"]["evaluation_id"] is None
+    assert other["status"] == "unscored"
+    assert other["summary"] == "No captured observation in the selected cohort."
