@@ -65,20 +65,49 @@ def _non_negative_int(value: Any) -> int:
 
 @dataclass
 class UsageTotals:
-    """Thread-safe cumulative request and token counters for a proposer provider."""
+    """Thread-safe cumulative request and token counters for a proposer provider.
+
+    When a model has its own token prices (for example a priority service tier),
+    ``set_prices`` makes ``record`` also accumulate ``cost`` and the tokens it
+    priced, so campaign-wide rates apply only to the remaining tokens.
+    """
 
     requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    priced_input_tokens: int = 0
+    priced_output_tokens: int = 0
+    cost: float = 0.0
 
     def __post_init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
+        self._prices: tuple[float, float] | None = None
+
+    def set_prices(self, input_per_million: float | None, output_per_million: float | None) -> None:
+        """Price this provider's tokens at its own per-million rates (unset means 0)."""
+        rates = (input_per_million or 0.0, output_per_million or 0.0)
+        if any(not math.isfinite(rate) or rate < 0 for rate in rates):
+            raise ValueError("model token prices must be finite and nonnegative")
+        with self._lock:
+            self._prices = rates
+
+    @property
+    def priced(self) -> bool:
+        with self._lock:
+            return self._prices is not None and any(rate > 0 for rate in self._prices)
 
     def record(self, *, requests: int = 1, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        in_tok = max(0, int(input_tokens))
+        out_tok = max(0, int(output_tokens))
         with self._lock:
             self.requests += max(0, int(requests))
-            self.input_tokens += max(0, int(input_tokens))
-            self.output_tokens += max(0, int(output_tokens))
+            self.input_tokens += in_tok
+            self.output_tokens += out_tok
+            if self._prices is not None:
+                input_rate, output_rate = self._prices
+                self.priced_input_tokens += in_tok
+                self.priced_output_tokens += out_tok
+                self.cost += (input_rate * in_tok + output_rate * out_tok) / 1_000_000
 
     def add(self, other: UsageTotals) -> None:
         snap = other.snapshot()
@@ -86,6 +115,9 @@ class UsageTotals:
             self.requests += snap.requests
             self.input_tokens += snap.input_tokens
             self.output_tokens += snap.output_tokens
+            self.priced_input_tokens += snap.priced_input_tokens
+            self.priced_output_tokens += snap.priced_output_tokens
+            self.cost += snap.cost
 
     def snapshot(self) -> UsageTotals:
         with self._lock:
@@ -93,15 +125,24 @@ class UsageTotals:
                 requests=self.requests,
                 input_tokens=self.input_tokens,
                 output_tokens=self.output_tokens,
+                priced_input_tokens=self.priced_input_tokens,
+                priced_output_tokens=self.priced_output_tokens,
+                cost=self.cost,
             )
 
-    def to_dict(self) -> dict[str, int]:
+    def to_dict(self) -> dict[str, int | float]:
+        """Return counters; model-priced fields appear only after priced usage."""
         with self._lock:
-            return {
+            data: dict[str, int | float] = {
                 "requests": self.requests,
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
             }
+            if self.priced_input_tokens or self.priced_output_tokens or self.cost:
+                data["priced_input_tokens"] = self.priced_input_tokens
+                data["priced_output_tokens"] = self.priced_output_tokens
+                data["cost"] = self.cost
+            return data
 
 
 def _normalize_base_url(url: str) -> str:

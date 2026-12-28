@@ -181,6 +181,8 @@ class RunSummary:
     selected: Ranked | None
     top: tuple[Ranked, ...]
     proposer_usage: dict[str, int] | None = None
+    # Usage and effective reasoning/priority per model label for this process run.
+    proposer_models: dict[str, dict[str, Any]] | None = None
 
 
 class SwarmLoop:
@@ -706,12 +708,15 @@ class SwarmLoop:
         record_proposer_usage = getattr(self.store, "record_proposer_usage", None)
         read_store_usage = getattr(self.store, "proposer_usage", None)
         read_spent_cost = getattr(self.store, "spent_cost", None)
+        read_model_priced = getattr(proposer, "proposer_priced", None)
+        read_model_usage = getattr(proposer, "proposer_usage_by_model", None)
         proposer_priced = callable(read_usage) and (
             (s.price_per_million_input_tokens or 0.0) > 0.0
             or (s.price_per_million_output_tokens or 0.0) > 0.0
+            or (callable(read_model_priced) and bool(read_model_priced()))
         )
 
-        def _read_proposer_counts() -> tuple[int, int, int] | None:
+        def _read_proposer_counts() -> tuple[int, int, int, int, int, float] | None:
             if not callable(read_usage):
                 return None
             raw = read_usage()
@@ -719,31 +724,33 @@ class SwarmLoop:
                 int(raw.get("requests", 0)),
                 int(raw.get("input_tokens", 0)),
                 int(raw.get("output_tokens", 0)),
+                int(raw.get("priced_input_tokens", 0)),
+                int(raw.get("priced_output_tokens", 0)),
+                float(raw.get("cost", 0.0)),
             )
 
-        initial_counts = _read_proposer_counts()
-        prev_requests, prev_in, prev_out = (
-            initial_counts if initial_counts is not None else (0, 0, 0)
-        )
+        prev_counts = _read_proposer_counts() or (0, 0, 0, 0, 0, 0.0)
 
         def _flush_proposer_usage() -> None:
-            nonlocal prev_requests, prev_in, prev_out
+            nonlocal prev_counts
             current = _read_proposer_counts()
             if current is None:
                 return
-            cur_req, cur_in, cur_out = current
-            d_req = max(0, cur_req - prev_requests)
-            d_in = max(0, cur_in - prev_in)
-            d_out = max(0, cur_out - prev_out)
-            prev_requests, prev_in, prev_out = cur_req, cur_in, cur_out
+            d_req, d_in, d_out, d_priced_in, d_priced_out = (
+                max(0, cur - prev) for cur, prev in zip(current[:5], prev_counts[:5], strict=True)
+            )
+            d_model_cost = max(0.0, current[5] - prev_counts[5])
+            prev_counts = current
             if not (d_req or d_in or d_out) or not callable(record_proposer_usage):
                 return
+            # Model-priced tokens carry their own cost; campaign rates price the rest.
+            campaign_cost = _price(s, 0.0, max(0, d_in - d_priced_in), max(0, d_out - d_priced_out))
             record_proposer_usage(
                 s.campaign_id,
                 requests=d_req,
                 input_tokens=d_in,
                 output_tokens=d_out,
-                cost=_price(s, 0.0, d_in, d_out),
+                cost=campaign_cost + d_model_cost,
             )
 
         def _cost_exhausted() -> bool:
@@ -944,4 +951,5 @@ class SwarmLoop:
             self.incumbent,
             tuple(self.population.top()),
             self._collect_proposer_usage(read_usage, read_store_usage),
+            (read_model_usage() or None) if callable(read_model_usage) else None,
         )
