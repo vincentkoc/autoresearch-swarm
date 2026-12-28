@@ -7,6 +7,12 @@
   with project-scoped keyset pagination; retain alphabetical ordering for existing API
   clients. Cover shared-service admin/project navigation and mobile tabs in browser CI.
 
+- Add authenticated shared-service candidate lookup and paginated trial evidence APIs
+  for reviewing complete stored recipes and all failed/lost/successful attempts,
+  including unabridged observations, feedback, logs, metrics, and usage. Read-only
+  project/campaign/trial-scoped traversal preserves historical diagnostics and
+  existing ambiguity-aware aliases without changing the campaign schema.
+
 - Add opt-in shared-service `admin_token_file` support with `GET /v1/projects` and a live
   project switcher in the Overprint web workbench (leave Project ID blank when connecting with
   an admin key), preserving strict per-project isolation for project tokens.
