@@ -9,6 +9,9 @@ max_active_campaigns: 4
 poll_interval_seconds: 0.25
 shutdown_grace_seconds: 10.0
 lease_seconds: 30.0
+# Remote attempts without a worker heartbeat for this long are requeued under the
+# same trial ID (see "Remote workers" in docs/service-mode.md).
+worker_lease_seconds: 60.0
 # Bearer authentication is on by default. Set false only on a trusted private network
 # (e.g. tailnet-only Tailscale Serve): every route then acts with admin scope.
 require_auth: true
@@ -28,12 +31,39 @@ runners:
     # Forward only explicitly required non-secret/service variables.
     env_allowlist: []
 
+  # Trials run on enrolled workers (for example Macs) that connect out to this
+  # service. The service keeps campaign state, search, budgets and leases and makes
+  # no model API calls; workers propose with their own provider credentials.
+  mac-llm:
+    execution: remote
+    worker_labels: [macos-arm64]
+    # Runs on the worker, in its export of the pinned commit.
+    command: [python3, eval.py]
+    apply_diff: true
+    evaluation_mode: direct
+    max_workers: 4
+    max_trials: 200
+    max_attempts: 2
+    trial_timeout_seconds: 600.0
+    proposal_timeout_seconds: 300.0
+    max_hours: 24.0
+    search:
+      objective: Make train.py reach a lower validation loss.
+      path: train.py
+      program_file: program.md
+      operators: [llm-code-diff, llm-code-crossover]
+      # Names only. Endpoints and keys are resolved on each worker.
+      models:
+        - anthropic:claude-sonnet-4-5
+        - openai:gpt-5
+
 projects:
   example-project:
     workspace: /var/lib/autoresearch-swarm/repos/example-project
     token_file: /etc/autoresearch-swarm/tokens/example-project.token
     allowed_runners:
       - cpu-python
+      - mac-llm
     default_runner: cpu-python
     max_active_campaigns: 2
     max_trials_limit: 50
@@ -49,3 +79,9 @@ projects:
     # Accept read-only campaigns published by machines running them locally.
     allow_published: false
     max_published_bytes: 268435456
+    # Pull workers for remote runners. One bearer per worker, or worker_id "*" for a
+    # pool sharing one bearer. labels caps what a worker may claim with.
+    workers:
+      - worker_id: studio-macos-arm64
+        token_file: /etc/autoresearch-swarm/tokens/example-project-studio.worker-token
+        labels: [macos-arm64]
