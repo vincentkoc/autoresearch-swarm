@@ -599,7 +599,41 @@ class SearchPortfolio:
         if self.program_evolver is not None:
             self._broadcast_research_program(self.program_evolver.prompt_text())
 
-    def proposer_usage(self) -> dict[str, int]:
+    def _model_providers(self) -> dict[str, Any]:
+        """Map each ``op@label`` model label to its shared provider, in arm order."""
+        providers: dict[str, Any] = {}
+        for name, op in self.operators.items():
+            _, has_label, label = name.partition("@")
+            generate = getattr(op, "generate", None)
+            if has_label and isinstance(getattr(generate, "usage", None), UsageTotals):
+                providers.setdefault(label, generate)
+        return providers
+
+    def proposer_priced(self) -> bool:
+        """Whether any model arm prices its own tokens."""
+        return any(provider.usage.priced for provider in self._model_providers().values())
+
+    def proposer_usage_by_model(self) -> dict[str, dict[str, Any]]:
+        """Return this process's usage per model label with its effective settings."""
+        breakdown: dict[str, dict[str, Any]] = {}
+        seen: set[int] = set()
+        for label, provider in self._model_providers().items():
+            usage: UsageTotals = provider.usage
+            if id(usage) in seen:
+                continue
+            seen.add(id(usage))
+            settings = getattr(provider, "settings", None)
+            entry: dict[str, Any] = {
+                "provider": getattr(settings, "provider", "") or None,
+                "model": getattr(provider, "model", None),
+                "reasoning": getattr(settings, "reasoning", None),
+                "priority": getattr(settings, "priority", "default"),
+            }
+            entry.update(usage.to_dict())
+            breakdown[label] = entry
+        return breakdown
+
+    def proposer_usage(self) -> dict[str, int | float]:
         totals = UsageTotals()
         seen_providers: set[int] = set()
         for op in self.operators.values():

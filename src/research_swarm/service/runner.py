@@ -122,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             "selected_score": selected.get("score") if isinstance(selected, dict) else None,
             "confirmed_score": report.get("confirmed_score"),
             "proposer_usage": report.get("proposer_usage"),
+            "proposer_models": report.get("proposer_models"),
         }
     _write_result(
         result_path,

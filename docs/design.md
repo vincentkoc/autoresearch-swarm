@@ -394,6 +394,68 @@ highest-yielding provider/operator combinations. Bundled skills under `skills/`
 (`swarm-setup`, `swarm-run`, `swarm-inspect`) guide external coding agents through
 campaign setup, execution, and result inspection.
 
+#### Reasoning effort and service priority per model
+
+A `search.models` entry is either a plain `provider:model` string or a mapping. A
+mapping can set `reasoning` (`none` | `minimal` | `low` | `medium` | `high` |
+`xhigh`) and `priority` (`default` | `flex` | `fast` | `ultrafast`). It can also set
+its own `price_per_million_input_tokens` and `price_per_million_output_tokens`:
+
+```yaml
+search:
+  models:
+    - mistral:mistral-medium-3-5             # plain strings keep working
+    - {provider: openai, model: gpt-5.5, reasoning: high, priority: fast,
+       price_per_million_input_tokens: 2.5, price_per_million_output_tokens: 20}
+    - {provider: openai, model: gpt-5.5, priority: ultrafast}
+    - {provider: anthropic, model: claude-opus-5-5, reasoning: xhigh}
+    - {provider: codex-cli, model: gpt-5.5, reasoning: medium, priority: flex}
+```
+
+Campaign specs and service `runners.*.search` validate each entry against its
+provider. An unsupported level or tier is a configuration error; it is never
+dropped silently. Requests send these fields:
+
+| Provider | `reasoning` | `fast` | `ultrafast` | `flex` |
+| --- | --- | --- | --- | --- |
+| `openai` | `reasoning_effort` (all six) | `service_tier: priority` | priority + `reasoning_effort: none` | `service_tier: flex` |
+| `openrouter` | `reasoning.effort` (all six) | `provider.sort: throughput` | throughput + effort `none` | rejected |
+| `anthropic` | `output_config.effort` (`low`–`xhigh`) | `speed: fast` | fast + effort `low` | rejected |
+| `gemini` | `reasoning_effort` (`none`–`high`) | rejected | rejected | rejected |
+| `mistral` | `reasoning_effort` (`none`, `low`, `medium`, `high`) | rejected | rejected | rejected |
+| `deepseek` | `none` → `thinking: disabled`; others → `thinking: enabled` + `reasoning_effort` | rejected | rejected | rejected |
+| `xai` | `reasoning_effort` (`none`, `low`–`xhigh`) | rejected | rejected | rejected |
+| `ollama` | `think`: `none` → `false`, `low`/`medium`/`high` | rejected | rejected | rejected |
+| `codex-cli` | `-c model_reasoning_effort=…` (`minimal`–`xhigh`) | `-c service_tier="fast"` | fast + effort `low` | `-c service_tier="flex"` |
+| `claude-cli` | `--effort` (`low`–`xhigh`) | rejected | rejected | rejected |
+| `agent` | rejected | rejected | rejected | rejected |
+
+No provider documents a tier faster than its priority tier. OpenAI accepts
+`service_tier: fast` as an alias of `priority`. `ultrafast` therefore means the
+fast tier plus the provider's lowest reasoning effort. An explicit effort above
+`low` with `ultrafast` is rejected; use `fast` to keep a higher effort. `default`
+leaves the provider default unchanged. Mistral's legacy `prompt_mode: reasoning` is
+deprecated and is not used.
+
+Support for a level can still vary by model. For example, some OpenAI models reject
+`minimal`, and several Gemini models cannot disable thinking. Reasoning models can
+also reject a custom `temperature`. If a provider returns a client error (400, 403,
+404 or 422) for a request that carries these settings, the provider raises
+`ProviderError`. The error includes the HTTP status, the effective settings and
+the provider's message. The operator counts the failed proposal and the campaign
+continues.
+
+The effective settings appear in the arm label, for example
+`llm-code-diff@openai:gpt-5.5·high·fast` or
+`llm-code-diff@openai:gpt-5.5·none·ultrafast`, so trial provenance names them.
+`RunSummary.proposer_models` and the service run summary report, for each label,
+the provider, model, reasoning, priority, requests and tokens from the current
+process. When a model sets its own prices, its tokens are charged at those rates
+rather than the campaign-wide `price_per_million_*` rates. That cost counts toward
+`max_cost`. On remote runners the enrolled worker sends the model's reasoning and
+priority fields with its own key and reports only token counts; the service prices
+those tokens at the arm's model rates, so a worker never sets the charged cost.
+
 `CodeDiff` (`llm-code-diff`) and `CodeCrossover` (`llm-code-crossover`) read one file
 (`path`) or multiple files (`paths`) directly from `repo_dir` (defaulting to `task_dir`)
 without inlining source in YAML. On multi-generation hill-climbing, they apply parent diffs

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -34,7 +34,16 @@ from research_swarm.swarm.operators.portfolio import (
     ReplicatedSelection,
     SearchPortfolio,
 )
-from research_swarm.swarm.operators.providers import PROVIDER_NAMES, JsonMode, ProviderName
+from research_swarm.swarm.operators.providers import (
+    PROVIDER_NAMES,
+    JsonMode,
+    ProviderName,
+    ReasoningEffort,
+    RequestSettings,
+    ServicePriority,
+    UsageTotals,
+    resolve_request_settings,
+)
 
 OperatorName = Literal[
     "param-mutate",
@@ -79,7 +88,12 @@ def _default_operators() -> list[OperatorName]:
 
 
 class ModelConfig(BaseModel):
-    """Configuration for one model/provider arm inside a heterogeneous search ensemble."""
+    """Configuration for one model/provider arm inside a heterogeneous search ensemble.
+
+    ``reasoning`` and ``priority`` are validated against the provider's documented
+    capabilities. Optional per-model token prices replace the campaign-wide rates
+    for this model's tokens, for example when a priority tier costs more.
+    """
 
     model_config = ConfigDict(extra="forbid")
     context: ContextPolicy | None = None
@@ -100,6 +114,30 @@ class ModelConfig(BaseModel):
     binary: str | None = None
     extra_args: list[str] | None = None
     operators: list[OperatorName] | None = None
+    reasoning: ReasoningEffort | None = None
+    priority: ServicePriority = "default"
+    price_per_million_input_tokens: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    price_per_million_output_tokens: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+
+    def request_settings(self) -> RequestSettings:
+        """Return the effective reasoning effort and service priority for this entry."""
+        return resolve_request_settings(self.provider, self.reasoning, self.priority)
+
+    @property
+    def priced(self) -> bool:
+        return (
+            self.price_per_million_input_tokens is not None
+            or self.price_per_million_output_tokens is not None
+        )
+
+    def token_prices(self) -> tuple[float, float] | None:
+        """Per-million input and output rates replacing the campaign's, when set."""
+        if not self.priced:
+            return None
+        return (
+            self.price_per_million_input_tokens or 0.0,
+            self.price_per_million_output_tokens or 0.0,
+        )
 
     @model_validator(mode="after")
     def _validate_entry(self) -> ModelConfig:
@@ -120,7 +158,23 @@ class ModelConfig(BaseModel):
             invalid = [op for op in self.operators if op not in _LLM_OPERATORS]
             if invalid:
                 raise ValueError(f"model entry operators must be LLM operators, got {invalid[0]!r}")
+        self.request_settings()
         return self
+
+
+def model_entry_labels(entries: Sequence[ModelConfig | str | Mapping[str, Any]]) -> list[str]:
+    """Validate ``search.models`` entries and return their operator labels.
+
+    Entries are plain ``provider:model`` strings or structured mappings; labels
+    carry the effective reasoning and priority, e.g. ``openai:gpt-5.5·high·fast``.
+    """
+    parsed = [
+        _parse_model_entry(
+            entry if isinstance(entry, (ModelConfig, str)) else ModelConfig.model_validate(entry)
+        )
+        for entry in entries
+    ]
+    return _model_entry_labels(parsed)
 
 
 def _parse_model_entry(entry: ModelConfig | str) -> ModelConfig:
@@ -160,6 +214,7 @@ def _model_entry_labels(entries: list[ModelConfig]) -> list[str]:
             base = f"{entry.provider}:{entry.model.strip()}"
         else:
             base = entry.provider
+        base += entry.request_settings().label_suffix()
         label = base
         suffix = 2
         while label in used_labels:
@@ -379,7 +434,20 @@ class SearchOptions(BaseModel):
             "retry_base_delay": (
                 cfg.retry_base_delay if cfg.retry_base_delay is not None else self.retry_base_delay
             ),
+            "reasoning": cfg.reasoning,
+            "priority": cfg.priority,
         }
+
+    @staticmethod
+    def price_provider(arm: LlmArm, generate: Generate) -> None:
+        """Price this provider's tokens at the arm's model rates when its entry sets any."""
+        prices = arm.entry.token_prices() if arm.entry is not None else None
+        if prices is None:
+            return
+        usage = getattr(generate, "usage", None)
+        if not isinstance(usage, UsageTotals):
+            raise ValueError(f"{arm.name} does not report token usage for pricing")
+        usage.set_prices(*prices)
 
     def arm_policy(self, arm: LlmArm) -> ContextPolicy:
         return arm.policy or self.context.overlay(self.operator_context.get(arm.operator))
@@ -451,6 +519,7 @@ class SearchOptions(BaseModel):
             if llm is None:
                 settings = self.provider_settings(arm, agent_cwd)
                 llm = providers[arm.index] = build_provider(**settings)
+                self.price_provider(arm, llm)
             operators[arm.name] = self._build_llm_operator(arm.operator, llm, task_path, finite)
             if arm.policy is not None:
                 policies[arm.name] = arm.policy
@@ -510,6 +579,14 @@ def _options(spec: CampaignSpec) -> SearchOptions:
 def search_options(spec: CampaignSpec) -> SearchOptions:
     """Validated search settings of a campaign, merged from search and options.search."""
     return _options(spec)
+
+
+def arm_token_prices(spec: CampaignSpec, arm_name: str) -> tuple[float, float] | None:
+    """The model-entry token rates for one portfolio arm; None means campaign rates."""
+    for arm in search_options(spec).llm_arms():
+        if arm.name == arm_name:
+            return arm.entry.token_prices() if arm.entry is not None else None
+    return None
 
 
 def from_spec(spec: CampaignSpec) -> SearchPortfolio:

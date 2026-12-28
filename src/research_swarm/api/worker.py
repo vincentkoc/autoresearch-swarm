@@ -25,6 +25,7 @@ from research_swarm.swarm.interfaces import (
     Outcome,
     Result,
 )
+from research_swarm.swarm.operators.config import arm_token_prices
 from research_swarm.swarm.remote_proposals import ProposalStore
 from research_swarm.swarm.resources import CostMeter, _price
 from research_swarm.swarm.worker import HEARTBEAT_SECONDS, LOST_AFTER_SECONDS
@@ -170,12 +171,19 @@ class AttemptLedger:
         if previous is None:
             spec = self.spec(campaign_id)
             requests, input_tokens, output_tokens = proposer_usage
-            usage = (
-                requests,
-                input_tokens,
-                output_tokens,
-                _price(spec, 0.0, input_tokens, output_tokens),
+            # The worker reports only token counts; the service prices them, at the
+            # arm's model rates when its entry sets any, so cost never comes from a worker.
+            prices = (
+                arm_token_prices(spec, attempt.trial.candidate.operator)
+                if input_tokens or output_tokens
+                else None
             )
+            charge = (
+                _price(spec, 0.0, input_tokens, output_tokens)
+                if prices is None
+                else (prices[0] * input_tokens + prices[1] * output_tokens) / 1_000_000
+            )
+            usage = (requests, input_tokens, output_tokens, charge)
             cost = self._charge(campaign_id, attempt, body.input_tokens, body.output_tokens)
             stored = self.proposal_store().report_remote(
                 replace(result, cost=cost), candidate=candidate, proposer_usage=usage

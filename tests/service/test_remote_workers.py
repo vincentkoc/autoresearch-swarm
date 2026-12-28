@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -343,6 +344,115 @@ def test_workers_propose_with_their_own_keys_and_never_send_them(
     assert any(b'"diff"' in blob and b"solution.py" in blob for blob in received)
     for result in results:
         assert all(SECRET not in line for line in result.logs)
+
+
+def _openai_stub(bodies: list[dict[str, Any]]) -> type[BaseHTTPRequestHandler]:
+    """An OpenAI-compatible endpoint that records requests and raises X by one."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            bodies.append(body)
+            match = re.search(r"X = (\d+)", body["messages"][-1]["content"])
+            assert match is not None
+            value = int(match[1])
+            content = {"before": f"X = {value}", "after": f"X = {value + 1}", "rationale": "s"}
+            reply = {
+                "choices": [{"message": {"content": json.dumps(content)}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            }
+            payload = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    return Handler
+
+
+def test_remote_worker_sends_model_settings_and_service_prices_its_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    revision = _repo(repo)
+    base = _config(tmp_path, repo)
+    runner = base.runners["remote-llm"]
+    model = {
+        "provider": "openai",
+        "model": "gpt-test",
+        "reasoning": "high",
+        "priority": "flex",
+        "price_per_million_input_tokens": 1000.0,
+        "price_per_million_output_tokens": 2000.0,
+    }
+    search = {**runner.search, "models": [model]}
+    config = ServiceConfig.model_validate(
+        {
+            **base.model_dump(),
+            "runners": {
+                **{name: item.model_dump() for name, item in base.runners.items()},
+                "remote-llm": {**runner.model_dump(), "search": search},
+            },
+        }
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    bodies: list[dict[str, Any]] = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _openai_stub(bodies))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with (
+            _serve_recording(config) as (url, _),
+            ResearchClient.connect(url, PROJECT_TOKEN) as client,
+        ):
+            client.create_campaign(
+                "lab",
+                {
+                    "campaign_id": "tiers",
+                    "runner_id": "remote-llm",
+                    "revision": revision,
+                    "max_trials": 2,
+                    "max_workers": 1,
+                    "max_attempts": 2,
+                    "max_hours": 1.0,
+                    "candidates": [{"candidate_id": "base", "params": {}}],
+                    "start": True,
+                },
+            )
+            worker = WorkerSettings(
+                service=url,
+                project_id="lab",
+                runner_id="remote-llm",
+                worker_id="mac-tiers",
+                repo=repo,
+                cache_dir=tmp_path / "cache",
+                token=WORKER_TOKEN,
+                labels=("test-lab",),
+                poll_seconds=0.1,
+                provider_base_urls={"openai": f"http://127.0.0.1:{server.server_port}/v1"},
+            )
+            _run_workers(
+                [worker],
+                lambda: _wait_for_state(client, "lab", "tiers", {"completed"}, timeout=60.0),
+            )
+    finally:
+        server.shutdown()
+
+    assert bodies
+    for body in bodies:
+        assert body["model"] == "gpt-test"
+        assert (body["reasoning_effort"], body["service_tier"]) == ("high", "flex")
+    store = SQLiteStore(config.state_dir / "campaigns" / "lab" / "tiers" / "swarm.sqlite")
+    proposed = [t.candidate for t in store.trials("tiers") if t.candidate.candidate_id != "base"]
+    assert [c.operator for c in proposed] == ["llm-code-diff@openai:gpt-test·high·flex"]
+    usage = store.proposer_usage("tiers")
+    requests = len(bodies)
+    assert usage["requests"] == requests and usage["input_tokens"] == 100 * requests
+    # Model rates, not the campaign's: 100 x $1000/M + 10 x $2000/M per request.
+    assert usage["cost"] == pytest.approx(0.12 * requests)
 
 
 def test_killed_worker_requeues_and_a_second_worker_finishes_once(tmp_path: Path) -> None:
