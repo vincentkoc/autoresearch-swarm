@@ -253,9 +253,27 @@ _SCRIPT = (
       .find(el => el.dataset.run === run) || null;
   }
 
+  // The graph takes the rest of the window below it, whichever element scrolls the page.
+  function sizeLineage(viewport) {
+    if (!viewport.clientWidth) return;
+    const main = viewport.closest('.wb-main');
+    const scroller = main && /auto|scroll/.test(getComputedStyle(main).overflowY) &&
+      main.scrollHeight > main.clientHeight ? main : null;
+    const top = scroller ? scroller.getBoundingClientRect().top : 0;
+    const room = scroller ? scroller.clientHeight : innerHeight;
+    const offset = viewport.getBoundingClientRect().top - top +
+      (scroller ? scroller.scrollTop : scrollY);
+    const height = room - Math.min(offset, room * 0.45) - 56;
+    viewport.style.height = Math.max(300, Math.round(height)) + 'px';
+  }
+  addEventListener('resize', () => {
+    document.querySelectorAll('[data-panel=lineage] .op-net-viewport').forEach(sizeLineage);
+  });
+
   function centerLineage() {
     document.querySelectorAll('[data-panel=lineage] [data-run]:not([hidden]) .op-net-viewport')
       .forEach(viewport => {
+        sizeLineage(viewport);
         if (viewport.dataset.centered || !viewport.clientWidth) return;
         const node = viewport.querySelector('[aria-pressed=true]');
         if (node) {
@@ -890,7 +908,7 @@ _SCRIPT = (
   });
 
   // Lineage zoom: buttons, keys, Ctrl/⌘ + wheel (trackpad pinch), Safari gestures, touch pinch.
-  const ZOOM_MIN = 0.15;
+  const ZOOM_MIN = 0.04;
   const ZOOM_MAX = 2.5;
   function lineageZoom(net) {
     if (net.wbZoom) return net.wbZoom;
