@@ -275,20 +275,25 @@ class BackgroundPublisher:
         self._thread = threading.Thread(target=self._run, name="research-publish", daemon=True)
 
     def _run(self) -> None:
-        # Wait for the run to create its campaign before the first copy.
-        while not self._stop.is_set():
+        # Retry until the run has created its campaign; always try once more after stop.
+        while True:
+            final = self._stop.is_set()
             try:
                 self.result = publish_loop(self._options, stop=self._stop, log=self._log)
                 return
-            except (ValueError, OSError, sqlite3.Error) as error:
-                if self._stop.is_set():
-                    self.error = error
-                    return
-                self._stop.wait(self._options.every or 5.0)
             except PublishError as error:
                 self.error = error
                 self._log(f"publishing stopped: {error}")
+                self.result = PublishResult(self._options.campaign_id, exit_reason="rejected")
                 return
+            except (ValueError, OSError, sqlite3.Error) as error:
+                if final:
+                    self.error = error
+                    self.result = PublishResult(
+                        self._options.campaign_id, exit_reason="local_unavailable"
+                    )
+                    return
+                self._stop.wait(self._options.every or 5.0)
 
     def start(self) -> None:
         self._thread.start()
