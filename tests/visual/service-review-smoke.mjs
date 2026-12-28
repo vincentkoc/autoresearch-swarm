@@ -110,8 +110,10 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       await cdp.evaluate("document.querySelector('#workspace-open').click()");
       await waitUntil(() => cdp.evaluate("document.querySelector('#workspace-drawer').open"),
         'Workspace drawer at '+width);
-      const ws=await cdp.evaluate(`(() => {
-        const d=document.querySelector('#workspace-drawer').getBoundingClientRect();
+      const ws=await cdp.evaluate(`(async () => {
+        const drawer=document.querySelector('#workspace-drawer');
+        await Promise.all(drawer.getAnimations().map(a => a.finished.catch(() => {})));
+        const d=drawer.getBoundingClientRect();
         const rows=[...document.querySelectorAll('#campaign-list .wb-camp-item')];
         const first=rows[0].getBoundingClientRect();
         const hit=document.elementFromPoint(first.left+first.width/2,first.top+first.height/2);
@@ -141,12 +143,17 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       await cdp.evaluate("document.querySelector('#settings-open').click()");
       await waitUntil(() => cdp.evaluate("document.querySelector('#settings-drawer').open"),
         'Settings drawer at '+width);
-      assert.ok(await cdp.evaluate(`(() => {
-        const d=document.querySelector('#settings-drawer').getBoundingClientRect();
-        return d.left>=-1 && d.right<=innerWidth+1 && d.bottom<=innerHeight+1 &&
-          ['#evidence-open','#audit-open','#refresh','#disconnect'].every(s =>
-            document.querySelector(s).getBoundingClientRect().width > 0);
-      })()`),'Settings drawer fits at '+width);
+      const settings=await cdp.evaluate(`(async () => {
+        const drawer=document.querySelector('#settings-drawer');
+        await Promise.all(drawer.getAnimations().map(a => a.finished.catch(() => {})));
+        const d=drawer.getBoundingClientRect();
+        return {fits:d.left>=-1 && d.right<=innerWidth+1 && d.bottom<=innerHeight+1,
+          box:d.toJSON(), viewport:[innerWidth,innerHeight],
+          widths:['#evidence-open','#audit-open','#refresh','#disconnect'].map(s =>
+            document.querySelector(s).getBoundingClientRect().width)};
+      })()`);
+      assert.ok(settings.fits && settings.widths.every(w => w > 0),
+        'Settings drawer fits at '+width+': '+JSON.stringify(settings));
       if (width === 390) {
         const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
         writeFileSync('artifacts/report-view/service-settings-mobile.png',Buffer.from(shot.data,'base64'));
