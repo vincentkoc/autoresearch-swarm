@@ -51,9 +51,13 @@ Removing `--dry-run` writes the patch to your working tree. Review it first. Thi
 
 ## Explore the results
 
-The [campaign view](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) shows scores, ancestry and activity. In the [experiment graph](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md), follow a link to see which candidate a change came from. A link records ancestry, not an improvement. This [sample](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory) contains 600 synthetic records across six research areas.
+In this synthetic [campaign](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md), four models propose changes to a character language model’s training recipe. Match each dot to the model that proposed the change using the colors in the leaderboard. The scores illustrate the interface, not model performance.
 
-![Synthetic experiments arranged in a ring, with lines connecting related candidates](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![Four model colors on the validation loss chart and the five highest-ranked training recipes](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+Explore the [experiment graph](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md) with a [600-record sample](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory).
 
 ## Development
 

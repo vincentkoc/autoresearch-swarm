@@ -51,9 +51,13 @@ Si vous retirez `--dry-run`, la commande applique le correctif à votre arbre de
 
 ## Explorez les résultats
 
-La [vue de la campagne](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) présente les scores, la filiation des candidats et l’activité. Dans le [graphe des expériences](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md), suivez un lien pour voir de quel candidat provient une modification. Un lien indique une filiation, pas une amélioration. Cet [exemple](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory) contient 600 enregistrements synthétiques répartis entre six domaines de recherche.
+Dans cette [campagne](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) simulée, quatre modèles proposent de modifier l’entraînement d’un modèle de langage à caractères. La couleur de chaque point indique le modèle à l’origine de la proposition. On retrouve ces couleurs dans le classement. Les scores illustrent l’interface et ne mesurent pas les performances réelles des modèles.
 
-![Expériences synthétiques disposées en anneau, avec des traits reliant les candidats apparentés](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![Perte de validation avec une couleur par modèle et classement des cinq meilleures configurations d’entraînement](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+Explorez le [graphe des expériences](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md) avec un [échantillon de 600 enregistrements](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory).
 
 ## Développement
 

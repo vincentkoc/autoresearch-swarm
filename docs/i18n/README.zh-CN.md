@@ -51,9 +51,13 @@ uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
 
 ## 查看实验结果
 
-[实验活动视图](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md)展示评分、候选方案的演化关系和运行动态。在[实验关系图](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md)中，沿着连线就能追溯某项改动源自哪个候选方案。连线只表示派生关系，并不意味着性能有所提升。这个[示例](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory)包含 600 条模拟记录，涵盖 6 个研究领域。
+在这次[模拟实验](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md)中，四个模型分别提出了调整字符级语言模型训练方案的建议。图中每个点的颜色代表提出该方案的模型，排行榜也使用相同的配色。分数仅用于演示界面，并不反映模型的实际性能。
 
-![模拟实验环形排列，相关的候选方案之间以线相连](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![验证损失图用四种颜色区分模型，右侧列出排名前五的训练方案](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+使用 [600 条样本记录](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory)探索[实验关系图](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md)。
 
 ## 开发
 

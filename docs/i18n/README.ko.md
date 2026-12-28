@@ -51,9 +51,13 @@ uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
 
 ## 결과 살펴보기
 
-[캠페인 화면](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md)에서 점수, 후보의 계보, 활동 내역을 확인할 수 있습니다. [실험 그래프](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md)에서 연결선을 따라가면 변경 사항이 어느 후보에서 비롯됐는지 알 수 있습니다. 연결선은 후보 간의 관계를 나타낼 뿐, 성능이 향상됐다는 뜻은 아닙니다. 이 [예시](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory)에는 여섯 연구 분야에 걸쳐 합성 실험 기록 600개가 담겨 있습니다.
+이 모의 [캠페인](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md)에서는 모델 네 개가 문자 단위 언어 모델의 학습 방법을 개선할 방안을 제안합니다. 각 점의 색은 제안한 모델을 나타내며 순위표에서도 같은 색을 사용합니다. 점수는 화면 설명용 예시로, 실제 모델 성능을 나타내지 않습니다.
 
-![원형으로 배치한 모의 실험과 서로 관련된 후보를 잇는 선](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![네 모델을 색으로 구분한 검증 손실 그래프와 상위 5개 학습 레시피](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+[샘플 데이터 600건](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory)으로 [실험 그래프](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md)를 살펴보세요.
 
 ## 개발
 

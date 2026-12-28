@@ -51,9 +51,13 @@ Wenn du `--dry-run` weglässt, wendet der Befehl den Patch auf deinen Arbeitsbau
 
 ## Ergebnisse erkunden
 
-Die [Kampagnenansicht](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) zeigt die Bewertungen, die Abstammung der Kandidaten und die Aktivitäten. Folge im [Experimentgraphen](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md) einer Verbindung, um zu sehen, von welchem Kandidaten eine Änderung stammt. Eine Verbindung zeigt die Abstammung an, keine Verbesserung. Dieses [Beispiel](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory) enthält 600 synthetische Datensätze aus sechs Forschungsgebieten.
+In dieser simulierten [Kampagne](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) schlagen vier Modelle Änderungen am Training eines zeichenbasierten Sprachmodells vor. An der Farbe eines Punkts und der Legende erkennst du, welches Modell den Vorschlag gemacht hat. Die gleichen Farben erscheinen in der Rangliste. Die Werte veranschaulichen die Oberfläche und sind kein Modellvergleich.
 
-![Ringförmig angeordnete synthetische Experimente mit Verbindungslinien zwischen verwandten Kandidaten](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![Validierungsverlust in vier Modellfarben und Rangliste der fünf besten Trainingskonfigurationen](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+Erkunde den [Experimentgraphen](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md) mit einem [Beispiel aus 600 Datensätzen](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory).
 
 ## Entwicklung
 
