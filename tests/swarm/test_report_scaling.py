@@ -181,9 +181,12 @@ def test_deep_ancestry_cycle_and_missing(tmp_path: Path) -> None:
 
 
 def test_refresh_is_counter_only_and_bridge_is_scoped() -> None:
-    poll = _SCRIPT.split("async function pollOnce()", 1)[1].split("login.addEventListener", 1)[0]
+    poll = _SCRIPT.split("async function pollOnce(force = false)", 1)[1]
+    poll = poll.split("login.addEventListener", 1)[0]
     assert "/trials" not in poll and "snapshot.meter.trials" in poll
-    assert "event.source !== frame.contentWindow" in _SCRIPT
+    # Frame requests are honoured only from the shell's visible or preloading report.
+    assert "const owner = frameFor(event.source);" in _SCRIPT
+    assert "if (!owner || !token || !picker.value" in _SCRIPT
     assert "current === generation" in _SCRIPT
     assert "do {" not in _SCRIPT  # campaign picker does not load every run at login
 

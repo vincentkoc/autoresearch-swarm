@@ -28,6 +28,12 @@ _SIDEBAR_ICON = (
     "</svg>"
 )
 
+# Header freshness and connection state; filled by the live shell scripts.
+_LIVE_INDICATORS = (
+    "<span id=live-pill class=wb-live-pill title='Last live update' hidden></span>"
+    "<span id=conn-state class=wb-conn role=status aria-live=polite hidden></span>"
+)
+
 _COPY_HELPER_JS = r"""
 async function shellCopyText(text) {
   const value = String(text ?? '');
@@ -55,9 +61,235 @@ async function shellCopyText(text) {
 }
 """
 
+# Display preferences only: theme, auto-refresh and the last tab. Tokens, project and campaign
+# identifiers and campaign data never touch browser storage; reads are whitelist-validated.
+_PREFS_JS = r"""
+const PREFS_KEY = 'swarm-workbench-prefs';
+const PREF_THEMES = ['pop', 'mono', 'night', 'ink'];
+const PREF_TABS = ['overview', 'trials', 'lineage', 'brain'];
+function cleanPrefs(value) {
+  const prefs = {};
+  if (!value || typeof value !== 'object') return prefs;
+  if (PREF_THEMES.includes(value.theme)) prefs.theme = value.theme;
+  if (typeof value.autoRefresh === 'boolean') prefs.autoRefresh = value.autoRefresh;
+  if (PREF_TABS.includes(value.tab)) prefs.tab = value.tab;
+  return prefs;
+}
+function readPrefs() {
+  try {
+    return cleanPrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'));
+  } catch {
+    return {};
+  }
+}
+function savePrefs(patch) {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(cleanPrefs({...readPrefs(), ...patch})));
+  } catch {}
+}
+const themePicker = document.querySelector('#swarm-theme');
+const storedPrefs = readPrefs();
+if (themePicker && storedPrefs.theme && themePicker.value !== storedPrefs.theme) {
+  themePicker.value = storedPrefs.theme;
+  themePicker.dispatchEvent(new Event('change'));
+}
+document.addEventListener('swarm-theme-change', () => {
+  if (themePicker) savePrefs({theme: themePicker.value});
+});
+"""
+
+# Runs right after <body> opens so a stored theme paints first, with no flash of the default.
+_PREFS_BOOT_JS = (
+    "try{const t=(JSON.parse(localStorage.getItem('swarm-workbench-prefs')||'{}')||{}).theme;"
+    "if(['mono','night','ink'].includes(t)){document.body.classList.remove('overprint-pop');"
+    "document.body.classList.add('overprint-'+t);}}catch{}"
+)
+
+# Seamless live refresh: preload the next report invisibly over the visible one, carry the
+# reader's tab, scroll, selection and open drawer across, then swap without a blank frame.
+_LIVE_FRAME_JS = r"""
+let pendingFrame = null;
+let frameAsk = 0;
+// The report ticks Elapsed while the campaign runs and marks it stale while offline.
+function postRunState(target = frame) {
+  if (target && target.contentWindow) {
+    target.contentWindow.postMessage({type: 'swarm-run-state', state: liveRunState(),
+      offline: failures > 0}, '*');
+  }
+}
+function frameFor(source) {
+  if (!source) return null;
+  if (frame && source === frame.contentWindow) return frame;
+  if (pendingFrame && source === pendingFrame.contentWindow) return pendingFrame;
+  return null;
+}
+function askFrame(target, message, replyType, ms) {
+  return new Promise(resolve => {
+    const view = target && target.contentWindow;
+    if (!view) {
+      resolve(null);
+      return;
+    }
+    const id = ++frameAsk;
+    let timer = 0;
+    const onMessage = event => {
+      if (event.source === view && event.data?.type === replyType && event.data.id === id) {
+        finish(event.data);
+      }
+    };
+    function finish(value) {
+      clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      resolve(value);
+    }
+    window.addEventListener('message', onMessage);
+    timer = setTimeout(() => finish(null), ms);
+    view.postMessage({...message, id}, '*');
+  });
+}
+async function swapFrame(html, current, live) {
+  const old = frame;
+  const shown = !old.hidden && old.hasAttribute('srcdoc');
+  if (pendingFrame && pendingFrame !== frame) pendingFrame.remove();
+  const next = old.cloneNode(false);
+  next.removeAttribute('srcdoc');
+  next.removeAttribute('style');
+  next.hidden = false;
+  next.dataset.preload = 'true';
+  next.setAttribute('aria-hidden', 'true');
+  next.tabIndex = -1;
+  const loaded = new Promise(resolve => next.addEventListener('load', resolve, {once: true}));
+  next.srcdoc = html;
+  pendingFrame = next;
+  if (shown) {
+    // Same box as the visible report, so the replacement lays out at its final size.
+    const box = old.getBoundingClientRect();
+    Object.assign(next.style, {position: 'fixed', left: box.left + 'px', top: box.top + 'px',
+      width: box.width + 'px', height: box.height + 'px'});
+    old.after(next);
+  } else {
+    old.replaceWith(next);
+    frame = next;
+    syncFrameNote();
+  }
+  const stale = () => current !== generation || pendingFrame !== next;
+  const abandon = () => {
+    if (next !== frame) next.remove();
+    return false;
+  };
+  await loaded;
+  if (stale()) return abandon();
+  const reader = shown && live
+    ? await askFrame(old, {type: 'swarm-state-request'}, 'swarm-state', 400) : null;
+  if (stale()) return abandon();
+  if (themePicker) {
+    next.contentWindow.postMessage({type: 'swarm-theme', theme: themePicker.value}, '*');
+  }
+  const restored = await askFrame(next, {
+    type: 'swarm-restore', tab: activeTab,
+    state: reader ? reader.state : null, known: reader ? reader.inventory : null,
+  }, 'swarm-restored', 1500);
+  if (stale()) return abandon();
+  next.contentWindow.postMessage({type: 'swarm-live'}, '*');
+  postRunState(next);
+  next.removeAttribute('style');
+  next.removeAttribute('data-preload');
+  next.removeAttribute('aria-hidden');
+  next.removeAttribute('tabindex');
+  if (shown) {
+    old.remove();
+    frame = next;
+  }
+  pendingFrame = null;
+  syncFrameNote();
+  setActiveTab(activeTab, false);
+  next.contentWindow.postMessage({type: 'swarm-reveal'}, '*');
+  return {arrivals: restored && Number.isInteger(restored.arrivals) ? restored.arrivals : 0};
+}
+"""
+
+# Polling health. A transient failure keeps the last good view and every credential and backs
+# off from 3s to 60s; 401/403 stop polling and surface as an access problem.
+_CONNECTION_JS = r"""
+const RETRY_MIN_MS = 3000;
+const RETRY_MAX_MS = 60000;
+const connState = document.querySelector('#conn-state');
+const livePill = document.querySelector('#live-pill');
+let failures = 0;
+let retryAt = 0;
+let connTicker = null;
+let connClear = null;
+function requestError(response, detail) {
+  const error = new Error(detail);
+  error.status = response.status;
+  return error;
+}
+function authError(error) {
+  return error.status === 401 || error.status === 403;
+}
+function transientError(error) {
+  return !error.status || error.status >= 500 || error.status === 408 || error.status === 429;
+}
+function setConn(state, text) {
+  clearTimeout(connClear);
+  connState.dataset.state = state;
+  connState.textContent = text;
+  connState.hidden = !state;
+}
+function stopConnTicker() {
+  clearInterval(connTicker);
+  connTicker = null;
+}
+function showRetry() {
+  const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+  setConn('offline', 'Offline — retrying in ' + seconds + 's');
+}
+function markOffline() {
+  failures++;
+  stopConnTicker();
+  postRunState();
+  if (!autoRefresh.checked) {
+    setConn('offline', 'Offline — refresh to retry');
+    return null;
+  }
+  const wait = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (failures - 1));
+  retryAt = Date.now() + wait;
+  showRetry();
+  connTicker = setInterval(showRetry, 1000);
+  return wait;
+}
+function markOnline() {
+  stopConnTicker();
+  const recovered = failures > 0 || connState.dataset.state === 'auth';
+  failures = 0;
+  if (!recovered) return;
+  postRunState();
+  setConn('online', 'Reconnected');
+  connClear = setTimeout(() => setConn('', ''), 4000);
+}
+function markAuth(error) {
+  stopConnTicker();
+  failures = 0;
+  setConn('auth', 'Access denied (' + error.status + ') — sign in again');
+}
+function resetConn() {
+  stopConnTicker();
+  failures = 0;
+  setConn('', '');
+  livePill.hidden = true;
+  livePill.textContent = '';
+}
+function showFreshness(added) {
+  livePill.textContent = 'updated ' + timeLabel() +
+    (added > 0 ? ' · +' + added + (added === 1 ? ' trial' : ' trials') : '');
+  livePill.hidden = false;
+}
+"""
+
 _SCRIPT = (
     overprint.SCRIPT
     + _COPY_HELPER_JS
+    + _PREFS_JS
     + """
 const POLL_MS = 3000;
 const loginWrap = document.querySelector('#login-wrap');
@@ -96,10 +328,16 @@ let polling = false;
 let lastRevision = null;
 let lastTrialCount = null;
 let lastUpdated = '';
-let activeTab = 'overview';
+let activeTab = storedPrefs.tab || 'overview';
 let focusCandidate = null;
 const base = new URL('./', location.href);
-
+if (typeof storedPrefs.autoRefresh === 'boolean') autoRefresh.checked = storedPrefs.autoRefresh;
+// The read-only API has no runtime state; the report falls back to its captured state.
+function liveRunState() { return ''; }
+"""
+    + _LIVE_FRAME_JS
+    + _CONNECTION_JS
+    + """
 function openDialog(dlg) {
   if (!dlg) return;
   if (typeof dlg.showModal === 'function') {
@@ -123,11 +361,11 @@ if (settingsDrawer) {
 }
 
 window.addEventListener('message', async event => {
-  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-copy' &&
+  const owner = frameFor(event.source);
+  if (owner && event.data?.type === 'swarm-copy' &&
       Number.isInteger(event.data.id) && typeof event.data.text === 'string') {
-    const owner = frame;
     const ok = await shellCopyText(event.data.text);
-    if (frame === owner && owner.contentWindow) {
+    if (owner.isConnected && owner.contentWindow) {
       owner.contentWindow.postMessage({type: 'swarm-copy-result', id: event.data.id, ok}, '*');
     }
     return;
@@ -140,23 +378,21 @@ window.addEventListener('message', async event => {
     await showView();
     return;
   }
-  if (!frame || event.source !== frame.contentWindow || !token || !picker.value ||
-      event.data?.type !== 'swarm-trials-request') return;
+  if (!owner || !token || !picker.value || event.data?.type !== 'swarm-trials-request') return;
   const request = event.data;
   if (!Number.isInteger(request.id) || typeof request.q !== 'string' || request.q.length > 200 ||
       (request.cursor !== null && typeof request.cursor !== 'string')) return;
-  const owner = frame;
   const current = generation;
   const query = new URLSearchParams({limit: '25', q: request.q});
   if (request.cursor) query.set('cursor', request.cursor);
   try {
     const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/trials?' + query;
     const page = await read(path);
-    if (frame === owner && current === generation) {
+    if (owner.isConnected && current === generation) {
       owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id, page}, '*');
     }
   } catch (error) {
-    if (frame === owner && current === generation) {
+    if (owner.isConnected && current === generation) {
       owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id,
         error: error.message}, '*');
     }
@@ -191,6 +427,7 @@ function statusText() {
 }
 function setActiveTab(tab, notifyFrame = true) {
   activeTab = tab;
+  savePrefs({tab});
   shellTabs.forEach(btn => {
     const on = btn.dataset.shellTab === tab;
     btn.setAttribute('aria-selected', String(on));
@@ -218,8 +455,11 @@ shellTabs.forEach((btn, idx) => {
   });
 });
 dockTabs.forEach(btn => btn.addEventListener('click', () => setActiveTab(btn.dataset.shellDock)));
+setActiveTab(activeTab, false);
 window.addEventListener('message', event => {
-  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-tab-active') {
+  // A preloading report announces its server default tab; only the visible one is the reader's.
+  if (frame && event.source === frame.contentWindow && !frame.dataset.preload &&
+      event.data?.type === 'swarm-tab-active') {
     setActiveTab(event.data.tab, false);
   }
 });
@@ -243,20 +483,23 @@ if (submitDialog) {
 
 function stopPolling() {
   if (pollTimer !== null) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   }
 }
-function startPolling() {
+function startPolling(delay = POLL_MS) {
   stopPolling();
   if (!autoRefresh.checked || !token || !picker.value || document.hidden) return;
-  pollTimer = setInterval(pollOnce, POLL_MS);
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    pollOnce();
+  }, delay);
 }
 async function read(path, asText = false) {
   const response = await fetch(new URL(path, base), {
     headers: {Authorization: 'Bearer ' + token}, cache: 'no-store',
   });
-  if (!response.ok) throw new Error('Request failed (' + response.status + ')');
+  if (!response.ok) throw requestError(response, 'Request failed (' + response.status + ')');
   return asText ? response.text() : response.json();
 }
 async function postJson(path, body) {
@@ -289,6 +532,8 @@ new MutationObserver(syncFrameNote).observe(status, {
   childList: true, characterData: true, subtree: true,
 });
 function clearView() {
+  if (pendingFrame && pendingFrame !== frame) pendingFrame.remove();
+  pendingFrame = null;
   frame.removeAttribute('srcdoc');
   frame.hidden = true;
   syncFrameNote();
@@ -319,25 +564,31 @@ async function showCampaign() {
   focusCandidate = null;
   lastRevision = null;
   lastTrialCount = null;
+  livePill.hidden = true;
   if (!picker.value) return;
   if (titleEl) titleEl.textContent = picker.value;
   status.textContent = 'Loading campaign…';
   try {
     const snapshot = await read('v1/campaigns/' + encodeURIComponent(picker.value) + '/snapshot');
     if (current !== generation) return;
-    lastRevision = snapshot.campaign_revision ?? null;
-    lastTrialCount = snapshot.meter.trials;
     syncCohorts(snapshot);
-    await showView(current);
+    const shown = await showView(current);
     if (current !== generation) return;
+    // An unrendered snapshot stays unrecorded, so the next poll renders it.
+    if (shown) {
+      lastRevision = snapshot.campaign_revision ?? null;
+      lastTrialCount = snapshot.meter.trials;
+      status.textContent = statusText();
+      markOnline();
+    }
     startPolling();
   } catch (error) {
     if (current === generation) status.textContent = error.message;
   }
 }
-async function showView(current = ++generation) {
-  clearView();
-  status.textContent = 'Loading campaign…';
+// Live polls rethrow so the poller owns offline and access handling; the view stays put.
+async function showView(current = ++generation, live = false) {
+  if (!live) status.textContent = 'Loading campaign…';
   try {
     const params = new URLSearchParams();
     if (cohorts.value) params.set('comparison_digest', cohorts.value);
@@ -345,51 +596,61 @@ async function showView(current = ++generation) {
     const query = '?' + params;
     const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/view' + query;
     const html = await read(path, true);
-    if (current !== generation) return;
-    const nextFrame = frame.cloneNode(false);
-    const loaded = new Promise(resolve =>
-      nextFrame.addEventListener('load', resolve, {once: true}));
-    nextFrame.srcdoc = html;
-    nextFrame.hidden = false;
-    frame.replaceWith(nextFrame);
-    frame = nextFrame;
-    syncFrameNote();
-    await loaded;
-    document.dispatchEvent(new Event('swarm-frame-ready'));
-    setActiveTab(activeTab, true);
-    frame.contentWindow.postMessage({type: 'swarm-live'}, '*');
-    if (current !== generation) return;
+    if (current !== generation) return false;
+    const swapped = await swapFrame(html, current, live);
+    if (!swapped || current !== generation) return false;
     lastUpdated = timeLabel();
     status.textContent = statusText();
+    return swapped;
   } catch (error) {
+    if (live) throw error;
     if (current === generation) status.textContent = error.message;
+    return false;
   }
 }
-async function pollOnce() {
-  if (polling || !autoRefresh.checked || !token || !picker.value || document.hidden) return;
+async function pollOnce(force = false) {
+  if (polling || (!force && !autoRefresh.checked) || !token || !picker.value ||
+      document.hidden) {
+    return;
+  }
   polling = true;
+  stopPolling();
   const current = generation;
   const campaignId = picker.value;
   const encoded = encodeURIComponent(campaignId);
+  let next = POLL_MS;
   try {
     const snapshot = await read('v1/campaigns/' + encoded + '/snapshot');
-    if (current !== generation || picker.value !== campaignId || !autoRefresh.checked) return;
+    if (current !== generation || picker.value !== campaignId) return;
     const nextRevision = snapshot.campaign_revision ?? null;
     const nextTrialCount = snapshot.meter.trials;
-    const changed = nextRevision !== lastRevision || nextTrialCount !== lastTrialCount;
+    // Record the snapshot only once its view renders, so a failed render is retried.
+    if (force || nextRevision !== lastRevision || nextTrialCount !== lastTrialCount) {
+      const added = lastTrialCount === null ? 0 : nextTrialCount - lastTrialCount;
+      syncCohorts(snapshot);
+      if (!await showView(current, true)) return;
+      showFreshness(added);
+    }
     lastRevision = nextRevision;
     lastTrialCount = nextTrialCount;
     lastUpdated = timeLabel();
-    if (changed) {
-      syncCohorts(snapshot);
-      await showView(current);
-    } else {
-      status.textContent = statusText();
-    }
+    status.textContent = statusText();
+    markOnline();
   } catch (error) {
-    if (current === generation) status.textContent = error.message;
+    if (current !== generation) return;
+    if (authError(error)) {
+      next = null;
+      markAuth(error);
+      status.textContent = error.message;
+    } else if (transientError(error)) {
+      next = markOffline();
+      status.textContent = 'Offline · ' + error.message;
+    } else {
+      status.textContent = error.message;
+    }
   } finally {
     polling = false;
+    if (current === generation && next !== null) startPolling(next);
   }
 }
 login.addEventListener('submit', async event => {
@@ -498,14 +759,21 @@ picker.addEventListener('change', () => {
 cohorts.addEventListener('change', () => { closeSettings(); showView(); });
 document.querySelector('#refresh').addEventListener('click', () => {
   closeSettings();
-  showCampaign();
+  // A visible report refreshes in place; it is never blanked for a manual refresh.
+  if (!frame.hidden && frame.hasAttribute('srcdoc')) pollOnce(true);
+  else showCampaign();
 });
 autoRefresh.addEventListener('change', () => {
+  savePrefs({autoRefresh: autoRefresh.checked});
   if (autoRefresh.checked) {
     startPolling();
     pollOnce();
   } else {
     stopPolling();
+    if (failures) {
+      stopConnTicker();
+      setConn('offline', 'Offline — refresh to retry');
+    }
     if (token && picker.value) status.textContent = statusText();
   }
 });
@@ -526,7 +794,8 @@ document.querySelector('#disconnect').addEventListener('click', () => {
   lastRevision = null;
   lastTrialCount = null;
   lastUpdated = '';
-  autoRefresh.checked = false;
+  resetConn();
+  autoRefresh.checked = readPrefs().autoRefresh ?? false;
   autoWrap.hidden = true;
   submitOpen.hidden = true;
   candId.value = '';
@@ -552,6 +821,7 @@ document.querySelector('#disconnect').addEventListener('click', () => {
 def campaign_shell() -> str:
     digest = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
     report_digest = base64.b64encode(hashlib.sha256(REPORT_SCRIPT.encode()).digest()).decode()
+    boot_digest = base64.b64encode(hashlib.sha256(_PREFS_BOOT_JS.encode()).digest()).decode()
     shell_css = (
         overprint.STYLE + overprint.WORKBENCH_STYLE + "html,body{height:100%;overflow:hidden}"
         "#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
@@ -572,10 +842,11 @@ def campaign_shell() -> str:
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'; "
-        f"script-src 'sha256-{digest}' 'sha256-{report_digest}'; "
+        f"script-src 'sha256-{digest}' 'sha256-{report_digest}' 'sha256-{boot_digest}'; "
         "style-src 'unsafe-inline'; font-src data:; img-src data:; connect-src 'self'; "
         "frame-src 'self' about:; base-uri 'self'; form-action 'none'\">"
         f"<title>Swarm · workbench</title><style>{shell_css}</style></head>{overprint.BODY}"
+        f"<script>{_PREFS_BOOT_JS}</script>"
         "<div class=wb-login-wrap id=login-wrap>"
         "<div class='op-panel wb-login-card'>"
         "<div class=op-meta>Autoresearch Swarm · Overprint</div>"
@@ -604,7 +875,8 @@ def campaign_shell() -> str:
         "aria-selected=false tabindex=-1>Brain</button>"
         "</div>"
         "<div class=wb-header-actions>"
-        f"<button type=button id=settings-open class=wb-icon-btn aria-label='Settings' "
+        + _LIVE_INDICATORS
+        + f"<button type=button id=settings-open class=wb-icon-btn aria-label='Settings' "
         f"title='Settings'>{_SLIDERS_ICON}</button>"
         "</div></header>"
         "<iframe class=wb-shell-frame title='Campaign view' "
@@ -666,6 +938,7 @@ def campaign_shell() -> str:
 _SERVICE_SCRIPT = (
     overprint.SCRIPT
     + _COPY_HELPER_JS
+    + _PREFS_JS
     + """
 const POLL_MS = 3000;
 const loginWrap = document.querySelector('#login-wrap');
@@ -742,11 +1015,17 @@ let lastLifecycleEventId = 0;
 let lastCampaignEventId = 0;
 let lastEventKind = '';
 let lastUpdated = '';
-let activeTab = 'overview';
+let activeTab = storedPrefs.tab || 'overview';
 let focusCandidate = null;
 const campaignsById = new Map();
 const liveTrialsById = new Map();
 const base = new URL('./', location.href);
+if (typeof storedPrefs.autoRefresh === 'boolean') autoRefresh.checked = storedPrefs.autoRefresh;
+function liveRunState() { return lastRuntimeState || lastDesiredState; }
+"""
+    + _LIVE_FRAME_JS
+    + _CONNECTION_JS
+    + """
 
 function projectBase() {
   return 'v1/projects/' + encodeURIComponent(projectId);
@@ -997,11 +1276,11 @@ function selectCampaign(cid) {
 }
 
 window.addEventListener('message', async event => {
-  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-copy' &&
+  const owner = frameFor(event.source);
+  if (owner && event.data?.type === 'swarm-copy' &&
       Number.isInteger(event.data.id) && typeof event.data.text === 'string') {
-    const owner = frame;
     const ok = await shellCopyText(event.data.text);
-    if (frame === owner && owner.contentWindow) {
+    if (owner.isConnected && owner.contentWindow) {
       owner.contentWindow.postMessage({type: 'swarm-copy-result', id: event.data.id, ok}, '*');
     }
     return;
@@ -1014,23 +1293,22 @@ window.addEventListener('message', async event => {
     await showView();
     return;
   }
-  if (!frame || event.source !== frame.contentWindow || !token || !projectId ||
-      !activeCampaignId || event.data?.type !== 'swarm-trials-request') return;
+  if (!owner || !token || !projectId || !activeCampaignId ||
+      event.data?.type !== 'swarm-trials-request') return;
   const request = event.data;
   if (!Number.isInteger(request.id) || typeof request.q !== 'string' || request.q.length > 200 ||
       (request.cursor !== null && typeof request.cursor !== 'string')) return;
-  const owner = frame;
   const current = generation;
   const query = new URLSearchParams({limit: '25', q: request.q});
   if (request.cursor) query.set('cursor', request.cursor);
   try {
     const path = campaignBase(activeCampaignId) + '/trials?' + query;
     const page = await read(path);
-    if (frame === owner && current === generation) {
+    if (owner.isConnected && current === generation) {
       owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id, page}, '*');
     }
   } catch (error) {
-    if (frame === owner && current === generation) {
+    if (owner.isConnected && current === generation) {
       owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id,
         error: error.message}, '*');
     }
@@ -1071,6 +1349,7 @@ function statusText() {
 }
 function setActiveTab(tab, notifyFrame = true) {
   activeTab = tab;
+  savePrefs({tab});
   shellTabs.forEach(btn => {
     const on = btn.dataset.shellTab === tab;
     btn.setAttribute('aria-selected', String(on));
@@ -1098,8 +1377,11 @@ shellTabs.forEach((btn, idx) => {
   });
 });
 dockTabs.forEach(btn => btn.addEventListener('click', () => setActiveTab(btn.dataset.shellDock)));
+setActiveTab(activeTab, false);
 window.addEventListener('message', event => {
-  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-tab-active') {
+  // A preloading report announces its server default tab; only the visible one is the reader's.
+  if (frame && event.source === frame.contentWindow && !frame.dataset.preload &&
+      event.data?.type === 'swarm-tab-active') {
     setActiveTab(event.data.tab, false);
   }
 });
@@ -1123,14 +1405,17 @@ if (submitDialog) {
 
 function stopPolling() {
   if (pollTimer !== null) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   }
 }
-function startPolling() {
+function startPolling(delay = POLL_MS) {
   stopPolling();
   if (!autoRefresh.checked || !token || !projectId || !activeCampaignId || document.hidden) return;
-  pollTimer = setInterval(pollOnce, POLL_MS);
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    pollOnce();
+  }, delay);
 }
 async function read(path, asText = false) {
   const response = await fetch(new URL(path, base), {
@@ -1143,7 +1428,7 @@ async function read(path, asText = false) {
       const data = text ? JSON.parse(text) : null;
       if (data && typeof data.detail === 'string') detail = data.detail;
     } catch {}
-    throw new Error(detail);
+    throw requestError(response, detail);
   }
   return asText ? response.text() : response.json();
 }
@@ -1175,6 +1460,8 @@ new MutationObserver(syncFrameNote).observe(status, {
   childList: true, characterData: true, subtree: true,
 });
 function clearView() {
+  if (pendingFrame && pendingFrame !== frame) pendingFrame.remove();
+  pendingFrame = null;
   frame.removeAttribute('srcdoc');
   frame.hidden = true;
   syncFrameNote();
@@ -1202,6 +1489,7 @@ function syncCampaignMeta(meta) {
     submitOpen.disabled = desired === 'cancelled';
   }
   syncWorkspaceTrigger();
+  postRunState();
 }
 function syncCohorts(snapshot) {
   const previous = cohorts.value;
@@ -1254,6 +1542,7 @@ async function showCampaign() {
   lastLifecycleEventId = 0;
   lastCampaignEventId = 0;
   lastEventKind = '';
+  livePill.hidden = true;
   if (!activeCampaignId) return;
   syncCampaignMeta(campaignsById.get(activeCampaignId) || null);
   status.textContent = 'Loading campaign…';
@@ -1266,23 +1555,29 @@ async function showCampaign() {
     ]);
     if (current !== generation) return;
     campaignsById.set(cid, meta);
-    lastRevision = snapshot.campaign_revision ?? null;
-    lastTrialCount = snapshot.meter.trials;
-    liveTrialsById.set(cid, lastTrialCount);
+    liveTrialsById.set(cid, snapshot.meter.trials);
     syncCampaignMeta(meta);
     absorbEvents(events);
     syncCohorts(snapshot);
     renderWorkspaceLists();
-    await showView(current);
+    const shown = await showView(current);
     if (current !== generation) return;
+    // An unrendered snapshot stays unrecorded, so the next poll renders it.
+    if (shown) {
+      lastRevision = snapshot.campaign_revision ?? null;
+      lastTrialCount = snapshot.meter.trials;
+      syncWorkspaceTrigger();
+      status.textContent = statusText();
+      markOnline();
+    }
     startPolling();
   } catch (error) {
     if (current === generation) status.textContent = error.message;
   }
 }
-async function showView(current = ++generation) {
-  clearView();
-  status.textContent = 'Loading campaign…';
+// Live polls rethrow so the poller owns offline and access handling; the view stays put.
+async function showView(current = ++generation, live = false) {
+  if (!live) status.textContent = 'Loading campaign…';
   try {
     const params = new URLSearchParams();
     if (activeTab) params.set('tab', activeTab);
@@ -1291,34 +1586,28 @@ async function showView(current = ++generation) {
     const query = params.toString() ? '?' + params : '';
     const path = campaignBase(activeCampaignId) + '/report' + query;
     const html = await read(path, true);
-    if (current !== generation) return;
-    const nextFrame = frame.cloneNode(false);
-    const loaded = new Promise(resolve =>
-      nextFrame.addEventListener('load', resolve, {once: true}));
-    nextFrame.srcdoc = html;
-    nextFrame.hidden = false;
-    frame.replaceWith(nextFrame);
-    frame = nextFrame;
-    syncFrameNote();
-    await loaded;
-    document.dispatchEvent(new Event('swarm-frame-ready'));
-    setActiveTab(activeTab, true);
-    frame.contentWindow.postMessage({type: 'swarm-live'}, '*');
-    if (current !== generation) return;
+    if (current !== generation) return false;
+    const swapped = await swapFrame(html, current, live);
+    if (!swapped || current !== generation) return false;
     lastUpdated = timeLabel();
     status.textContent = statusText();
+    return swapped;
   } catch (error) {
+    if (live) throw error;
     if (current === generation) status.textContent = error.message;
+    return false;
   }
 }
-async function pollOnce() {
-  if (polling || !autoRefresh.checked || !token || !projectId || !activeCampaignId ||
-      document.hidden) {
+async function pollOnce(force = false) {
+  if (polling || (!force && !autoRefresh.checked) || !token || !projectId ||
+      !activeCampaignId || document.hidden) {
     return;
   }
   polling = true;
+  stopPolling();
   const current = generation;
   const campaignId = activeCampaignId;
+  let next = POLL_MS;
   try {
     const evParams = new URLSearchParams({
       after: String(lastLifecycleEventId),
@@ -1330,28 +1619,42 @@ async function pollOnce() {
       read(campaignBase(campaignId) + '/snapshot'),
       read(campaignBase(campaignId) + '/events?' + evParams),
     ]);
-    if (current !== generation || activeCampaignId !== campaignId || !autoRefresh.checked) return;
+    if (current !== generation || activeCampaignId !== campaignId) return;
     campaignsById.set(campaignId, meta);
     absorbEvents(events);
     const nextRevision = snapshot.campaign_revision ?? null;
     const nextTrialCount = snapshot.meter.trials;
-    const changed = nextRevision !== lastRevision || nextTrialCount !== lastTrialCount;
-    lastRevision = nextRevision;
-    lastTrialCount = nextTrialCount;
     liveTrialsById.set(campaignId, nextTrialCount);
     syncCampaignMeta(meta);
-    lastUpdated = timeLabel();
-    if (changed) {
+    // Record the snapshot only once its view renders, so a failed render is retried.
+    if (force || nextRevision !== lastRevision || nextTrialCount !== lastTrialCount) {
+      const added = lastTrialCount === null ? 0 : nextTrialCount - lastTrialCount;
       syncCohorts(snapshot);
       renderWorkspaceLists();
-      await showView(current);
-    } else {
-      status.textContent = statusText();
+      if (!await showView(current, true)) return;
+      showFreshness(added);
     }
+    lastRevision = nextRevision;
+    lastTrialCount = nextTrialCount;
+    syncWorkspaceTrigger();
+    lastUpdated = timeLabel();
+    status.textContent = statusText();
+    markOnline();
   } catch (error) {
-    if (current === generation) status.textContent = error.message;
+    if (current !== generation) return;
+    if (authError(error)) {
+      next = null;
+      markAuth(error);
+      status.textContent = error.message;
+    } else if (transientError(error)) {
+      next = markOffline();
+      status.textContent = 'Offline · ' + error.message;
+    } else {
+      status.textContent = error.message;
+    }
   } finally {
     polling = false;
+    if (current === generation && next !== null) startPolling(next);
   }
 }
 async function runLifecycleAction(action) {
@@ -1548,14 +1851,21 @@ submitForm.addEventListener('submit', async event => {
 cohorts.addEventListener('change', () => { closeSettings(); showView(); });
 document.querySelector('#refresh').addEventListener('click', () => {
   closeSettings();
-  showCampaign();
+  // A visible report refreshes in place; it is never blanked for a manual refresh.
+  if (!frame.hidden && frame.hasAttribute('srcdoc')) pollOnce(true);
+  else showCampaign();
 });
 autoRefresh.addEventListener('change', () => {
+  savePrefs({autoRefresh: autoRefresh.checked});
   if (autoRefresh.checked) {
     startPolling();
     pollOnce();
   } else {
     stopPolling();
+    if (failures) {
+      stopConnTicker();
+      setConn('offline', 'Offline — refresh to retry');
+    }
     if (token && projectId && activeCampaignId) status.textContent = statusText();
   }
 });
@@ -1592,7 +1902,8 @@ disconnectBtn.addEventListener('click', () => {
   lastEventKind = '';
   lastUpdated = '';
   focusCandidate = null;
-  autoRefresh.checked = true;
+  resetConn();
+  autoRefresh.checked = readPrefs().autoRefresh ?? true;
   autoWrap.hidden = true;
   submitOpen.hidden = true;
   submitOpen.disabled = false;
@@ -1665,9 +1976,10 @@ def service_shell_csp() -> str:
     """Strict CSP matching the shared service Overprint shell and embedded report."""
     digest = _sha256_b64(_SERVICE_SCRIPT)
     report_digest = _sha256_b64(REPORT_SCRIPT)
+    boot_digest = _sha256_b64(_PREFS_BOOT_JS)
     return (
         "default-src 'none'; "
-        f"script-src 'sha256-{digest}' 'sha256-{report_digest}'; "
+        f"script-src 'sha256-{digest}' 'sha256-{report_digest}' 'sha256-{boot_digest}'; "
         "style-src 'unsafe-inline'; font-src data:; img-src data:; "
         "connect-src 'self'; frame-src 'self' about:; base-uri 'self'; form-action 'none'"
     )
@@ -1704,7 +2016,8 @@ def service_html(*, open_access: bool = False) -> str:
         ".op #shell-dock{position:static;flex:none}"
         "#shell-bar{padding:0 10px;gap:8px}"
         "#shell-bar .wb-brand{flex:1 1 auto;min-width:0;gap:6px}"
-        "#shell-bar .wb-header-actions{flex:none;gap:6px}"
+        "#shell-bar .wb-header-actions{flex:0 1 auto;min-width:0;gap:6px}"
+        "#shell-bar #settings-open{flex:none}"
         "}"
     )
     return (
@@ -1714,6 +2027,7 @@ def service_html(*, open_access: bool = False) -> str:
         # The server, not the page, decides access; this only skips the sign-in form.
         + ("<meta name=swarm-access content=open>" if open_access else "")
         + f"<title>Swarm · workbench</title><style>{shell_css}</style></head>{overprint.BODY}"
+        f"<script>{_PREFS_BOOT_JS}</script>"
         "<div class=wb-login-wrap id=login-wrap>"
         "<div class='op-panel wb-login-card'>"
         "<div class=op-meta>Autoresearch Swarm · Overprint</div>"
@@ -1751,8 +2065,7 @@ def service_html(*, open_access: bool = False) -> str:
         "<button type=button class=op-tab role=tab data-shell-tab=brain "
         "aria-selected=false tabindex=-1>Brain</button>"
         "</div>"
-        "<div class=wb-header-actions>"
-        "<div id=campaign-controls hidden>"
+        "<div class=wb-header-actions>" + _LIVE_INDICATORS + "<div id=campaign-controls hidden>"
         "<button type=button id=ctrl-start class=op-button hidden>Start</button>"
         "<button type=button id=ctrl-pause class=op-button hidden>Pause</button>"
         "<button type=button id=ctrl-resume class=op-button hidden>Resume</button>"

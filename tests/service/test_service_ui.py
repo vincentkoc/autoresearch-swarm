@@ -21,6 +21,7 @@ from research_swarm.api.campaign_ui import (
 )
 from research_swarm.client import ResearchClient
 from research_swarm.service.app import service_app
+from tests.api.test_workbench_prefs import assert_display_prefs_only
 from tests.service.test_shared_service import (
     SRC_ROOT,
     _build_two_project_config,
@@ -81,7 +82,7 @@ def test_service_root_shell_csp_security_and_no_leaks(tmp_path: Path) -> None:
         ):
             assert secret not in html
 
-        # Zero external links and zero unsafe DOM / browser storage APIs.
+        # Zero external links and zero unsafe DOM APIs; storage holds display prefs only.
         assert "http://" not in html and "https://" not in html
         for forbidden in (
             "innerHTML",
@@ -89,11 +90,9 @@ def test_service_root_shell_csp_security_and_no_leaks(tmp_path: Path) -> None:
             "insertAdjacentHTML",
             "document.write",
             "eval(",
-            "localStorage",
-            "sessionStorage",
-            "document.cookie",
         ):
             assert forbidden not in html
+        assert_display_prefs_only(html)
 
         # Login form asks for Project ID + Bearer token as the first <form>.
         first_form = re.search(r"<form\b[^>]*>", html)

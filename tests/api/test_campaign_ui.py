@@ -8,10 +8,11 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from research_swarm.api.campaign import campaign_app
-from research_swarm.api.campaign_ui import _SCRIPT, REPORT_SCRIPT, campaign_shell
+from research_swarm.api.campaign_ui import _LIVE_INDICATORS, _SCRIPT, REPORT_SCRIPT, campaign_shell
 from research_swarm.swarm.interfaces import Candidate, Result, Trial
 from research_swarm.swarm.report import CampaignReader, overprint
 from research_swarm.swarm.store import SQLiteStore
+from tests.api.test_workbench_prefs import assert_display_prefs_only
 from tests.swarm.test_store import spec
 
 
@@ -53,7 +54,7 @@ def test_campaign_shell_csp_controls_and_xss_invariants() -> None:
     assert "connect-src 'self'" in html
     assert "form-action 'none'" in html
 
-    # Zero external CDN links and zero unsafe DOM / storage APIs.
+    # Zero external CDN links and zero unsafe DOM APIs; storage holds display prefs only.
     assert "http://" not in html and "https://" not in html
     for forbidden in (
         "innerHTML",
@@ -61,11 +62,9 @@ def test_campaign_shell_csp_controls_and_xss_invariants() -> None:
         "insertAdjacentHTML",
         "document.write",
         "eval(",
-        "localStorage",
-        "sessionStorage",
-        "document.cookie",
     ):
         assert forbidden not in html
+    assert_display_prefs_only(html)
 
     # Login form remains the first <form> in the shell document.
     first_form = re.search(r"<form\b[^>]*>", html)
@@ -82,7 +81,7 @@ def test_campaign_shell_csp_controls_and_xss_invariants() -> None:
     # One compact header row: the sliders button opens a Settings drawer with every utility.
     header = html.split("id=shell-bar hidden>", 1)[1].split("</header>", 1)[0]
     actions = header.split("<div class=wb-header-actions>", 1)[1]
-    assert actions.startswith("<button type=button id=settings-open class=wb-icon-btn ")
+    assert actions.startswith(_LIVE_INDICATORS + "<button type=button id=settings-open ")
     assert "<details class=wb-more" not in html
     for moved in ("id=submit-open", "id=refresh", "id=audit-open", "id=disconnect"):
         assert moved not in header
