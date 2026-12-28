@@ -21,12 +21,14 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     if (u.pathname === '/v1/projects') return send({projects: [
       {project_id:'alpha'}, {project_id:'beta'},
     ]});
-    if (/\/campaigns$/.test(u.pathname)) return send({
-      items:[{campaign_id:'new-replay',runtime_state:'completed',
-        summary:{trials:2,confirmed_score:0.867901}},
-        {campaign_id:'old-baseline',runtime_state:'failed',request:{max_trials:12}}],
-      next_cursor:null,
-    });
+    // List and detail share the service's public campaign view.
+    const campaigns = [{campaign_id:'new-replay',runtime_state:'completed',
+      desired_state:'completed',summary:{trials:2,confirmed_score:0.867901}},
+      {campaign_id:'old-baseline',runtime_state:'failed',desired_state:'failed',
+        request:{max_trials:12}}];
+    if (/\/campaigns$/.test(u.pathname)) return send({items:campaigns,next_cursor:null});
+    const detail = campaigns.find(c => u.pathname.endsWith('/campaigns/' + c.campaign_id));
+    if (detail) return send(detail);
     if (u.pathname.endsWith('/snapshot')) return send({
       campaign_revision:'fixed',meter:{trials:2},observed_cohorts:[],
     });
