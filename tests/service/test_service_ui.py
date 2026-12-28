@@ -119,7 +119,9 @@ def test_service_root_shell_csp_security_and_no_leaks(tmp_path: Path) -> None:
             assert ctrl_id in header
         assert "Switch project" in header
 
-        # Project-scoped API paths and live polling hooks exist in the shell script.
+        # Admin project switcher and project-scoped API paths exist in the shell.
+        assert "id=project-select" in header
+        assert "v1/projects" in _SERVICE_SCRIPT
         assert "v1/projects/" in _SERVICE_SCRIPT
         assert "/report" in _SERVICE_SCRIPT
         assert "/snapshot" in _SERVICE_SCRIPT

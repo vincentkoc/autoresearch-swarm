@@ -229,6 +229,7 @@ class ServiceConfig(BaseModel):
     poll_interval_seconds: FiniteFloat = Field(default=0.25, gt=0)
     shutdown_grace_seconds: FiniteFloat = Field(default=5.0, gt=0, le=300.0)
     lease_seconds: FiniteFloat = Field(default=30.0, gt=1.0, le=3600.0)
+    admin_token_file: Path | None = None
     runners: dict[str, RunnerProfile]
     projects: dict[str, ProjectProfile]
 
@@ -291,10 +292,11 @@ class ServiceConfig(BaseModel):
 
 
 class TokenVerifier:
-    """Compare bearer credentials against hashed project secrets without retaining raw tokens."""
+    """Compare bearer credentials against hashed secrets without retaining raw tokens."""
 
-    def __init__(self, verifiers: dict[str, str]) -> None:
+    def __init__(self, verifiers: dict[str, str], admin_verifier: str | None = None) -> None:
         self._verifiers = dict(verifiers)
+        self._admin_verifier = admin_verifier
 
     @classmethod
     def from_config(cls, config: ServiceConfig) -> TokenVerifier:
@@ -309,19 +311,41 @@ class TokenVerifier:
                 )
             seen[digest] = project_id
             verifiers[project_id] = digest
-        return cls(verifiers)
+        admin_verifier: str | None = None
+        if config.admin_token_file is not None:
+            admin_token = _read_token_file(config.admin_token_file)
+            admin_digest = _token_verifier(admin_token)
+            if admin_digest in seen:
+                raise ValueError(
+                    f"Admin bearer token must be distinct from project {seen[admin_digest]!r} token"
+                )
+            admin_verifier = admin_digest
+        return cls(verifiers, admin_verifier=admin_verifier)
 
-    def authenticate(self, presented: str) -> str | None:
-        """Return the authenticated project_id if valid, else None."""
+    def authenticate_scope(self, presented: str) -> tuple[bool, str | None]:
+        """Return (is_admin, project_id) using constant-time digest comparisons."""
         try:
             candidate = _token_verifier(presented.encode("ascii").decode("ascii"))
         except UnicodeEncodeError:
-            return None
-        matched: str | None = None
+            return False, None
+        matched_project: str | None = None
         for project_id, expected in self._verifiers.items():
             if hmac.compare_digest(candidate, expected):
-                matched = project_id
-        return matched
+                matched_project = project_id
+        is_admin = self._admin_verifier is not None and hmac.compare_digest(
+            candidate, self._admin_verifier
+        )
+        return is_admin, (None if is_admin else matched_project)
+
+    def authenticate(self, presented: str) -> str | None:
+        """Return the authenticated project_id if a project token matched, else None."""
+        is_admin, project_id = self.authenticate_scope(presented)
+        return None if is_admin else project_id
+
+    def authenticate_admin(self, presented: str) -> bool:
+        """Return True only when the opt-in admin bearer token matched."""
+        is_admin, _ = self.authenticate_scope(presented)
+        return is_admin
 
 
 def _resolve_path(base: Path, raw: Any, label: str) -> Path:
@@ -345,6 +369,10 @@ def load_service_config(path: Path) -> ServiceConfig:
     data = dict(raw)
     base = resolved.parent
     data["state_dir"] = _resolve_path(base, data.get("state_dir"), "state_dir")
+    if data.get("admin_token_file") is not None:
+        data["admin_token_file"] = _resolve_path(
+            base, data.get("admin_token_file"), "admin_token_file"
+        )
 
     raw_runners = data.get("runners")
     if not isinstance(raw_runners, dict):
