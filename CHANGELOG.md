@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Simplify the Overprint workbench header: a sidebar lists projects and newest-first
+  campaigns with coloured state, trial counts and best scores; a sliders button opens a
+  Settings drawer for theme, live updates, cohort, submission, audit, raw evidence and
+  session. Open complete trial and candidate evidence from the rows that need it.
+
+- Fix provider marks in Lineage nodes, stop Brain version buttons from swallowing
+  program Markdown, render programs as safe formatted text with a raw view, summarise
+  Lineage capture in one line with collapsed details, and add exact copy buttons for
+  diffs, parameters, IDs, programs and evidence blocks.
+
 - Show a color-coded multi-model campaign in all eight READMEs and update the view guide.
 
 - Refresh the README with a CPU walkthrough, a CLI reference and seven translations.

@@ -25,6 +25,10 @@ so far. Select a dot to inspect that candidate without changing the selection.
 - **Lineage** traces recorded parent links across generations. A link records
   ancestry, not a score improvement. Missing parents are not inferred.
 - **Brain** shows the search notes and versions of `program.md` when recorded.
+  Switch versions, read the program formatted or raw, and copy it exactly.
+
+Small copy buttons next to diffs, parameters, IDs and programs copy the full
+recorded text, not the clipped preview.
 
 The [experiment inventory](experiment-graph.md) is a separate graph browser.
 
@@ -45,8 +49,9 @@ research --token-file /path/to/read-token serve --db .research/program.sqlite --
 Open `http://127.0.0.1:8765/` and enter an existing read-scoped bearer credential.
 The shell contains no campaign data before authentication. It keeps the
 credential only in page memory, never in a URL, cookie or browser storage.
-Disconnect clears the credential and displayed evidence; reloading requires
-reconnecting. Remote deployments should use their existing authenticated TLS
+The sliders button opens **Settings**: theme, auto-refresh, comparison cohort,
+candidate submission, audit and Disconnect. Disconnect clears the credential
+and displayed evidence; reloading requires reconnecting. Remote deployments should use their existing authenticated TLS
 ingress.
 
 The picker loads up to 100 campaigns at a time. Choose **More campaigns**
@@ -59,6 +64,11 @@ and recorded selections. The browser and local report command initially use the
 campaign’s declared fidelity when it appears in the capture. Otherwise they use
 the highest captured fidelity. Earlier archived snapshots retain their recorded
 cohort.
+
+In shared-service mode, the header button opens a sidebar of projects (admin
+keys) and newest-first campaigns, each with a state colour, trial count and best
+score when recorded. Trial rows and candidate drawers open their complete stored
+evidence directly; **Raw evidence & events** in Settings browses everything.
 
 Refresh reads current evidence. It does not start jobs, create immutable reports,
 append events, or change the campaign. Each render uses a bounded capture and
