@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add Lineage zoom (buttons, keys, Ctrl/⌘-scroll and trackpad pinch, touch pinch, drag to
+  pan) with Fit and Center, and replay Overview progress from the first observation with a
+  play control and scrubber. Fill the full window width and height, equalise the hero
+  cells, compress leaderboard rows and tighten the phone layout.
+
+- Pick projects from a dropdown in the workspace sidebar, search projects and campaigns
+  together, and show when each campaign was last updated.
+
 - Simplify the Overprint workbench header: a sidebar lists projects and newest-first
   campaigns with coloured state, trial counts and best scores; a sliders button opens a
   Settings drawer for theme, live updates, cohort, submission, audit, raw evidence and
