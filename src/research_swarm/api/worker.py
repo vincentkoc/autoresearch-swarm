@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -26,6 +27,7 @@ from research_swarm.swarm.interfaces import (
 )
 from research_swarm.swarm.remote_proposals import ProposalStore
 from research_swarm.swarm.resources import CostMeter, _price
+from research_swarm.swarm.worker import HEARTBEAT_SECONDS, LOST_AFTER_SECONDS
 
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 
@@ -35,6 +37,15 @@ class WorkerGrant:
     campaign_id: str
     worker_id: str | None = None
     token: str = ""
+    # Attempts this grant holds are requeued after this long without a heartbeat.
+    # It defaults to the resident worker's own loss timeout so the two cannot drift.
+    lost_after_seconds: float = LOST_AFTER_SECONDS
+
+    def __post_init__(self) -> None:
+        if not HEARTBEAT_SECONDS < self.lost_after_seconds < math.inf:
+            raise ValueError(
+                f"worker lost_after_seconds must exceed the {HEARTBEAT_SECONDS:g}s heartbeat"
+            )
 
 
 class Observation(BaseModel):
@@ -310,7 +321,9 @@ def worker_router(database: Path, grant: WorkerGrant | Sequence[WorkerGrant]) ->
     @router.post("/requeue", dependencies=grant_secured)
     def requeue(request: Request) -> int:
         grant_item = grant_for(request)
-        return store.requeue_expired(grant_item.campaign_id, time.time() - 30)
+        return store.requeue_expired(
+            grant_item.campaign_id, time.time() - grant_item.lost_after_seconds
+        )
 
     @router.post("/claim", dependencies=grant_secured)
     def claim(campaign_id: str, worker_id: str, request: Request) -> dict[str, Any] | None:
