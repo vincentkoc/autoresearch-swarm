@@ -61,6 +61,19 @@
   never receives worker keys. Start a worker with `research swarm worker --service URL
   --project P --runner R --repo PATH`.
 
+- Set `reasoning` (`none` to `xhigh`) and `priority` (`default`, `flex`, `fast`,
+  `ultrafast`) on each `search.models` entry. Settings map to each provider's own
+  fields, such as OpenAI `reasoning_effort` and `service_tier`, OpenRouter
+  `reasoning.effort`, Anthropic `output_config.effort` and `speed`, Ollama `think`,
+  and Codex/Claude CLI flags. Unsupported combinations fail validation in
+  campaign specs and service runner config.
+- Arm labels carry the effective settings, such as
+  `llm-code-diff@openai:gpt-5.5·high·fast`. Run summaries report usage per model.
+  Optional per-model token prices charge priority-tier tokens at their own rates,
+  including tokens remote workers report for that model.
+- A provider that rejects the requested effort or tier now raises a proposer error
+  with the provider's message instead of an unhandled HTTP error.
+
 ## 0.2.0 - 2026-12-28
 
 - Accept the bundled `skills/` agent skills in release sdist validation, matching the
