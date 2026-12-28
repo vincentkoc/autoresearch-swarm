@@ -131,13 +131,13 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
         const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
         writeFileSync('artifacts/report-view/service-workspace-desktop.png',Buffer.from(shot.data,'base64'));
       }
-      await cdp.evaluate(`const f=document.querySelector('#workspace-filter');
-        f.value='old'; f.dispatchEvent(new Event('input'));`);
+      await cdp.evaluate(`{ const f=document.querySelector('#workspace-filter');
+        f.value='old'; f.dispatchEvent(new Event('input')); }`);
       assert.equal(await cdp.evaluate("document.querySelectorAll('#campaign-list .wb-camp-item').length"),1);
       assert.equal(await cdp.evaluate("document.querySelector('#campaign-count').textContent"),'1 / 2');
-      await cdp.evaluate(`const f=document.querySelector('#workspace-filter');
+      await cdp.evaluate(`{ const f=document.querySelector('#workspace-filter');
         f.value=''; f.dispatchEvent(new Event('input'));
-        document.querySelector('#workspace-close').click();`);
+        document.querySelector('#workspace-close').click(); }`);
       await cdp.evaluate("document.querySelector('#settings-open').click()");
       await waitUntil(() => cdp.evaluate("document.querySelector('#settings-drawer').open"),
         'Settings drawer at '+width);
