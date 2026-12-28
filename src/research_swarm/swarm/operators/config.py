@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -59,6 +61,17 @@ _LLM_OPERATORS: frozenset[OperatorName] = frozenset(
 )
 _OPTIONAL_MODEL_PROVIDERS: frozenset[ProviderName] = frozenset({"claude-cli", "codex-cli"})
 _PROVIDER_LOOKUP: dict[str, ProviderName] = {name: name for name in PROVIDER_NAMES}
+
+
+@dataclass(frozen=True)
+class LlmArm:
+    """One LLM operator bound to one model entry; index -1 means the default provider."""
+
+    name: str
+    operator: OperatorName
+    index: int
+    entry: ModelConfig | None
+    policy: ContextPolicy | None
 
 
 def _default_operators() -> list[OperatorName]:
@@ -288,14 +301,114 @@ class SearchOptions(BaseModel):
             return ChoiceRewrite(llm, self.objective, finite)
         return TextRewrite(llm, self.objective)
 
-    def build(self, spec: CampaignSpec) -> SearchPortfolio:
+    def llm_arms(self) -> list[LlmArm]:
+        """Resolve the configured LLM operators into named portfolio arms."""
+        llm_ops = [name for name in self.operators if name in _LLM_OPERATORS]
+        arms: list[LlmArm] = []
+        if self.models is not None:
+            if not self.objective:
+                raise ValueError("model operators need an objective")
+            entries = [_parse_model_entry(entry) for entry in self.models]
+            labels = _model_entry_labels(entries)
+            for index, (cfg, label) in enumerate(zip(entries, labels, strict=True)):
+                entry_ops = cfg.operators if cfg.operators is not None else llm_ops
+                if set(cfg.operator_context) - set(entry_ops):
+                    raise ValueError("model context override names an inactive operator")
+                if not entry_ops:
+                    raise ValueError("models configuration requires at least one LLM operator")
+                agent_cmd = (
+                    cfg.agent_command if cfg.agent_command is not None else self.agent_command
+                )
+                if cfg.provider == "agent" and not agent_cmd:
+                    raise ValueError("agent provider requires agent_command")
+                for op_name in entry_ops:
+                    policy = (
+                        self.context.overlay(self.operator_context.get(op_name))
+                        .overlay(cfg.context)
+                        .overlay(cfg.operator_context.get(op_name))
+                    )
+                    arms.append(LlmArm(f"{op_name}@{label}", op_name, index, cfg, policy))
+        elif llm_ops:
+            if not self.objective:
+                raise ValueError("model operators need an objective")
+            if self.provider == "agent":
+                if not self.agent_command:
+                    raise ValueError("agent provider requires agent_command")
+            elif self.provider not in _OPTIONAL_MODEL_PROVIDERS and not self.model:
+                raise ValueError("model operators need a model and objective")
+            arms.extend(LlmArm(name, name, -1, None, None) for name in llm_ops)
+        return arms
+
+    def provider_settings(self, arm: LlmArm, cwd: Path | None) -> dict[str, Any]:
+        """Keyword arguments for build_provider, merging a model entry over the defaults."""
+        cfg = arm.entry
+        if cfg is None:
+            return {
+                "provider": self.provider,
+                "model": self.model,
+                "host": self.host,
+                "port": self.port,
+                "base_url": self.base_url,
+                "api_key_env": self.api_key_env,
+                "max_tokens": self.max_tokens,
+                "json_mode": self.json_mode,
+                "agent_command": self.agent_command,
+                "binary": self.binary,
+                "extra_args": self.extra_args,
+                "cwd": cwd,
+                "max_retries": self.max_retries,
+                "retry_base_delay": self.retry_base_delay,
+            }
+        return {
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "host": cfg.host if cfg.host is not None else self.host,
+            "port": cfg.port if cfg.port is not None else self.port,
+            "base_url": cfg.base_url,
+            "api_key_env": cfg.api_key_env,
+            "max_tokens": cfg.max_tokens if cfg.max_tokens is not None else self.max_tokens,
+            "temperature": cfg.temperature,
+            "json_mode": cfg.json_mode if cfg.json_mode is not None else self.json_mode,
+            "agent_command": (
+                cfg.agent_command if cfg.agent_command is not None else self.agent_command
+            ),
+            "binary": cfg.binary,
+            "extra_args": cfg.extra_args if cfg.extra_args is not None else (),
+            "cwd": cwd,
+            "max_retries": cfg.max_retries if cfg.max_retries is not None else self.max_retries,
+            "retry_base_delay": (
+                cfg.retry_base_delay if cfg.retry_base_delay is not None else self.retry_base_delay
+            ),
+        }
+
+    def arm_policy(self, arm: LlmArm) -> ContextPolicy:
+        return arm.policy or self.context.overlay(self.operator_context.get(arm.operator))
+
+    def build_llm_arm(self, arm: LlmArm, generate: Generate, task_path: Path) -> TextRewrite:
+        """Build one arm's operator around a caller-supplied provider."""
+        finite = {
+            key: tuple(str(value) for value in domain)
+            for key, domain in self.space.items()
+            if isinstance(domain, list) and all(isinstance(value, str) for value in domain)
+        }
+        operator = self._build_llm_operator(arm.operator, generate, task_path, finite)
+        assert isinstance(operator, TextRewrite)
+        operator.configure_context(self.arm_policy(arm))
+        return operator
+
+    def build(
+        self,
+        spec: CampaignSpec,
+        *,
+        deferred_llm: Callable[[str, OperatorName], Operator] | None = None,
+    ) -> SearchPortfolio:
+        """Build the portfolio. deferred_llm replaces every LLM arm without a provider."""
         rng = random.Random(spec.seed)
         finite: dict[str, tuple[str, ...]] = {}
         for key, domain in self.space.items():
             if isinstance(domain, list) and all(isinstance(value, str) for value in domain):
                 finite[key] = tuple(str(value) for value in domain)
         operators: dict[str, Operator] = {}
-        llm_ops: list[OperatorName] = []
         policies: dict[str, ContextPolicy] = {}
         base_policies: dict[str, ContextPolicy] = {k: v for k, v in self.operator_context.items()}
         for name in self.operators:
@@ -322,85 +435,25 @@ class SearchOptions(BaseModel):
                 operators[name] = EnsembleAdd()
             elif name == "new-seed":
                 operators[name] = NewSeed(rng)
-            else:
-                llm_ops.append(name)
 
         task_path = Path(self.repo_dir) if self.repo_dir is not None else Path(spec.task_dir)
         agent_cwd = task_path if task_path.is_dir() else None
-
-        if self.models is not None:
-            if not self.objective:
-                raise ValueError("model operators need an objective")
-            entries = [_parse_model_entry(entry) for entry in self.models]
-            labels = _model_entry_labels(entries)
-            for cfg, label in zip(entries, labels, strict=True):
-                entry_ops = cfg.operators if cfg.operators is not None else llm_ops
-                if set(cfg.operator_context) - set(entry_ops):
-                    raise ValueError("model context override names an inactive operator")
-                if not entry_ops:
-                    raise ValueError("models configuration requires at least one LLM operator")
-                agent_cmd = (
-                    cfg.agent_command if cfg.agent_command is not None else self.agent_command
-                )
-                if cfg.provider == "agent" and not agent_cmd:
-                    raise ValueError("agent provider requires agent_command")
-                llm = build_provider(
-                    cfg.provider,
-                    model=cfg.model,
-                    host=cfg.host if cfg.host is not None else self.host,
-                    port=cfg.port if cfg.port is not None else self.port,
-                    base_url=cfg.base_url,
-                    api_key_env=cfg.api_key_env,
-                    max_tokens=cfg.max_tokens if cfg.max_tokens is not None else self.max_tokens,
-                    temperature=cfg.temperature,
-                    json_mode=cfg.json_mode if cfg.json_mode is not None else self.json_mode,
-                    agent_command=agent_cmd,
-                    binary=cfg.binary,
-                    extra_args=cfg.extra_args if cfg.extra_args is not None else (),
-                    cwd=agent_cwd,
-                    max_retries=(
-                        cfg.max_retries if cfg.max_retries is not None else self.max_retries
-                    ),
-                    retry_base_delay=(
-                        cfg.retry_base_delay
-                        if cfg.retry_base_delay is not None
-                        else self.retry_base_delay
-                    ),
-                )
-                for op_name in entry_ops:
-                    arm_name = f"{op_name}@{label}"
-                    operators[arm_name] = self._build_llm_operator(op_name, llm, task_path, finite)
-                    policies[arm_name] = (
-                        self.context.overlay(self.operator_context.get(op_name))
-                        .overlay(cfg.context)
-                        .overlay(cfg.operator_context.get(op_name))
-                    )
-        elif llm_ops:
-            if not self.objective:
-                raise ValueError("model operators need an objective")
-            if self.provider == "agent":
-                if not self.agent_command:
-                    raise ValueError("agent provider requires agent_command")
-            elif self.provider not in _OPTIONAL_MODEL_PROVIDERS and not self.model:
-                raise ValueError("model operators need a model and objective")
-            llm = build_provider(
-                self.provider,
-                model=self.model,
-                host=self.host,
-                port=self.port,
-                base_url=self.base_url,
-                api_key_env=self.api_key_env,
-                max_tokens=self.max_tokens,
-                json_mode=self.json_mode,
-                agent_command=self.agent_command,
-                binary=self.binary,
-                extra_args=self.extra_args,
-                cwd=agent_cwd,
-                max_retries=self.max_retries,
-                retry_base_delay=self.retry_base_delay,
-            )
-            for name in llm_ops:
-                operators[name] = self._build_llm_operator(name, llm, task_path, finite)
+        providers: dict[int, Generate] = {}
+        for arm in self.llm_arms():
+            if deferred_llm is not None:
+                operators[arm.name] = deferred_llm(arm.name, arm.operator)
+                # A ticket stands in for a recipe the worker has not produced yet.
+                policies[arm.name] = (
+                    arm.policy or self.context.overlay(base_policies.get(arm.name))
+                ).model_copy(update={"coordination": False})
+                continue
+            llm = providers.get(arm.index)
+            if llm is None:
+                settings = self.provider_settings(arm, agent_cwd)
+                llm = providers[arm.index] = build_provider(**settings)
+            operators[arm.name] = self._build_llm_operator(arm.operator, llm, task_path, finite)
+            if arm.policy is not None:
+                policies[arm.name] = arm.policy
         active_names = {name.split("@", 1)[0] for name in operators}
         if set(self.operator_context) - active_names:
             raise ValueError("context override names an inactive operator")
@@ -452,6 +505,11 @@ def _options(spec: CampaignSpec) -> SearchOptions:
     options.setdefault("space", spec.search_space)
     options.setdefault("min_replicates", max(2, spec.min_replicates, spec.confirmation_replicates))
     return SearchOptions.model_validate(options)
+
+
+def search_options(spec: CampaignSpec) -> SearchOptions:
+    """Validated search settings of a campaign, merged from search and options.search."""
+    return _options(spec)
 
 
 def from_spec(spec: CampaignSpec) -> SearchPortfolio:
