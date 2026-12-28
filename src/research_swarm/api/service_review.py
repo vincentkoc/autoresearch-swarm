@@ -73,7 +73,9 @@ SCRIPT = r"""
   function path() { return campaignBase(owner.campaign); }
   async function guarded(n, fn) {
     try { await fn(); }
-    catch (error) { if (current(n)) note.textContent = error.message; }
+    catch (error) {
+      if (current(n)) { note.textContent = error.message; more.disabled = false; }
+    }
   }
   function pageMore(n, fn) {
     if (!current(n)) return;
@@ -115,14 +117,14 @@ SCRIPT = r"""
       }
       for (const attempt of data.attempts || []) {
         content.append(jsonBlock('Attempt ' + (attempt.attempt_id || attempt.id || '') +
-          ' · ' + (attempt.status || attempt.state || 'stored receipt'), attempt, true));
+          ' · ' + (attempt.observation?.status || attempt.status || attempt.state || 'active'),
+          attempt, true));
       }
       note.textContent = 'Trial ' + trialId + ' · ' + data.total + ' stored attempts';
       pageMore(n, data.next_cursor ? () => attempts(trialId, data.next_cursor, n) : null);
     });
   }
-  async function trials(cursor = null, n = start()) {
-    const filter = query.value.trim();
+  async function trials(cursor = null, n = start(), filter = query.value.trim()) {
     await guarded(n, async () => {
       const params = new URLSearchParams({limit: '25', q: filter});
       if (cursor) params.set('cursor', cursor);
@@ -141,7 +143,7 @@ SCRIPT = r"""
         content.append(card);
       }
       note.textContent = data.total + ' matching trials · records loaded in pages of 25';
-      pageMore(n, data.next_cursor ? () => trials(data.next_cursor, n) : null);
+      pageMore(n, data.next_cursor ? () => trials(data.next_cursor, n, filter) : null);
     });
   }
   async function events(after = 0, campaignAfter = 0, n = start()) {

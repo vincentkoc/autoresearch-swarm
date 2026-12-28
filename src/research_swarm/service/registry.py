@@ -355,13 +355,15 @@ class ServiceRegistry:
                         or data.get("project") != project_id
                         or data.get("order") != "newest"
                         or type(data.get("at")) not in (int, float)
-                        or not math.isfinite(data["at"])
                         or not isinstance(data.get("id"), str)
                     ):
                         raise ValueError("Invalid campaign cursor scope")
+                    timestamp = float(data["at"])
+                    if not math.isfinite(timestamp) or not 0 <= timestamp <= 2**63 - 1:
+                        raise ValueError("Invalid campaign cursor timestamp")
                     where += " AND (created_at < ? OR (created_at = ? AND campaign_id < ?))"
-                    params.extend([data["at"], data["at"], data["id"]])
-                except (ValueError, TypeError, KeyError) as exc:
+                    params.extend([timestamp, timestamp, data["id"]])
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
                     raise ValueError("Invalid campaign cursor") from exc
         params.append(limit + 1)
         with _connect(self.path) as db:

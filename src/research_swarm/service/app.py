@@ -8,7 +8,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -569,8 +569,11 @@ def service_app(
         request: Request,
         cursor: str | None = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 100,
+        order: Literal["id", "newest"] = "id",
     ) -> dict[str, Any]:
-        return registry.list_project(project_for(request).project_id, cursor=cursor, limit=limit)
+        return registry.list_project(
+            project_for(request).project_id, cursor=cursor, limit=limit, order=order
+        )
 
     @app.get("/v1/projects/{project_id}/campaigns/{campaign_id}", dependencies=protected)
     def get_campaign(campaign_id: str, request: Request) -> dict[str, Any]:
