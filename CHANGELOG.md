@@ -31,6 +31,14 @@
   fall back to the newest. **Copy link** sits in the header. Exported reports support
   `#<tab>` and `#<tab>/candidate/<id>`. Credentials never enter the URL.
 
+- Publish a campaign run on any machine to the shared service with `research publish`
+  or `research run --publish`. The machine uploads a consistent copy whenever its
+  evidence changes and retries while the service is unreachable; the service checks
+  the copy, rejects older uploads and serves it read-only under the project, tagged
+  with the reporting host. Only that campaign leaves the machine: other campaigns and
+  any panel study sharing the file are stripped from the copy. Enable per project with
+  `allow_published: true`.
+
 ## 0.2.0 - 2026-12-28
 
 - Accept the bundled `skills/` agent skills in release sdist validation, matching the

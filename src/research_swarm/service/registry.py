@@ -7,20 +7,32 @@ import json
 import math
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+from research_swarm.publish import revision_regressed
 from research_swarm.swarm.canonical import canonical_bytes
 from research_swarm.swarm.db import BUSY_TIMEOUT_MS, retry_busy
 
 REGISTRY_SCHEMA_VERSION = 1
 
-DesiredState = Literal["created", "running", "paused", "cancelled", "completed", "failed"]
-RuntimeState = Literal[
-    "idle", "starting", "running", "stopping", "paused", "cancelled", "completed", "failed"
+DesiredState = Literal[
+    "created", "running", "paused", "cancelled", "completed", "failed", "published"
 ]
+RuntimeState = Literal[
+    "idle",
+    "starting",
+    "running",
+    "stopping",
+    "paused",
+    "cancelled",
+    "completed",
+    "failed",
+    "published",
+]
+PUBLISHED: Literal["published"] = "published"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS service_campaigns (
@@ -78,6 +90,11 @@ class RegistryConflict(ValueError):
 
 class RegistryNotFound(ValueError):
     """Raised when a requested project-scoped campaign does not exist."""
+
+
+def _require_managed(row: sqlite3.Row) -> None:
+    if row["desired_state"] == PUBLISHED:
+        raise RegistryConflict("Published campaigns are read-only; manage them where they run")
 
 
 def _json(value: Any) -> str:
@@ -444,6 +461,7 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise RegistryNotFound(f"Unknown campaign {campaign_id!r}")
+            _require_managed(row)
             state = row["desired_state"]
             if state == "running":
                 return dict(row)
@@ -472,6 +490,7 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise RegistryNotFound(f"Unknown campaign {campaign_id!r}")
+            _require_managed(row)
             state = row["desired_state"]
             if state == "running":
                 return dict(row)
@@ -507,6 +526,7 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise RegistryNotFound(f"Unknown campaign {campaign_id!r}")
+            _require_managed(row)
             state = row["desired_state"]
             if state == "paused":
                 return dict(row)
@@ -537,6 +557,7 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise RegistryNotFound(f"Unknown campaign {campaign_id!r}")
+            _require_managed(row)
             state = row["desired_state"]
             if state == "cancelled":
                 return dict(row)
@@ -559,6 +580,101 @@ class ServiceRegistry:
                     (project_id, campaign_id),
                 ).fetchone()
             )
+
+    def publish(
+        self,
+        *,
+        project_id: str,
+        campaign_id: str,
+        campaign_db: Path,
+        provenance: dict[str, Any],
+        spec_dict: dict[str, Any],
+        summary: dict[str, Any],
+        selected_trial_id: str | None,
+        install: Callable[[], None],
+    ) -> tuple[dict[str, Any], bool]:
+        """Register or advance a read-only published campaign; ``install`` swaps the file.
+
+        The revision check, file swap and record update share one write transaction,
+        so an older upload can never replace newer stored evidence.
+        """
+        now = time.time()
+        # Serialize before the swap so a bad value cannot leave a swapped, unrecorded file.
+        provenance_json = _json(provenance)
+        spec_json = _spec_json(spec_dict)
+        summary_json = _json(summary)
+        with _connect(self.path, write=True) as db:
+            row = db.execute(
+                "SELECT * FROM service_campaigns WHERE project_id=? AND campaign_id=?",
+                (project_id, campaign_id),
+            ).fetchone()
+            if row is not None:
+                if row["desired_state"] != PUBLISHED:
+                    raise RegistryConflict(
+                        f"Campaign {campaign_id!r} is managed by this service and cannot be "
+                        "replaced by a published upload"
+                    )
+                stored = json.loads(row["provenance_json"]).get("revision") or {}
+                if revision_regressed(provenance["revision"], stored):
+                    raise RegistryConflict(
+                        "Published upload is older than the stored campaign evidence"
+                    )
+            install()
+            detail = {"host_label": provenance["host_label"], "revision": provenance["revision"]}
+            if row is None:
+                db.execute(
+                    """
+                    INSERT INTO service_campaigns(
+                        project_id, campaign_id, request_digest, runner_id,
+                        desired_state, runtime_state, generation,
+                        campaign_db, staged_dir, workspace_dir,
+                        provenance_json, spec_json, requested_json, summary_json,
+                        selected_trial_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id,
+                        campaign_id,
+                        PUBLISHED,
+                        PUBLISHED,
+                        PUBLISHED,
+                        PUBLISHED,
+                        str(campaign_db),
+                        str(campaign_db.parent),
+                        str(campaign_db.parent),
+                        provenance_json,
+                        spec_json,
+                        summary_json,
+                        selected_trial_id,
+                        now,
+                        now,
+                    ),
+                )
+                generation = 1
+            else:
+                generation = int(row["generation"]) + 1
+                db.execute(
+                    "UPDATE service_campaigns SET generation=?, provenance_json=?, spec_json=?, "
+                    "summary_json=?, selected_trial_id=?, updated_at=? "
+                    "WHERE project_id=? AND campaign_id=?",
+                    (
+                        generation,
+                        provenance_json,
+                        spec_json,
+                        summary_json,
+                        selected_trial_id,
+                        now,
+                        project_id,
+                        campaign_id,
+                    ),
+                )
+            _event(db, project_id, campaign_id, PUBLISHED, generation, detail)
+            record = db.execute(
+                "SELECT * FROM service_campaigns WHERE project_id=? AND campaign_id=?",
+                (project_id, campaign_id),
+            ).fetchone()
+            assert record is not None
+            return dict(record), row is None
 
     def claim_next(
         self,

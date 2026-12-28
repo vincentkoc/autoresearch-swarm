@@ -46,3 +46,6 @@ projects:
     default_direction: maximize
     require_pinned_revision: true
     require_git: true
+    # Accept read-only campaigns published by machines running them locally.
+    allow_published: false
+    max_published_bytes: 268435456

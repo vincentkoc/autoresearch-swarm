@@ -1692,14 +1692,14 @@ function syncCampaignMeta(meta) {
   const canStart = desired === 'created';
   const canPause = desired === 'running';
   const canResume = (desired === 'paused' || desired === 'failed') && runtime !== 'stopping';
-  const canCancel = Boolean(desired) && desired !== 'completed' && desired !== 'cancelled';
+  const canCancel = Boolean(desired) && !['completed', 'cancelled', 'published'].includes(desired);
   if (startBtn) { startBtn.hidden = !canStart; startBtn.disabled = actionBusy; }
   if (pauseBtn) { pauseBtn.hidden = !canPause; pauseBtn.disabled = actionBusy; }
   if (resumeBtn) { resumeBtn.hidden = !canResume; resumeBtn.disabled = actionBusy; }
   if (cancelBtn) { cancelBtn.hidden = !canCancel; cancelBtn.disabled = actionBusy; }
   if (controlsWrap) controlsWrap.hidden = !(canStart || canPause || canResume || canCancel);
   if (submitOpen) {
-    submitOpen.disabled = desired === 'cancelled';
+    submitOpen.disabled = desired === 'cancelled' || desired === 'published';
   }
   syncWorkspaceTrigger();
   postRunState();
