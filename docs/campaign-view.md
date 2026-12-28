@@ -19,11 +19,14 @@ brand colors.
 best observed result, not a confirmed winner.
 The step line tracks the best score seen
 so far. Select a dot to inspect that candidate without changing the selection.
+**Play** replays the observations from the first trial; drag the scrubber to any point.
 
 - **Trials & diffs** lets you compare two candidates and inspect any recorded
   patches. A parameter-only run may have no code diff.
 - **Lineage** traces recorded parent links across generations. A link records
   ancestry, not a score improvement. Missing parents are not inferred.
+  Zoom with the corner buttons, Ctrl/⌘ + scroll or a pinch; drag or scroll to pan.
+  **Fit** shows the whole graph and **Center** returns to the selected candidate.
 - **Brain** shows the search notes and versions of `program.md` when recorded.
   Switch versions, read the program formatted or raw, and copy it exactly.
 
@@ -65,9 +68,9 @@ campaign’s declared fidelity when it appears in the capture. Otherwise they us
 the highest captured fidelity. Earlier archived snapshots retain their recorded
 cohort.
 
-In shared-service mode, the header button opens a sidebar of projects (admin
-keys) and newest-first campaigns, each with a state colour, trial count and best
-score when recorded. Trial rows and candidate drawers open their complete stored
+In shared-service mode, the header button opens a sidebar with a project dropdown
+(admin keys), one search box for projects and campaigns, and newest-first campaigns,
+each with a state colour, trial count, best score when recorded and last update. Trial rows and candidate drawers open their complete stored
 evidence directly; **Raw evidence & events** in Settings browses everything.
 
 Refresh reads current evidence. It does not start jobs, create immutable reports,

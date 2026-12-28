@@ -281,8 +281,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-main {
   flex: 1 1 auto;
   width: 100%;
-  max-width: 1520px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   padding: var(--wb-space) clamp(16px, 2.5vw, 40px) 48px;
   min-width: 0;
 }
@@ -352,7 +352,7 @@ body.wb-embedded > .wb-dock { display: none !important; }
 /* Overview hero: an unboxed strip with hairline dividers. */
 .wb-hero-grid {
   display: grid;
-  grid-template-columns: 1.5fr 1fr 1fr 1.3fr;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
   border-top: var(--wb-ink-rule);
   border-bottom: var(--wb-hairline);
@@ -436,6 +436,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-chart { margin: 0; }
 .wb-chart-key {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 4px 16px;
   flex-wrap: wrap;
@@ -576,15 +578,29 @@ body.wb-embedded > .wb-dock { display: none !important; }
   list-style: none;
   margin: 0 -16px;
   padding: 0;
-  max-height: 660px;
+  max-height: max(360px, calc(100dvh - 330px));
   overflow: auto;
 }
+/* Two dense lines: rank, name, tests, score; then the score bar beside its note. */
 .op-ranks .wb-rank-row {
   grid-template-columns: 20px minmax(0, 1fr) auto auto;
-  gap: 6px 12px;
-  padding: 10px 16px;
+  gap: 2px 12px;
+  padding: 6px 16px;
   cursor: pointer;
   outline-offset: -3px;
+}
+.op-ranks .wb-rank-row > .op-track {
+  grid-column: 2 / 4;
+  grid-row: 2;
+  align-self: center;
+  height: 4px;
+}
+.op-ranks .wb-rank-row > .op-track i { top: -3px; height: 10px; }
+.op-ranks .wb-rank-row > small {
+  grid-column: 4;
+  grid-row: 2;
+  white-space: nowrap;
+  line-height: 1.3;
 }
 .op-ranks .wb-rank-row:first-child { border-top: 0; }
 .wb-rank-row:hover { background: var(--op-well); }
@@ -828,13 +844,46 @@ body.wb-embedded > .wb-dock { display: none !important; }
   align-items: start;
 }
 .op .wb-lineage { font-size: 13px; }
+.op .wb-lineage { position: relative; }
+/* The graph owns the remaining viewport height; zoom and pan stay inside it. */
 .wb-lineage .op-net-viewport {
-  max-height: min(68dvh, 640px);
+  position: relative;
+  height: max(360px, calc(100dvh - 300px));
+  max-height: none;
   padding: 16px;
-  cursor: default;
+  cursor: grab;
   user-select: auto;
+  touch-action: pan-x pan-y;
 }
-.wb-net-plane { width: 100%; }
+.wb-lineage[data-dragging] .op-net-viewport { cursor: grabbing; user-select: none; }
+.wb-lineage .op-node { cursor: pointer; }
+.wb-net-zoom { position: relative; margin-inline: auto; }
+.wb-net-plane { width: 100%; transform-origin: 0 0; }
+.wb-net-tools {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  background: var(--op-panel);
+  border: 1px solid var(--op-rule);
+  box-shadow: 2px 2px 0 var(--op-rule);
+}
+.op .wb-net-tools button {
+  min-width: 32px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-left: 1px solid var(--op-rule);
+  background: none;
+  color: var(--op-ink);
+  font: 500 12px/1 var(--op-mono);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.op .wb-net-tools button:first-child { border-left: 0; }
+.op .wb-net-tools button:hover { background: var(--op-well); color: var(--op-action); }
+.op .wb-net-tools [data-net-zoom-level] { min-width: 52px; }
 .wb-net-edges {
   position: absolute;
   inset: 0;
@@ -1529,9 +1578,10 @@ body.wb-embedded > .wb-dock { display: none !important; }
   }
   .wb-more-menu .op-button { justify-content: flex-start; }
   .wb-main { padding: 16px 12px 24px; }
-  .wb-lineage-filter { flex-basis: 100%; }
+  .wb-lineage-toolbar { flex-wrap: nowrap; gap: 8px; }
+  .wb-lineage-filter { flex: 1 1 auto; min-width: 0; }
   .op .wb-lineage-toolbar :is(input, button) { min-height: 44px; }
-  .wb-lineage-toolbar .op-button { width: 100%; }
+  .wb-lineage-toolbar .op-button { flex: none; }
   /* Press 2x2 hero. */
   .wb-hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wb-stat, .wb-stat:last-child { padding: 12px; }
@@ -1542,11 +1592,6 @@ body.wb-embedded > .wb-dock { display: none !important; }
   .wb-rank-id { flex-wrap: wrap; row-gap: 4px; }
   /* Leaderboard first: the ranking is what a phone reader came for. */
   .wb-overview-grid { grid-template-areas: "ranks" "chart" "diff"; }
-  .wb-rank-list { max-height: none; }
-  .op-ranks .wb-rank-row { grid-template-columns: 20px minmax(0, 1fr) auto; }
-  .op-ranks .wb-rank-row > .wb-tests { grid-column: 2 / 4; grid-row: 2; }
-  .op-ranks .wb-rank-row > strong { grid-column: 3; grid-row: 1; }
-  .op-ranks .wb-rank-row > :is(.op-track, small) { grid-column: 2 / 4; }
   .wb-delta-cell { padding: 10px; }
   .wb-compare-panes { grid-template-columns: minmax(0, 1fr); }
   .wb-drawer-nav { width: 100%; justify-content: space-between; }
@@ -1586,4 +1631,52 @@ body.wb-embedded > .wb-dock { display: none !important; }
     border-width: 0;
     box-shadow: none;
   }
+}
+
+/* Long operator names truncate in the key; the full name stays in the title and legend marks. */
+.wb-chart-key > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Progress playback: a play control and scrubber under the plot. */
+.wb-playback {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+.op .wb-play { min-height: 30px; padding: 0 12px; flex: none; }
+.wb-playback input[type=range] {
+  flex: 1 1 auto;
+  min-width: 80px;
+  accent-color: var(--op-ink);
+}
+.wb-playback-readout {
+  flex: none;
+  font: 12px/1.3 var(--op-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--op-muted);
+  white-space: nowrap;
+}
+.wb-graph [data-playhead] { stroke: var(--op-action); stroke-width: 1.5px; }
+.wb-chart[data-replaying] .wb-plot-label[data-label=best] { visibility: hidden; }
+
+@media (max-width: 760px) {
+  .wb-page-meta { display: none; }
+  .wb-lineage .op-net-viewport { height: max(300px, calc(100dvh - 230px)); padding: 10px; }
+  .op .wb-net-tools button { min-height: 36px; min-width: 36px; }
+  .op .wb-net-tools [data-net-zoom=focus] { display: none; }
+  .wb-playback { flex-wrap: wrap; gap: 8px; }
+  .wb-playback-readout { flex-basis: 100%; white-space: normal; }
+  .wb-rank-list { max-height: none; }
+  .op-ranks .wb-rank-row { grid-template-columns: 20px minmax(0, 1fr) auto; padding: 8px 16px; }
+  .op-ranks .wb-rank-row > strong { grid-column: 3; grid-row: 1; }
+  .op-ranks .wb-rank-row > .op-track { grid-column: 2; grid-row: 2; }
+  .op-ranks .wb-rank-row > small { grid-column: 3; grid-row: 2; }
+  .op-ranks .wb-rank-row > .wb-tests { grid-column: 2 / 4; grid-row: 3; }
+  .op-ranks .wb-rank-row > .wb-tests:empty { display: none; }
 }

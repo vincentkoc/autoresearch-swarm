@@ -253,9 +253,27 @@ _SCRIPT = (
       .find(el => el.dataset.run === run) || null;
   }
 
+  // The graph takes the rest of the window below it, whichever element scrolls the page.
+  function sizeLineage(viewport) {
+    if (!viewport.clientWidth) return;
+    const main = viewport.closest('.wb-main');
+    const scroller = main && /auto|scroll/.test(getComputedStyle(main).overflowY) &&
+      main.scrollHeight > main.clientHeight ? main : null;
+    const top = scroller ? scroller.getBoundingClientRect().top : 0;
+    const room = scroller ? scroller.clientHeight : innerHeight;
+    const offset = viewport.getBoundingClientRect().top - top +
+      (scroller ? scroller.scrollTop : scrollY);
+    const height = room - Math.min(offset, room * 0.45) - 56;
+    viewport.style.height = Math.max(300, Math.round(height)) + 'px';
+  }
+  addEventListener('resize', () => {
+    document.querySelectorAll('[data-panel=lineage] .op-net-viewport').forEach(sizeLineage);
+  });
+
   function centerLineage() {
     document.querySelectorAll('[data-panel=lineage] [data-run]:not([hidden]) .op-net-viewport')
       .forEach(viewport => {
+        sizeLineage(viewport);
         if (viewport.dataset.centered || !viewport.clientWidth) return;
         const node = viewport.querySelector('[aria-pressed=true]');
         if (node) {
@@ -887,6 +905,246 @@ _SCRIPT = (
     if (copyBtn) {
       copyBtn.addEventListener('click', () => copyText(activeContent, copyBtn));
     }
+  });
+
+  // Lineage zoom: buttons, keys, Ctrl/⌘ + wheel (trackpad pinch), Safari gestures, touch pinch.
+  const ZOOM_MIN = 0.04;
+  const ZOOM_MAX = 2.5;
+  function lineageZoom(net) {
+    if (net.wbZoom) return net.wbZoom;
+    const viewport = net.querySelector('.op-net-viewport');
+    const sizer = net.querySelector('.wb-net-zoom');
+    const plane = net.querySelector('.wb-net-plane');
+    const level = net.querySelector('[data-net-zoom-level]');
+    if (!viewport || !sizer || !plane) return null;
+    let scale = 1;
+    let baseW = 0;
+    let baseH = 0;
+    function measure() {
+      plane.style.transform = '';
+      plane.style.width = '';
+      sizer.style.width = '';
+      sizer.style.height = '';
+      sizer.style.marginTop = '';
+      baseW = plane.offsetWidth;
+      baseH = plane.offsetHeight;
+      if (baseW) plane.style.width = baseW + 'px';
+    }
+    function apply(next, ax, ay) {
+      if (!baseW) measure();
+      if (!baseW || !Number.isFinite(next)) return;
+      next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+      const px = ax ?? viewport.clientWidth / 2;
+      const py = ay ?? viewport.clientHeight / 2;
+      const cx = (viewport.scrollLeft + px - sizer.offsetLeft) / scale;
+      const cy = (viewport.scrollTop + py - sizer.offsetTop) / scale;
+      scale = next;
+      plane.style.transform = scale === 1 ? '' : 'scale(' + scale + ')';
+      sizer.style.width = baseW * scale + 'px';
+      sizer.style.height = baseH * scale + 'px';
+      // A graph shorter than the viewport sits in its middle instead of hugging the top.
+      const pad = getComputedStyle(viewport);
+      const roomY = viewport.clientHeight - parseFloat(pad.paddingTop) -
+        parseFloat(pad.paddingBottom);
+      sizer.style.marginTop = Math.max(0, (roomY - baseH * scale) / 2) + 'px';
+      viewport.scrollLeft = cx * scale + sizer.offsetLeft - px;
+      viewport.scrollTop = cy * scale + sizer.offsetTop - py;
+      net.dataset.zoom = scale.toFixed(3);
+      if (level) level.textContent = Math.round(scale * 100) + '%';
+    }
+    function fit() {
+      measure();
+      if (!baseW) return;
+      const room = 24;
+      apply(Math.min(1, (viewport.clientWidth - room) / baseW,
+        (viewport.clientHeight - room) / baseH), 0, 0);
+      viewport.scrollLeft = 0;
+      viewport.scrollTop = 0;
+    }
+    function focus() {
+      if (!baseW) measure();
+      const node = plane.querySelector('[aria-pressed=true]') || plane.querySelector('.op-node');
+      if (!node) return;
+      viewport.scrollLeft = sizer.offsetLeft + (node.offsetLeft + node.offsetWidth / 2) * scale
+        - viewport.clientWidth / 2;
+      viewport.scrollTop = sizer.offsetTop + (node.offsetTop + node.offsetHeight / 2) * scale
+        - viewport.clientHeight / 2;
+    }
+    function local(clientX, clientY) {
+      const r = viewport.getBoundingClientRect();
+      return [clientX - r.left, clientY - r.top];
+    }
+    net.querySelectorAll('[data-net-zoom]').forEach(btn => btn.addEventListener('click', () => {
+      const action = btn.dataset.netZoom;
+      if (action === 'in') apply(scale * 1.25);
+      else if (action === 'out') apply(scale / 1.25);
+      else if (action === 'reset') apply(1);
+      else if (action === 'fit') fit();
+      else if (action === 'focus') focus();
+    }));
+    viewport.addEventListener('wheel', event => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+      const delta = Math.max(-60, Math.min(60, event.deltaY * unit));
+      apply(scale * Math.exp(-delta * 0.01), ...local(event.clientX, event.clientY));
+    }, {passive: false});
+    let gestureFrom = 1;
+    viewport.addEventListener('gesturestart', event => {
+      event.preventDefault();
+      gestureFrom = scale;
+    });
+    viewport.addEventListener('gesturechange', event => {
+      event.preventDefault();
+      apply(gestureFrom * event.scale, ...local(event.clientX, event.clientY));
+    });
+    let pinch = null;
+    const spread = touches => Math.hypot(touches[0].clientX - touches[1].clientX,
+      touches[0].clientY - touches[1].clientY);
+    viewport.addEventListener('touchstart', event => {
+      if (event.touches.length === 2) pinch = {d: spread(event.touches) || 1, s: scale};
+    }, {passive: true});
+    viewport.addEventListener('touchmove', event => {
+      if (!pinch || event.touches.length !== 2) return;
+      event.preventDefault();
+      const mx = (event.touches[0].clientX + event.touches[1].clientX) / 2;
+      const my = (event.touches[0].clientY + event.touches[1].clientY) / 2;
+      apply(pinch.s * spread(event.touches) / pinch.d, ...local(mx, my));
+    }, {passive: false});
+    viewport.addEventListener('touchend', event => {
+      if (event.touches.length < 2) pinch = null;
+    });
+    let drag = null;
+    viewport.addEventListener('pointerdown', event => {
+      if (event.pointerType !== 'mouse' || event.button !== 0 ||
+          event.target.closest('.op-node, button, a, input')) return;
+      drag = {x: event.clientX, y: event.clientY,
+        left: viewport.scrollLeft, top: viewport.scrollTop};
+      viewport.setPointerCapture(event.pointerId);
+      net.dataset.dragging = 'true';
+    });
+    viewport.addEventListener('pointermove', event => {
+      if (!drag) return;
+      viewport.scrollLeft = drag.left - (event.clientX - drag.x);
+      viewport.scrollTop = drag.top - (event.clientY - drag.y);
+    });
+    const endDrag = () => { drag = null; delete net.dataset.dragging; };
+    viewport.addEventListener('pointerup', endDrag);
+    viewport.addEventListener('pointercancel', endDrag);
+    viewport.addEventListener('keydown', event => {
+      if (event.target !== viewport || event.altKey || event.ctrlKey || event.metaKey) return;
+      const key = event.key.toLowerCase();
+      const act = {'+': () => apply(scale * 1.25), '=': () => apply(scale * 1.25),
+        '-': () => apply(scale / 1.25), '0': () => apply(1), 'f': fit, 'c': focus}[key];
+      if (act) { event.preventDefault(); act(); }
+    });
+    net.wbZoom = {apply, fit, focus, scale: () => scale};
+    return net.wbZoom;
+  }
+  document.querySelectorAll('.wb-lineage').forEach(lineageZoom);
+
+  // Progress playback: replay observations from the first trial; the scrubber is the timeline.
+  function fmtClock(seconds) {
+    const total = Math.max(0, Math.round(seconds));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor(total % 3600 / 60);
+    const s = String(total % 60).padStart(2, '0');
+    return h ? h + ':' + String(m).padStart(2, '0') + ':' + s : m + ':' + s;
+  }
+  const fmtValue = value => String(Number(value.toPrecision(4)));
+  document.querySelectorAll('[data-playback]').forEach(figure => {
+    const svg = figure.querySelector('.wb-graph svg');
+    const range = figure.querySelector('[data-playback-range]');
+    const play = figure.querySelector('[data-playback-play]');
+    const readout = figure.querySelector('[data-playback-readout]');
+    if (!svg || !range || !play || !readout) return;
+    const NS = 'http://www.w3.org/2000/svg';
+    const box = svg.viewBox.baseVal;
+    const width = box && box.width ? box.width : 1000;
+    const height = box && box.height ? box.height : 400;
+    const dots = [...svg.querySelectorAll('[data-at]')].map(g => ({
+      g, at: Number(g.dataset.at),
+      value: g.dataset.value === undefined ? null : Number(g.dataset.value),
+    }));
+    const maximize = figure.dataset.direction === 'maximize';
+    const xmax = Number(figure.dataset.xmaxSeconds) || 0;
+    const clipId = 'wb-reveal-' + Math.random().toString(36).slice(2, 10);
+    const clip = document.createElementNS(NS, 'clipPath');
+    clip.setAttribute('id', clipId);
+    const rect = document.createElementNS(NS, 'rect');
+    rect.setAttribute('x', '-20');
+    rect.setAttribute('y', String(-height));
+    rect.setAttribute('height', String(height * 3));
+    clip.append(rect);
+    const defs = document.createElementNS(NS, 'defs');
+    defs.append(clip);
+    svg.prepend(defs);
+    const lines = [...svg.querySelectorAll(
+      '[data-series=best-observed], [data-series=recorded-selection]')];
+    const head = document.createElementNS(NS, 'line');
+    head.setAttribute('y1', '0');
+    head.setAttribute('y2', String(height));
+    head.setAttribute('vector-effect', 'non-scaling-stroke');
+    head.setAttribute('data-playhead', '');
+    svg.append(head);
+    function render(f) {
+      const full = f >= 1;
+      const x = f * width;
+      rect.setAttribute('width', String(x + 20));
+      lines.forEach(path => {
+        if (full) path.removeAttribute('clip-path');
+        else path.setAttribute('clip-path', 'url(#' + clipId + ')');
+      });
+      let shown = 0;
+      let best = null;
+      dots.forEach(dot => {
+        const on = full || dot.at <= f + 1e-9;
+        dot.g.style.display = on ? '' : 'none';
+        if (!on) return;
+        shown++;
+        if (dot.value !== null && Number.isFinite(dot.value) &&
+            (best === null || (maximize ? dot.value > best : dot.value < best))) best = dot.value;
+      });
+      head.setAttribute('x1', String(x));
+      head.setAttribute('x2', String(x));
+      head.style.display = full ? 'none' : '';
+      figure.toggleAttribute('data-replaying', !full);
+      range.value = String(Math.round(f * 1000));
+      readout.textContent = (full ? 'All ' : 't+' + fmtClock(f * xmax) + ' · ') +
+        shown + '/' + dots.length + ' observations' +
+        (best === null ? '' : ' · best ' + fmtValue(best));
+    }
+    let raf = 0;
+    let started = 0;
+    let from = 0;
+    const duration = Math.min(12000, Math.max(4000, dots.length * 400));
+    function stop() {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      play.textContent = 'Play';
+      play.setAttribute('aria-pressed', 'false');
+    }
+    function step(now) {
+      const f = Math.min(1, from + (now - started) / duration);
+      render(f);
+      if (f < 1) raf = requestAnimationFrame(step);
+      else stop();
+    }
+    play.addEventListener('click', () => {
+      if (raf) { stop(); return; }
+      const at = Number(range.value) / 1000;
+      from = at >= 1 ? 0 : at;
+      render(from);
+      started = performance.now();
+      play.textContent = 'Pause';
+      play.setAttribute('aria-pressed', 'true');
+      raf = requestAnimationFrame(step);
+    });
+    range.addEventListener('input', () => {
+      stop();
+      render(Number(range.value) / 1000);
+    });
+    render(1);
   });
 
   // Initialize layout from the server-selected panel (including deep-linked lineage).
@@ -1529,6 +1787,10 @@ def _hill_climb_panel(
         dot.set("tabindex", "0")
         dot.set("role", "button")
         dot.set("aria-label", _xml_lines(label))
+        # Playback reveals each observation at its plotted elapsed position.
+        dot.set("data-at", f"{min(1.0, max(0.0, point.hours / plot.x_max_hours)):.6f}")
+        if math.isfinite(point.value):
+            dot.set("data-value", repr(point.value))
     chart = _xml_lines(tostring(plot.svg, encoding="unicode"))
     unit_clean = _fmt_unit(metric.unit)
     unit_suffix = f" {unit_clean}" if unit_clean else ""
@@ -1627,8 +1889,26 @@ def _hill_climb_panel(
         "<section class='wb-panel wb-chart-panel'><div class=wb-panel-head>"
         "<h2 class=wb-panel-title>Progress over time</h2>"
         f"<div class='chart-key wb-chart-key'>{''.join(key)}</div></div>"
-        f"<figure class='op-chart wb-chart score time-plot'>{body}"
-        "<figcaption class=wb-chart-foot>"
+        "<figure class='op-chart wb-chart score time-plot'"
+        + (
+            f" data-playback data-direction={_e(metric.direction)} "
+            f"data-xmax-seconds={plot.x_max_hours * 3600:.3f}"
+            if plot.plotted
+            else ""
+        )
+        + f">{body}"
+        + (
+            "<div class=wb-playback>"
+            "<button type=button class='op-button wb-play' data-playback-play "
+            "aria-pressed=false>Play</button>"
+            "<input type=range min=0 max=1000 step=1 value=1000 data-playback-range "
+            "aria-label='Replay progress from the first observation'>"
+            "<span class=wb-playback-readout data-playback-readout aria-live=polite></span>"
+            "</div>"
+            if plot.plotted
+            else ""
+        )
+        + "<figcaption class=wb-chart-foot>"
         f"<span>{_e(metric_hdr)} · elapsed {plot.x_caption} since campaign creation</span>"
         f"<span>{run.included}/{run.total} receipts · select a dot to inspect</span>"
         "<button type=button class=wb-link data-open-audit>Audit</button>"
@@ -1875,13 +2155,27 @@ def _lineage(
     column_width = max(
         200, math.ceil((name_length * 8 + 40 + logo_pad) * _COLUMN_UNITS / _NODE_UNITS)
     )
+    zoom_tools = (
+        "<div class=wb-net-tools role=toolbar aria-label='Lineage zoom'>"
+        "<button type=button data-net-zoom=out aria-label='Zoom out' "
+        "title='Zoom out (−)'>−</button>"
+        "<button type=button data-net-zoom=reset data-net-zoom-level "
+        "aria-label='Reset zoom to 100%' title='Reset zoom (0)'>100%</button>"
+        "<button type=button data-net-zoom=in aria-label='Zoom in' title='Zoom in (+)'>+</button>"
+        "<button type=button data-net-zoom=fit title='Fit to screen (F)'>Fit</button>"
+        "<button type=button data-net-zoom=focus title='Center the selected candidate (C)'>"
+        "Center</button></div>"
+    )
     plane = (
         "<div class='op-network wb-lineage lineage'>"
+        f"{zoom_tools}"
         "<div class=op-net-viewport tabindex=0 role=group "
-        "aria-label='Candidate lineage: generations left to right'>"
+        "aria-label='Candidate lineage: generations left to right. "
+        "Pinch or Ctrl/⌘ + scroll to zoom; drag or scroll to pan.'>"
+        "<div class=wb-net-zoom>"
         f"<div class='op-net-plane wb-net-plane' style='min-width:{generations * column_width}px;"
         f"max-width:{generations * max(340, column_width)}px;height:{height}px'>"
-        f"{labels}{tostring(svg, encoding='unicode')}{''.join(nodes)}</div></div></div>"
+        f"{labels}{tostring(svg, encoding='unicode')}{''.join(nodes)}</div></div></div></div>"
         if rows
         else "<p class=wb-empty>No captured candidate lineage.</p>"
     )

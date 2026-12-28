@@ -657,7 +657,8 @@ def test_press_composition_type_scale_and_colour_restraint() -> None:
     assert body.count("is-raised") == 1
     assert "<section class='wb-panel is-raised op-ranks wb-ranks'>" in overview
     css = overprint.WORKBENCH_STYLE
-    assert "grid-template-columns: 1.5fr 1fr 1fr 1.3fr;" in css
+    # Four equal hero cells so best, trials, elapsed and selection share one rhythm.
+    assert "grid-template-columns: repeat(4, minmax(0, 1fr));" in css
     assert "--wb-display: clamp(28px, 3vw, 40px);" in css
     assert "--wb-numeral: clamp(30px, 3vw, 44px);" in css
     assert "font: 500 var(--wb-display)/1.05 var(--op-sans);" in css
@@ -685,8 +686,13 @@ def test_progress_chart_is_native_plot_with_html_ticks_and_direct_labels() -> No
     value = press_evidence()
     html = render(value)
     overview = panel(html, "overview")
-    chart = overview.split("<figure class='op-chart wb-chart score time-plot'>", 1)[1]
-    chart = chart.split("</figure>", 1)[0]
+    figure = overview.split("<figure class='op-chart wb-chart score time-plot'", 1)[1]
+    # A plotted chart carries its playback timeline: direction and the right-edge elapsed time.
+    assert figure.startswith(" data-playback data-direction=minimize data-xmax-seconds=")
+    chart = figure.split(">", 1)[1].split("</figure>", 1)[0]
+    assert "data-playback-play" in chart and "data-playback-range" in chart
+    ats = [float(at) for at in re.findall(r'data-at="([0-9.]+)"', chart)]
+    assert ats and ats == sorted(ats) and ats[-1] <= 1.0
     assert "<div class='op-plot wb-plot'>" in chart
     assert 'preserveAspectRatio="none"' in chart and 'viewBox="0 0 1000 400"' in chart
     assert "--plot-height: clamp(180px, 22vw, 280px);" in overprint.WORKBENCH_STYLE
