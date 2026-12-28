@@ -35,7 +35,9 @@
   or `research run --publish`. The machine uploads a consistent copy whenever its
   evidence changes and retries while the service is unreachable; the service checks
   the copy, rejects older uploads and serves it read-only under the project, tagged
-  with the reporting host. Enable per project with `allow_published: true`.
+  with the reporting host. Only that campaign leaves the machine: other campaigns and
+  any panel study sharing the file are stripped from the copy. Enable per project with
+  `allow_published: true`.
 
 ## 0.2.0 - 2026-12-28
 

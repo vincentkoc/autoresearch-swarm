@@ -126,6 +126,31 @@ def test_backup_keeps_only_the_published_campaign(tmp_path: Path, local_db: Path
         backup_campaign(local_db, "missing", tmp_path / "missing.sqlite")
 
 
+def test_backup_strips_a_panel_study_sharing_the_queue_file(
+    tmp_path: Path, local_db: Path, http: TestClient
+) -> None:
+    with closing(sqlite3.connect(local_db)) as db, db:
+        db.executescript(
+            "CREATE TABLE panel_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE TABLE panel_looks (id INTEGER PRIMARY KEY, role TEXT NOT NULL,"
+            " candidate TEXT NOT NULL, seed INTEGER NOT NULL, score REAL);"
+        )
+        db.execute("INSERT INTO panel_state VALUES ('campaign:other-run', 'secret-binding')")
+        db.execute(
+            "INSERT INTO panel_looks(role, candidate, seed, score) "
+            "VALUES ('confirmation', 'other-candidate', 7, 0.5)"
+        )
+    copy = _copy(local_db, tmp_path)
+    with closing(sqlite3.connect(copy)) as db:
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema")}
+    assert not names & {"panel_state", "panel_looks"}
+    raw = copy.read_bytes()
+    assert b"secret-binding" not in raw and b"other-candidate" not in raw
+    assert _put(http, copy).status_code == 201
+    with closing(sqlite3.connect(local_db)) as db:  # the local study is untouched
+        assert db.execute("SELECT COUNT(*) FROM panel_looks").fetchone()[0] == 1
+
+
 def test_published_campaign_reads_match_local_and_lifecycle_is_read_only(
     tmp_path: Path, local_db: Path, http: TestClient
 ) -> None:
@@ -216,6 +241,7 @@ def test_invalid_uploads_are_rejected(tmp_path: Path, local_db: Path, http: Test
         "CREATE VIEW sneaky AS SELECT 1",
         "CREATE TRIGGER sneaky AFTER INSERT ON swarm_events BEGIN SELECT 1; END",
         "CREATE TABLE extra (x)",
+        "CREATE TABLE panel_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     ):
         tampered = _copy(local_db, tmp_path, "tampered.sqlite")
         with closing(sqlite3.connect(tampered)) as db, db:

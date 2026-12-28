@@ -29,6 +29,9 @@ REVISION_KEYS = ("events", "trials", "observations")
 _RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 _LABEL_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CAMPAIGN_TABLES = ("swarm_events", "swarm_candidates", "swarm_trials", "swarm_campaigns")
+# A panel study may share the queue file. Its looks and campaign bindings are not
+# campaign-scoped and no published read route uses them, so they never leave the machine.
+_STUDY_TABLES = ("panel_looks", "panel_state")
 _JITTER = random.Random()
 
 
@@ -66,8 +69,8 @@ def backup_campaign(database: Path, campaign_id: str, destination: Path) -> dict
     """Write a consistent single-campaign copy of ``database`` to ``destination``.
 
     Uses the online backup API against a read-only source connection, removes other
-    campaigns from the copy, switches it to rollback-journal mode and vacuums it so
-    deleted rows do not leave the machine.
+    campaigns and any shared panel-study tables from the copy, switches it to
+    rollback-journal mode and vacuums it so deleted rows do not leave the machine.
     """
     source_uri = database.expanduser().resolve(strict=True).as_uri() + "?mode=ro"
     with (
@@ -79,22 +82,33 @@ def backup_campaign(database: Path, campaign_id: str, destination: Path) -> dict
         ids = [row[0] for row in target.execute("SELECT campaign_id FROM swarm_campaigns")]
         if campaign_id not in ids:
             raise ValueError(f"Unknown campaign {campaign_id!r} in {database.name}")
-        if len(ids) > 1:
+        study_tables = [
+            row[0]
+            for row in target.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name IN (?, ?)",
+                _STUDY_TABLES,
+            )
+        ]
+        scrub = len(ids) > 1 or bool(study_tables)
+        if scrub:
             target.execute("BEGIN")
-            target.execute(
-                "DELETE FROM swarm_attempts WHERE trial_id IN "
-                "(SELECT trial_id FROM swarm_trials WHERE campaign_id<>?)",
-                (campaign_id,),
-            )
-            for table in _CAMPAIGN_TABLES:
-                target.execute(f"DELETE FROM {table} WHERE campaign_id<>?", (campaign_id,))
-            target.execute(
-                "DELETE FROM swarm_projects WHERE project_id NOT IN "
-                "(SELECT project_id FROM swarm_campaigns)"
-            )
+            if len(ids) > 1:
+                target.execute(
+                    "DELETE FROM swarm_attempts WHERE trial_id IN "
+                    "(SELECT trial_id FROM swarm_trials WHERE campaign_id<>?)",
+                    (campaign_id,),
+                )
+                for table in _CAMPAIGN_TABLES:
+                    target.execute(f"DELETE FROM {table} WHERE campaign_id<>?", (campaign_id,))
+                target.execute(
+                    "DELETE FROM swarm_projects WHERE project_id NOT IN "
+                    "(SELECT project_id FROM swarm_campaigns)"
+                )
+            for table in study_tables:
+                target.execute(f"DROP TABLE {table}")
             target.execute("COMMIT")
         target.execute("PRAGMA journal_mode=DELETE")
-        if len(ids) > 1:
+        if scrub:
             target.execute("VACUUM")
         return campaign_revision(target, campaign_id)
 

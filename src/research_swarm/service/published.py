@@ -13,8 +13,9 @@ from research_swarm.publish import campaign_revision
 from research_swarm.swarm.db import SCHEMA_VERSION
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
-# Tables a local campaign database may hold. Anything else (views, triggers,
-# virtual or generated columns, foreign tables) is rejected before any read route runs.
+# Tables a published campaign copy may hold. Anything else (views, triggers, virtual
+# or generated columns, foreign tables, panel-study tables the publisher strips) is
+# rejected before any read route runs.
 ALLOWED_TABLES = frozenset(
     {
         "swarm_projects",
@@ -23,8 +24,6 @@ ALLOWED_TABLES = frozenset(
         "swarm_trials",
         "swarm_attempts",
         "swarm_events",
-        "panel_state",
-        "panel_looks",
         "sqlite_sequence",
         "sqlite_stat1",
         "sqlite_stat4",
