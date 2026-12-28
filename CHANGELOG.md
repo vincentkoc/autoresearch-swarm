@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh the README with a CPU walkthrough, a CLI reference and seven translations.
+
 - Add an authenticated service Evidence viewer for full candidate payloads, paged trial
   attempts, lifecycle/campaign events, and run provenance. Select newest campaigns first
   with project-scoped keyset pagination; retain alphabetical ordering for existing API
