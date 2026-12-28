@@ -1311,7 +1311,12 @@ def service_html() -> str:
         # The shell dock sits in the page flow so it never covers the report frame.
         ".op #shell-dock{position:static;flex:none}"
         "#status,#project-badge{display:none}"
-        ".wb-brand select{max-width:132px}"
+        "#shell-bar{height:auto;min-height:0;flex-wrap:wrap;padding:8px 12px;gap:8px}"
+        "#shell-bar .wb-brand{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:6px}"
+        "#shell-bar .wb-brand #active-title{display:none}"
+        "#shell-bar .wb-brand select{flex:1 0 100%;width:100%;max-width:100%;min-height:36px}"
+        "#shell-bar .wb-header-actions{margin-left:0;flex:1 0 100%;flex-wrap:wrap}"
+        "#shell-bar #campaign-controls{flex-wrap:wrap}"
         "}"
     )
     return (

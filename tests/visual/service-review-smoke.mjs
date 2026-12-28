@@ -90,6 +90,12 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       await cdp.send('Emulation.setDeviceMetricsOverride',{
         width,height:900,deviceScaleFactor:1,mobile:width<760,
       });
+      if (width < 760) {
+        assert.ok(await cdp.evaluate(`['#project-select','#campaign'].every(selector => {
+          const r=document.querySelector(selector).getBoundingClientRect();
+          return r.width >= innerWidth-30 && r.height >= 36 && r.right <= innerWidth;
+        })`),'Readable full-width project and campaign selectors at '+width);
+      }
       for (const tab of ['overview','trials','lineage','brain']) {
         const attr=width<760 ? 'data-shell-dock':'data-shell-tab';
         assert.ok(await cdp.evaluate(`(() => {
