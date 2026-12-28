@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Remember the workbench theme, auto-refresh choice and last tab across reloads in
+  both live shells. One `localStorage` key holds only these whitelisted display
+  values; credentials, project and campaign IDs and evidence never reach storage.
+  The sandboxed report receives the theme from the shell before it is shown.
+
+- Refresh live reports in place: the next report loads in a hidden frame and swaps in
+  once ready, keeping the tab, scroll position, inspected candidate and open drawer.
+  New leaderboard rows, trial rows, lineage nodes and chart points fade in once, with
+  no motion for reduced-motion readers, and the header shows `updated hh:mm:ss · +N trials`.
+
+- Keep the last good view and the credential while the service is unreachable or
+  returns 5xx: the header shows `Offline — retrying in Ns`, retries back off from 3s
+  to 60s, and `Reconnected` appears on recovery. A 401 or 403 response stops polling
+  and shows an access problem. Manual refresh no longer blanks a visible report.
+
 ## 0.2.0 - 2026-12-28
 
 - Accept the bundled `skills/` agent skills in release sdist validation, matching the
