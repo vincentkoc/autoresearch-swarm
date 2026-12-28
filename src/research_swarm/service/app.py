@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +24,7 @@ from pydantic import (
     StrictInt,
     field_validator,
 )
+from starlette.concurrency import run_in_threadpool
 
 from research_swarm.api import campaign_ui
 from research_swarm.api.campaign import CandidateSubmission, submit_candidate
@@ -37,7 +41,9 @@ from research_swarm.service.config import (
     validate_campaign_id,
     validate_identifier,
 )
+from research_swarm.service.published import inspect_upload
 from research_swarm.service.registry import (
+    PUBLISHED,
     RegistryConflict,
     RegistryNotFound,
     ServiceRegistry,
@@ -619,6 +625,74 @@ def service_app(
         await owned_supervisor.wait_stopped(project.project_id, campaign_id)
         return public_campaign_view(registry.get(project.project_id, campaign_id))
 
+    def _install_published(
+        project: ProjectProfile, campaign_id: str, upload: Path, host_label: str, digest: str
+    ) -> dict[str, Any]:
+        inspected = inspect_upload(upload, campaign_id)
+        stored = upload.parent / "swarm.sqlite"
+        record, created = registry.publish(
+            project_id=project.project_id,
+            campaign_id=campaign_id,
+            campaign_db=stored,
+            provenance={
+                "source": PUBLISHED,
+                "host_label": host_label,
+                "uploaded_at": time.time(),
+                "revision": inspected.revision,
+                "sha256": digest,
+                "size_bytes": upload.stat().st_size,
+                "campaign_state": inspected.campaign_state,
+            },
+            spec_dict=inspected.spec,
+            summary={"trials": inspected.trials, "campaign_state": inspected.campaign_state},
+            selected_trial_id=inspected.selected_trial_id,
+            install=lambda: os.replace(upload, stored),
+        )
+        view = public_campaign_view(record)
+        view["created"] = created
+        return view
+
+    @app.put("/v1/projects/{project_id}/published/{campaign_id}", dependencies=protected)
+    async def publish_campaign(
+        campaign_id: str,
+        request: Request,
+        response: Response,
+        host_label: Annotated[str, Query(min_length=1, max_length=64)] = "unlabelled",
+    ) -> dict[str, Any]:
+        """Accept a read-only campaign database copied from a machine running it locally."""
+        project = project_for(request)
+        validate_campaign_id(campaign_id)
+        validate_identifier(host_label, "host_label")
+        if not project.allow_published:
+            raise HTTPException(403, "Publishing is not enabled for this project")
+        limit = project.max_published_bytes
+        declared = request.headers.get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > limit:
+            raise HTTPException(413, f"Published database exceeds {limit} bytes")
+        target = config.state_dir / "published" / project.project_id / campaign_id
+        with private_state_directory(target):
+            descriptor, name = tempfile.mkstemp(prefix=".upload-", suffix=".sqlite", dir=target)
+        upload = Path(name)
+        try:
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(descriptor, "wb") as stream:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, f"Published database exceeds {limit} bytes")
+                    digest.update(chunk)
+                    stream.write(chunk)
+            if size == 0:
+                raise ValueError("Invalid published campaign: empty upload")
+            view = await run_in_threadpool(
+                _install_published, project, campaign_id, upload, host_label, digest.hexdigest()
+            )
+        finally:
+            upload.unlink(missing_ok=True)
+        response.status_code = 201 if view["created"] else 200
+        return view
+
     def _campaign_db(project: ProjectProfile, campaign_id: str) -> tuple[dict[str, Any], Path]:
         validate_campaign_id(campaign_id)
         record = registry.get(project.project_id, campaign_id)
@@ -749,6 +823,8 @@ def service_app(
         campaign_id: str, body: CandidateSubmission, request: Request
     ) -> dict[str, Any]:
         record, db_path = _campaign_db(project_for(request), campaign_id)
+        if record["desired_state"] == PUBLISHED:
+            raise RegistryConflict("Published campaigns are read-only; submit where they run")
         if record["desired_state"] == "cancelled":
             raise RegistryConflict("Cannot submit candidates to a cancelled campaign")
         return submit_candidate(db_path, campaign_id, body)

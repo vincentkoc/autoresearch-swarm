@@ -170,6 +170,11 @@ class ProjectProfile(BaseModel):
     default_direction: Direction | None = None
     require_pinned_revision: StrictBool = True
     require_git: StrictBool = False
+    # Opt-in: accept read-only campaign databases published by machines running locally.
+    allow_published: StrictBool = False
+    max_published_bytes: StrictInt = Field(
+        default=256 * 1024 * 1024, ge=64 * 1024, le=4 * 1024 * 1024 * 1024
+    )
 
     @field_validator("project_id")
     @classmethod
@@ -214,6 +219,7 @@ class ProjectProfile(BaseModel):
             "default_direction": self.default_direction,
             "require_pinned_revision": self.require_pinned_revision,
             "require_git": self.require_git,
+            "allow_published": self.allow_published,
         }
 
 
