@@ -4,6 +4,9 @@
 
 ## 0.2.0 - 2026-12-28
 
+- Accept the bundled `skills/` agent skills in release sdist validation, matching the
+  build's sdist include, so the release preview no longer rejects its own sdist.
+
 - Add an opt-in `require_auth: false` service setting for trusted private networks: the
   API and web workbench need no credential and act with admin scope. Authentication
   stays on by default; token files remain configured so it can be re-enabled.
