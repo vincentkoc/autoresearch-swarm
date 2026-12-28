@@ -5,7 +5,7 @@ import hashlib
 
 from research_swarm.api import service_review
 from research_swarm.swarm.report import overprint
-from research_swarm.swarm.report.view import _COPY_SVG
+from research_swarm.swarm.report.view import _COPY_SVG, TABLE_ROUTE_JS
 from research_swarm.swarm.report.view import _SCRIPT as REPORT_SCRIPT
 
 _SLIDERS_ICON = (
@@ -191,13 +191,21 @@ async function swapFrame(html, current, live) {
   }
   const deep = live ? '' : deepCandidate;
   deepCandidate = '';
-  const linked = deep ? {drawer: {run: '0', cid: deep}, traced: {run: '0', cid: deep}} : null;
+  // A fresh report gets the linked candidate and the route's trials-table state.
+  const table = readTableRoute(routeTable);
+  const linked = deep || Object.keys(table).length ? {
+    ...(deep ? {drawer: {run: '0', cid: deep}, traced: {run: '0', cid: deep}} : {}),
+    table,
+  } : null;
   const restored = await askFrame(next, {
     type: 'swarm-restore', tab: activeTab,
     state: reader ? reader.state : linked, known: reader ? reader.inventory : null,
   }, 'swarm-restored', 1500);
   if (stale()) return abandon();
   if (restored && typeof restored.candidate === 'string') routeCandidate = restored.candidate;
+  if (restored && restored.table && typeof restored.table === 'object') {
+    routeTable = readTableRoute(restored.table);
+  }
   next.contentWindow.postMessage({type: 'swarm-live'}, '*');
   postRunState(next);
   next.removeAttribute('style');
@@ -301,19 +309,23 @@ function showFreshness(added) {
 }
 """
 
-# Shareable deep links. The hash names only the project, campaign, tab and open candidate,
-# e.g. #/p/<project>/c/<campaign>/<tab>?candidate=<id>; credentials never enter the URL.
-_ROUTE_JS = r"""
+# Shareable deep links. The hash names only the project, campaign, tab, open candidate and
+# trials-table state, e.g. #/p/<project>/c/<campaign>/trials?candidate=<id>&q=<text>&sort=-score;
+# credentials never enter the URL.
+_ROUTE_JS = (
+    TABLE_ROUTE_JS
+    + r"""
 const ROUTE_TABS = ['overview', 'trials', 'lineage', 'brain'];
 const routeNoteEl = document.querySelector('#route-note');
 let routeReady = false;
 let pendingRoute = parseRoute(location.hash);
 let routeCandidate = '';
 let deepCandidate = '';
+let routeTable = {};
 let lastFollowed = location.hash;
 let routeNoteTimer = null;
 function parseRoute(hash) {
-  const route = {project: '', campaign: '', tab: '', candidate: ''};
+  const route = {project: '', campaign: '', tab: '', candidate: '', table: {}};
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw.startsWith('/')) return route;
   const cut = raw.indexOf('?');
@@ -328,6 +340,7 @@ function parseRoute(hash) {
   }
   const query = new URLSearchParams(cut < 0 ? '' : raw.slice(cut + 1));
   route.candidate = (query.get('candidate') || '').slice(0, 200);
+  route.table = readTableRoute(query);
   return route;
 }
 function routeHash(route) {
@@ -335,7 +348,9 @@ function routeHash(route) {
   if (route.project) hash += '/p/' + encodeURIComponent(route.project);
   if (route.campaign) hash += '/c/' + encodeURIComponent(route.campaign);
   if (ROUTE_TABS.includes(route.tab)) hash += '/' + route.tab;
-  if (route.candidate) hash += '?candidate=' + encodeURIComponent(route.candidate);
+  const params = route.candidate ? ['candidate=' + encodeURIComponent(route.candidate)] : [];
+  params.push(...tableRouteParams(route.table));
+  if (hash && params.length) hash += '?' + params.join('&');
   return hash ? '#' + hash : '';
 }
 // Tab and drawer changes replace the entry; campaign and project changes push one for Back.
@@ -366,11 +381,24 @@ function showRouteCandidate(id) {
     frame.contentWindow.postMessage({type: 'swarm-show-candidate', id: id || null}, '*');
   }
 }
+function sameTable(a, b) {
+  return tableRouteParams(a).join('&') === tableRouteParams(b).join('&');
+}
+function showRouteTable(table) {
+  routeTable = readTableRoute(table);
+  if (frame && frame.contentWindow) {
+    frame.contentWindow.postMessage({type: 'swarm-table-state', state: routeTable}, '*');
+  }
+}
 window.addEventListener('message', event => {
-  if (frame && event.source === frame.contentWindow && !frame.dataset.preload &&
-      event.data?.type === 'swarm-candidate') {
+  if (!frame || event.source !== frame.contentWindow || frame.dataset.preload) return;
+  if (event.data?.type === 'swarm-candidate') {
     const id = event.data.id;
     routeCandidate = typeof id === 'string' && id.length <= 200 ? id : '';
+    syncRoute(false);
+  } else if (event.data?.type === 'swarm-table' && event.data.state &&
+      typeof event.data.state === 'object') {
+    routeTable = readTableRoute(event.data.state);
     syncRoute(false);
   }
 });
@@ -397,6 +425,7 @@ copyLink.addEventListener('click', async () => {
   }, 1400);
 });
 """
+)
 
 _SCRIPT = (
     overprint.SCRIPT
@@ -449,7 +478,7 @@ function liveRunState() { return ''; }
 function currentRoute() {
   // A linked candidate counts until its report opens it (or shows it is absent).
   return {project: '', campaign: picker.value, tab: activeTab,
-    candidate: routeCandidate || deepCandidate};
+    candidate: routeCandidate || deepCandidate, table: routeTable};
 }
 function followRoute(route) {
   if (route.campaign && route.campaign !== picker.value) {
@@ -460,12 +489,13 @@ function followRoute(route) {
     }
     // Switch first, so the entry being restored is never rewritten with the old campaign.
     picker.value = route.campaign;
-    showCampaign(route.candidate);
+    showCampaign(route.candidate, route.table);
     if (route.tab) setActiveTab(route.tab, false);
     return;
   }
   if (route.tab && route.tab !== activeTab) setActiveTab(route.tab);
   if (route.candidate !== routeCandidate) showRouteCandidate(route.candidate);
+  if (!sameTable(route.table, routeTable)) showRouteTable(route.table);
 }
 """
     + _LIVE_FRAME_JS
@@ -517,7 +547,7 @@ window.addEventListener('message', async event => {
   if (!Number.isInteger(request.id) || typeof request.q !== 'string' || request.q.length > 200 ||
       (request.cursor !== null && typeof request.cursor !== 'string')) return;
   const current = generation;
-  const query = new URLSearchParams({limit: '25', q: request.q});
+  const query = new URLSearchParams({limit: '100', q: request.q});
   if (request.cursor) query.set('cursor', request.cursor);
   try {
     const path = 'v1/campaigns/' + encodeURIComponent(picker.value) + '/trials?' + query;
@@ -696,7 +726,7 @@ function syncCohorts(snapshot) {
   cohorts.hidden = hide;
   if (cohortWrap) cohortWrap.hidden = hide;
 }
-async function showCampaign(candidate = '') {
+async function showCampaign(candidate = '', table = null) {
   const current = ++generation;
   stopPolling();
   clearView();
@@ -710,6 +740,7 @@ async function showCampaign(candidate = '') {
   // A linked candidate is focused in the capture and opened once the report is shown.
   routeCandidate = '';
   deepCandidate = candidate;
+  routeTable = readTableRoute(table);
   if (candidate) focusCandidate = candidate;
   if (!picker.value) return;
   if (titleEl) titleEl.textContent = picker.value;
@@ -842,16 +873,18 @@ login.addEventListener('submit', async event => {
     const wanted = pendingRoute || parseRoute('');
     pendingRoute = null;
     let linked = '';
+    let linkedTable = null;
     if (wanted.campaign) {
       if ([...picker.options].some(option => option.value === wanted.campaign)) {
         picker.value = wanted.campaign;
         linked = wanted.candidate;
+        linkedTable = wanted.table;
       } else {
         routeNote('Campaign ' + wanted.campaign + ' not found · showing newest');
       }
     }
     if (wanted.tab) setActiveTab(wanted.tab, false);
-    await showCampaign(linked);
+    await showCampaign(linked, linkedTable);
     if (token) {
       routeReady = true;
       syncRoute(false);
@@ -1191,7 +1224,7 @@ function liveRunState() { return lastRuntimeState || lastDesiredState; }
 function currentRoute() {
   // A linked candidate counts until its report opens it (or shows it is absent).
   return {project: projectId, campaign: activeCampaignId, tab: activeTab,
-    candidate: routeCandidate || deepCandidate};
+    candidate: routeCandidate || deepCandidate, table: routeTable};
 }
 async function followRoute(route) {
   if (route.project && route.project !== projectId) {
@@ -1216,12 +1249,13 @@ async function followRoute(route) {
       return;
     }
     // Switch first, so the entry being restored is never rewritten with the old campaign.
-    selectCampaign(route.campaign, false, route.candidate);
+    selectCampaign(route.campaign, false, route.candidate, route.table);
     if (route.tab) setActiveTab(route.tab, false);
     return;
   }
   if (route.tab && route.tab !== activeTab) setActiveTab(route.tab);
   if (route.candidate !== routeCandidate) showRouteCandidate(route.candidate);
+  if (!sameTable(route.table, routeTable)) showRouteTable(route.table);
 }
 """
     + _LIVE_FRAME_JS
@@ -1470,13 +1504,13 @@ if (workspaceFilter) workspaceFilter.addEventListener('input', renderWorkspaceLi
 // Keep relative "updated" labels current while the sidebar is open.
 setInterval(() => { if (workspaceDrawer && workspaceDrawer.open) renderWorkspaceLists(); }, 60000);
 
-function selectCampaign(cid, push = true, candidate = '') {
+function selectCampaign(cid, push = true, candidate = '', table = null) {
   activeCampaignId = cid || '';
   submitStatus.textContent = '';
   window.dispatchEvent(new Event('swarm-context-change'));
   syncWorkspaceTrigger();
   renderWorkspaceLists();
-  if (activeCampaignId) showCampaign(candidate);
+  if (activeCampaignId) showCampaign(candidate, table);
   if (push) syncRoute(true);
 }
 
@@ -1504,7 +1538,7 @@ window.addEventListener('message', async event => {
   if (!Number.isInteger(request.id) || typeof request.q !== 'string' || request.q.length > 200 ||
       (request.cursor !== null && typeof request.cursor !== 'string')) return;
   const current = generation;
-  const query = new URLSearchParams({limit: '25', q: request.q});
+  const query = new URLSearchParams({limit: '100', q: request.q});
   if (request.cursor) query.set('cursor', request.cursor);
   try {
     const path = campaignBase(activeCampaignId) + '/trials?' + query;
@@ -1742,7 +1776,7 @@ function absorbEvents(events) {
   }
   return changed;
 }
-async function showCampaign(candidate = '') {
+async function showCampaign(candidate = '', table = null) {
   const current = ++generation;
   stopPolling();
   clearView();
@@ -1753,6 +1787,7 @@ async function showCampaign(candidate = '') {
   // A linked candidate is focused in the capture and opened once the report is shown.
   routeCandidate = '';
   deepCandidate = candidate;
+  routeTable = readTableRoute(table);
   if (candidate) focusCandidate = candidate;
   lastRevision = null;
   lastTrialCount = null;
@@ -1987,7 +2022,7 @@ async function loadProject(nextProject, fromLogin = false) {
   disconnectBtn.hidden = openAccess;
   syncWorkspaceTrigger();
   renderWorkspaceLists();
-  await showCampaign(linked ? wanted.candidate : '');
+  await showCampaign(linked ? wanted.candidate : '', linked ? wanted.table : null);
   return true;
 }
 

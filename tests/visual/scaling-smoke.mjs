@@ -28,31 +28,36 @@ try {
   await page.getByRole('button', {name: 'Connect', exact: true}).click();
   const frame = page.frameLocator('iframe');
   await page.locator('[data-shell-tab=trials]').click();
-  await frame.locator('[data-browse-scope]').filter({hasText: '25 shown / 10000'}).waitFor();
-  const first = await frame.locator('[data-trial-browser] tbody tr').first().innerText();
-  await frame.locator('[data-browse-next]').click();
-  await frame.locator('[data-trial-browser] tbody tr').first().filter({hasText: 'candidate-00025'}).waitFor();
-  const second = await frame.locator('[data-trial-browser] tbody tr').first().innerText();
+  // The trials table pages the service 100 trials at a time and says what it covers.
+  const table = frame.locator('[data-trials-table]');
+  const scope = table.locator('[data-table-scope]');
+  await scope.filter({hasText: 'Live · 100 loaded of 10000 trials'}).waitFor();
+  const first = await table.locator('tbody tr').first().innerText();
+  await table.locator('[data-table-next]').click();
+  await table.locator('[data-table-page]').filter({hasText: 'Page 2 of 4'}).waitFor();
+  const second = await table.locator('tbody tr').first().innerText();
   assert.notEqual(first, second);
-  await frame.locator('[data-browse-query]').fill('candidate-07500');
-  await frame.getByRole('button', {name: 'Search / first page'}).click();
-  await frame.locator('[data-browse-scope]').filter({hasText: '1 shown / 1'}).waitFor().catch(async error => {
-    console.log(JSON.stringify({errors, requests, scope: await frame.locator('[data-browse-scope]').allTextContents()}));
+  await table.locator('[data-table-more]').click();
+  await scope.filter({hasText: 'Live · 200 loaded of 10000 trials'}).waitFor();
+  await table.locator('[data-table-q]').fill('candidate-07500');
+  await scope.filter({hasText: '1 loaded of 1 matching trials'}).waitFor().catch(async error => {
+    console.log(JSON.stringify({errors, requests, scope: await scope.allTextContents()}));
     throw error;
   });
-  await frame.getByRole('button', {name: 'candidate-07500', exact: true}).click();
-  assert((await frame.locator('[data-browse-detail]').innerText()).includes('test-trial-07500'));
+  await table.locator('tbody tr').first().click();
+  const drawer = frame.locator('#candidate-drawer');
+  assert.equal(await drawer.locator('[data-drawer-id]').innerText(), 'candidate-07500');
   await page.screenshot({path: output + '/desktop-search.png'});
-  await frame.getByRole('button', {name: 'Expand lineage', exact: true}).click();
+  await drawer.getByRole('button', {name: 'Focus lineage', exact: true}).click();
   await frame.locator('[data-panel=lineage] .op-meta').filter({hasText: 'Focus: candidate-07500'}).waitFor();
   await frame.locator('[data-lineage-filter]').fill('07500');
   assert.equal(await frame.locator('[data-candidate]:visible').count(), 1);
   await page.screenshot({path: output + '/desktop-lineage.png'});
   await page.setViewportSize({width: 390, height: 844});
   await page.locator('[data-shell-dock=trials]').click();
-  await frame.locator('[data-browse-query]').fill('candidate-09999');
-  await frame.getByRole('button', {name: 'Search / first page'}).click();
-  await frame.locator('[data-browse-scope]').filter({hasText: '1 shown / 1'}).waitFor();
+  await frame.locator('[data-trials-table] [data-table-q]').fill('candidate-09999');
+  await frame.locator('[data-trials-table] [data-table-scope]')
+    .filter({hasText: '1 loaded of 1 matching trials'}).waitFor();
   await page.screenshot({path: output + '/mobile-search.png'});
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert(!(await page.content()).includes(token));
@@ -71,7 +76,7 @@ try {
   assert.deepEqual(errors, []);
   await writeFile(output + '/proof.json', JSON.stringify({
     synthetic: true, trials: 10000, viewport: [1440, 1000, 390, 844],
-    checks: ['next page', 'search historical IDs', 'exact raw trial inspection',
+    checks: ['next page', 'load more', 'search historical IDs', 'row opens the drawer',
       'focused bounded lineage', 'node filtering', 'mobile search',
       'counter-only auto-refresh', 'no bearer in HTML/URLs/messages', 'no JS errors'],
     pollRequests: polls,

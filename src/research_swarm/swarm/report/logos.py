@@ -266,6 +266,18 @@ def render_resolved_marks_html(brands: tuple[str, ...], label: str) -> str:
     )
 
 
+def render_llm_mark_slot_html(operator: str, *, reserve: bool = True) -> str:
+    """Marks in one fixed-width slot, so text after one or two marks starts at the same x.
+
+    A column of rows reserves the empty slot for a non-LLM operator too; a flowing legend
+    passes ``reserve=False`` and prints nothing for one.
+    """
+    marks = render_llm_marks_html(operator)
+    if not marks and not reserve:
+        return ""
+    return f"<span class=wb-mark-slot>{marks}</span>"
+
+
 def collect_llm_summary(operators: Iterable[str]) -> list[tuple[tuple[str, ...], str]]:
     """Deduplicate resolved (brands, label) pairs across operators in stable order."""
     seen: set[tuple[str, ...]] = set()
@@ -372,5 +384,13 @@ def js_logo_helpers() -> str:
         "      wrap.append(makeLlmSvg(resolved.brands[0], ''));\n"
         "    }\n"
         "    return wrap;\n"
+        "  }\n"
+        "  // The same fixed-width slot as render_llm_mark_slot_html.\n"
+        "  function llmMarkSlot(operator, reserve) {\n"
+        "    const marks = llmMarks(operator);\n"
+        "    if (!marks && !reserve) return null;\n"
+        "    const slot = make('span', 'wb-mark-slot');\n"
+        "    if (marks) slot.append(marks);\n"
+        "    return slot;\n"
         "  }\n"
     )

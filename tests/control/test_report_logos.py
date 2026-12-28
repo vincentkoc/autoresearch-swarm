@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 from copy import deepcopy
+from html import unescape
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from fastapi.testclient import TestClient
 from research_swarm.api.campaign import campaign_app
 from research_swarm.api.campaign_ui import campaign_shell
 from research_swarm.swarm.interfaces import Candidate, Result, Trial
-from research_swarm.swarm.report import CampaignReader
+from research_swarm.swarm.report import CampaignReader, overprint
 from research_swarm.swarm.report.logos import (
     BRAND_LABELS,
     BRAND_SHAPES,
@@ -226,6 +227,19 @@ def test_inline_svg_logos_across_all_overprint_views_and_csp_safety() -> None:
     assert "data-llm='anthropic,openrouter'" in by_cid["candidate-3"]
     assert "wb-llm-marks" not in by_cid["candidate-0"]
     assert "wb-llm-marks" not in by_cid["candidate-4"]
+    # One fixed-width slot per row: one mark, two marks or none, the name starts at one x.
+    for row in rank_rows:
+        assert row.count("<span class=wb-mark-slot>") == 1
+    assert (
+        "<span class=wb-mark-slot><span class=wb-llm-marks data-llm='openai'"
+        in by_cid["candidate-2"]
+    )
+    assert "<span class=wb-mark-slot></span><span title='candidate-4'>" in by_cid["candidate-4"]
+    css = overprint.WORKBENCH_STYLE
+    slot = css.split(".wb-mark-slot {", 1)[1].split("}", 1)[0]
+    assert "width: 40px;" in slot and "flex: none;" in slot
+    lineage_slot = css.split(".op .wb-lineage .op-node .wb-mark-slot {", 1)[1].split("}", 1)[0]
+    assert "width: 40px;" in lineage_slot and "display: inline-flex;" in lineage_slot
 
     scatter_key = overview.split("<div class='chart-key wb-chart-key'>", 1)[1].split("</div>", 1)[0]
     assert "data-llm='deepseek,mistral'" in scatter_key
@@ -234,25 +248,26 @@ def test_inline_svg_logos_across_all_overprint_views_and_csp_safety() -> None:
     # Built-in operators keep their fixed ink; model operators show provider:model only.
     assert "data-ink=yellow></i>seed</span>" in scatter_key
     assert "data-ink=green></i>optuna</span>" in scatter_key
-    assert "</svg></span>openai:gpt-5.4-mini</span>" in scatter_key
+    # Legend marks sit in the same slot; a non-LLM entry prints no empty slot.
+    assert "</svg></span></span>openai:gpt-5.4-mini</span>" in scatter_key
+    assert "<span class=wb-mark-slot><span class=wb-llm-marks" in scatter_key
     assert "title='llm-code-diff@openai:gpt-5.4-mini'" in scatter_key
     assert ">llm-code-diff@" not in scatter_key
 
-    # Trials: static offline table + live/offline paginated browser.
+    # Trials: one table the script fills from the registry or from live trial pages. Its
+    # model cells use the same fixed slot, reserved whenever any loaded row has marks, and
+    # live operators outside the capture still get their ink.
     trials = panel(html, "trials")
-    assert "<th>Candidate / inspect</th><th>Operator</th><th>Trial ID</th>" in trials
-    assert "data-inks=" in trials
-    static_table = trials.split("<table class='op-table wb-trials-table'>", 1)[1]
-    trows = static_table.split("<tbody>", 1)[1].split("</tbody>", 1)[0].split("<tr ")[1:]
-    trow_by_cid = {
-        re.search(r"data-select-candidate='([^']+)'", row).group(1): row  # type: ignore[union-attr]
-        for row in trows
-    }
-    assert "data-llm='deepseek,mistral'" in trow_by_cid["candidate-1"]
-    assert "data-llm='openai'" in trow_by_cid["candidate-2"]
-    assert "data-llm='anthropic,openrouter'" in trow_by_cid["candidate-3"]
-    assert "wb-llm-marks" not in trow_by_cid["candidate-0"]
-    assert "wb-llm-marks" not in trow_by_cid["candidate-4"]
+    assert "<button type=button class=wb-sort data-sort=model>Model</button>" in trials
+    inks = json.loads(
+        unescape(re.search(r"data-trials-table data-inks='([^']*)'", trials)[1])  # type: ignore[index]
+    )
+    assert inks["llm-code-diff@openai:gpt-5.4-mini"] != inks["seed"]
+    assert "t.reserve = t.rows.some(r => r.op && resolveLlmBrands(r.op));" in _SCRIPT
+    assert "const slot = llmMarkSlot(r.op, t.reserve);" in _SCRIPT
+    assert "op.append(make('span', 'wb-op-label', r.label || '—'));" in _SCRIPT
+    reg = records(html)
+    assert reg["candidate-3"]["operator"].startswith("llm-code-crossover@openrouter:")
 
     # Lineage: generation cards, ancestry rail, and legend.
     lineage = panel(html, "lineage")
@@ -266,6 +281,8 @@ def test_inline_svg_logos_across_all_overprint_views_and_csp_safety() -> None:
     for non_llm_cid in ("candidate-0", "candidate-4"):
         node = lineage.split(f"data-candidate='{non_llm_cid}'", 1)[1].split("</button>", 1)[0]
         assert "wb-llm-marks" not in node
+        # Node names in a column line up: a non-LLM node keeps the empty slot.
+        assert "<b><span class=wb-mark-slot></span><span class=wb-node-name>" in node
     lineage_key = lineage.split("<div class='chart-key wb-chart-key'>", 1)[1].split("</div>", 1)[0]
     assert "data-llm='deepseek,mistral'" in lineage_key
     assert "data-llm='anthropic,openrouter'" in lineage_key
@@ -331,7 +348,10 @@ def test_js_logo_resolver_matches_python_and_builds_svg_dom() -> None:
         "  const res = resolveLlmBrands(op);\n"
         "  const dom = llmMarks(op);\n"
         "  const svgs = dom ? dom.children.filter(c => c.tag === 'svg').map(s => s.attrs) : [];\n"
-        "  return {op, res, svgs};\n"
+        "  const slot = llmMarkSlot(op, false);\n"
+        "  const kept = llmMarkSlot(op, true);\n"
+        "  return {op, res, svgs, slot: slot && {cls: slot.className, n: slot.children.length},\n"
+        "    kept: {cls: kept.className, n: kept.children.length}};\n"
         "});\n"
         "console.log(JSON.stringify(out));\n"
     )
@@ -342,6 +362,9 @@ def test_js_logo_resolver_matches_python_and_builds_svg_dom() -> None:
     assert len(parsed) == len(BRAND_CASES)
     for item, (op, expected_brands, expected_label) in zip(parsed, BRAND_CASES, strict=True):
         assert item["op"] == op
+        # The slot always holds the marks; only a reserved column keeps an empty one.
+        assert item["kept"] == {"cls": "wb-mark-slot", "n": 1 if expected_brands else 0}
+        assert item["slot"] == ({"cls": "wb-mark-slot", "n": 1} if expected_brands else None)
         if not expected_brands:
             assert item["res"] is None
             assert item["svgs"] == []
@@ -403,4 +426,4 @@ def test_live_campaign_api_and_embedded_view_render_llm_logos(tmp_path: Path) ->
         assert "data-llm='deepseek,mistral'" in view.text
         assert "data-llm='openai'" in view.text
         assert "aria-label='DeepSeek via Mistral'" in view.text
-        assert "<th>Candidate / inspect</th><th>Operator</th><th>Trial ID</th>" in view.text
+        assert "data-trials-table" in view.text and "data-sort=model>Model</button>" in view.text

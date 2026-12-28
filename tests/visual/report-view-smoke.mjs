@@ -22,7 +22,7 @@ const title = 'SYNTHETIC DEMO · campaign cockpit';
 const controller = new AbortController();
 const { signal } = controller;
 let viewportWidth = 1440;
-const deadline = setTimeout(() => controller.abort(new Error('Browser smoke exceeded 150s')), 150_000);
+const deadline = setTimeout(() => controller.abort(new Error('Browser smoke exceeded 240s')), 240_000);
 const interrupt = () => controller.abort(new Error('Browser smoke interrupted'));
 process.once('SIGINT', interrupt);
 process.once('SIGTERM', interrupt);
@@ -325,9 +325,9 @@ async function testChart(cdp, width) {
   assert.ok(chart.inside, 'Axis and series labels stay inside the viewport');
   assert.ok(chart.nonScaling, 'Strokes keep their width when the plot stretches');
   // One entry per provider:model; the full operator name stays in the tooltip.
-  assert.deepEqual(chart.key, ['Best observed', 'Baseline',
+  assert.deepEqual(chart.key, ['Best observed', 'Baseline', 'openai:gpt-5.4-mini',
     'openrouter:anthropic/claude-sonnet'], 'Key in the chart head');
-  assert.equal(chart.keyTitle, 'llm-code-diff@openrouter:anthropic/claude-sonnet');
+  assert.equal(chart.keyTitle, 'llm-code-diff@openai:gpt-5.4-mini');
   assert.equal(chart.selection, 0, 'No selection trace without recorded selections');
 }
 
@@ -548,6 +548,218 @@ async function testLineageLogoLayout(cdp) {
   await cdp.evaluate("document.documentElement.dataset.theme = 'overprint-pop'");
 }
 
+// Trials & diffs: one table that fills the view, sorts, filters, pages, moves by keyboard,
+// opens rows in the drawer and compares two picked rows.
+const TABLE = '[data-panel=trials] .wb-view:not([hidden]) [data-trials-table]';
+async function tableState(cdp) {
+  return cdp.evaluate(`(() => {
+    const t = document.querySelector('${TABLE}');
+    const rows = [...t.querySelectorAll('tbody tr[data-row]')];
+    const num = text => text === '—' ? null : Number(text);
+    return {
+      rows: rows.length,
+      keys: rows.map(tr => tr.dataset.row),
+      cids: rows.map(tr => tr.dataset.rowCandidate),
+      scores: rows.map(tr => num(tr.querySelector('.wb-cell-score').textContent)),
+      models: rows.map(tr => tr.querySelector('.wb-op-label').textContent),
+      statuses: rows.map(tr => tr.querySelector('.wb-cell-status').textContent),
+      page: t.querySelector('[data-table-page]').textContent,
+      scope: t.querySelector('[data-table-scope]').textContent,
+      sorts: Object.fromEntries([...t.querySelectorAll('th[data-sort-key]')]
+        .map(th => [th.dataset.sortKey, th.getAttribute('aria-sort')])),
+      compare: !t.querySelector('[data-compare-root]').hidden,
+      labels: [...t.querySelectorAll('[data-compare-label-a], [data-compare-label-b]')]
+        .map(el => el.textContent),
+      cells: t.querySelectorAll('[data-compare-strip] .wb-delta-cell:not(.wb-delta-none)').length,
+      current: t.querySelector('tr[data-current]')?.dataset.row || '',
+      q: t.querySelector('[data-table-q]').value,
+      status: t.querySelector('[data-table-status]').value,
+      model: t.querySelector('[data-table-model]').value,
+    };
+  })()`);
+}
+async function tableDo(cdp, script) {
+  await cdp.evaluate(`(() => { const t = document.querySelector('${TABLE}'); ${script} })()`);
+}
+async function testTrialsTable(cdp, width) {
+  let state = await tableState(cdp);
+  assert.equal(state.rows, 25, 'One page of 25 rows');
+  assert.equal(state.page, 'Page 1 of 2');
+  assert.match(state.scope, /^Offline capture · 50 captured candidates$/);
+  assert.equal(state.sorts.rank, 'ascending', 'Rank is the opening order');
+  assert.equal(state.cids[0], 'synthetic-run-A-candidate-47', 'Leader first');
+  // Layout: full width, the remaining window height, a sticky head over an internal scroll.
+  const layout = await cdp.evaluate(`(async () => {
+    const t = document.querySelector('${TABLE}');
+    const scroll = t.querySelector('[data-table-scroll]');
+    const main = document.querySelector('.wb-main');
+    const view = t.closest('.wb-view').getBoundingClientRect();
+    const box = scroll.getBoundingClientRect();
+    const result = {width: box.width, view: view.width, top: box.top, bottom: box.bottom,
+      inner: scroll.scrollHeight > scroll.clientHeight + 100,
+      page: document.documentElement.scrollHeight - innerHeight,
+      mainOver: main.scrollHeight - main.clientHeight, height: innerHeight,
+      dock: document.querySelector('.wb-dock').getBoundingClientRect().top};
+    scroll.scrollTop = 300;
+    scroll.scrollLeft = 400;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const head = t.querySelector('thead th:nth-child(5)').getBoundingClientRect();
+    const first = t.querySelector('tbody tr td:nth-child(1)').getBoundingClientRect();
+    const second = t.querySelector('tbody tr td:nth-child(2)').getBoundingClientRect();
+    const inner = scroll.getBoundingClientRect();
+    Object.assign(result, {headTop: head.top - inner.top, firstLeft: first.left - inner.left,
+      secondLeft: second.left - inner.left, sideways: scroll.scrollWidth > scroll.clientWidth,
+      scrolledTop: scroll.scrollTop, scrolledLeft: scroll.scrollLeft});
+    scroll.scrollTop = 0;
+    scroll.scrollLeft = 0;
+    return result;
+  })()`);
+  assert.ok(Math.abs(layout.width - layout.view) <= 1, 'Table fills the view width: ' + JSON.stringify(layout));
+  assert.ok(layout.inner && layout.scrolledTop === 300, 'The table body scrolls internally');
+  assert.ok(Math.abs(layout.headTop) <= 1, 'Header row stays at the top while the body scrolls');
+  assert.ok(layout.page <= 1 && layout.mainOver <= 1,
+    'No page-level scroll is needed to reach or use the table at ' + width + ': ' + JSON.stringify(layout));
+  assert.ok(layout.bottom <= (width < 760 ? layout.dock : layout.height) + 1, 'Table ends inside the window');
+  if (width < 760) {
+    assert.ok(layout.sideways && layout.scrolledLeft > 0, 'Phones scroll the table sideways');
+    assert.ok(Math.abs(layout.firstLeft) <= 1 && Math.abs(layout.secondLeft - 64) <= 1,
+      'Rank and candidate columns stay put while the row scrolls: ' + JSON.stringify(layout));
+  }
+  // Sort: score ascending is best first for a minimized loss, then descending.
+  await tableDo(cdp, "t.querySelector('[data-sort=score]').click()");
+  state = await tableState(cdp);
+  assert.equal(state.sorts.score, 'ascending');
+  assert.equal(state.sorts.rank, 'none');
+  assert.deepEqual(state.scores, [...state.scores].sort((a, b) => a - b), 'Scores ascend');
+  await tableDo(cdp, "t.querySelector('[data-sort=score]').click()");
+  state = await tableState(cdp);
+  assert.equal(state.sorts.score, 'descending');
+  assert.deepEqual(state.scores, [...state.scores].sort((a, b) => b - a), 'Scores descend');
+  // Filters: model, status and text search narrow the rows and say so.
+  await tableDo(cdp, `const m = t.querySelector('[data-table-model]');
+    m.value = 'openai:gpt-5.4-mini'; m.dispatchEvent(new Event('change'));`);
+  state = await tableState(cdp);
+  assert.equal(state.rows, 8, 'Model filter');
+  assert.ok(state.models.every(model => model === 'openai:gpt-5.4-mini'));
+  assert.match(state.scope, /^Offline capture · 8 shown · 50 captured candidates$/);
+  await tableDo(cdp, `const m = t.querySelector('[data-table-model]');
+    m.value = ''; m.dispatchEvent(new Event('change'));
+    const s = t.querySelector('[data-table-status]');
+    s.value = 'rejected'; s.dispatchEvent(new Event('change'));`);
+  state = await tableState(cdp);
+  assert.deepEqual(state.cids, ['synthetic-run-A-candidate-failed'], 'Status filter');
+  await tableDo(cdp, `const s = t.querySelector('[data-table-status]');
+    s.value = ''; s.dispatchEvent(new Event('change'));
+    const q = t.querySelector('[data-table-q]');
+    q.value = 'candidate-4'; q.dispatchEvent(new Event('input'));`);
+  state = await tableState(cdp);
+  assert.equal(state.rows, 9, 'Search matches candidate-4 and 40-47');
+  await tableDo(cdp, `const q = t.querySelector('[data-table-q]');
+    q.value = ''; q.dispatchEvent(new Event('input'));
+    t.querySelector('[data-sort=rank]').click();`);
+  // Pagination.
+  const firstPage = (await tableState(cdp)).keys;
+  await tableDo(cdp, "t.querySelector('[data-table-next]').click()");
+  state = await tableState(cdp);
+  assert.equal(state.page, 'Page 2 of 2');
+  assert.equal(state.rows, 25);
+  assert.ok(state.keys.every(k => !firstPage.includes(k)), 'Page two holds the other rows');
+  await tableDo(cdp, "t.querySelector('[data-table-prev]').click()");
+  // Fixed mark slot: one-mark and two-mark model names start at the same x.
+  await tableDo(cdp, "t.querySelector('[data-sort=model]').click()");
+  const marks = await cdp.evaluate(`(() => {
+    const t = document.querySelector('${TABLE}');
+    const cells = [...t.querySelectorAll('tbody .wb-op-cell')];
+    const at = cell => cell.querySelector('.wb-op-label').getBoundingClientRect().left;
+    const one = cells.find(c => c.querySelectorAll('svg').length === 1);
+    const two = cells.find(c => c.querySelectorAll('svg').length === 2);
+    const ranks = [...document.querySelectorAll('[data-panel=overview] .wb-rank-row')];
+    const name = row => row.querySelector('.wb-rank-id > span[title]');
+    const rankOne = ranks.find(r => r.querySelectorAll('svg').length === 1);
+    const rankTwo = ranks.find(r => r.querySelectorAll('svg').length === 2);
+    return {table: one && two ? at(one) - at(two) : null,
+      slots: [...new Set([...document.querySelectorAll('.wb-mark-slot')]
+        .filter(slot => slot.checkVisibility()).map(slot => slot.getBoundingClientRect().width))],
+      rankOne: Boolean(rankOne), rankTwo: Boolean(rankTwo),
+      rankNames: rankOne && rankTwo ? [name(rankOne).offsetLeft, name(rankTwo).offsetLeft] : null};
+  })()`);
+  assert.equal(marks.table, 0, 'One- and two-mark rows start the model name at one x');
+  assert.deepEqual(marks.slots, [40], 'Every visible mark slot is the same 40px wide');
+  assert.ok(marks.rankOne && marks.rankTwo && marks.rankNames[0] === marks.rankNames[1],
+    'Leaderboard names line up after one or two marks: ' + JSON.stringify(marks));
+  await tableDo(cdp, "t.querySelector('[data-sort=rank]').click()");
+  // Keyboard: focus a row, ↓ moves the row focus, Enter opens it in the drawer.
+  await tableDo(cdp, "t.querySelector('tbody tr[data-row]').focus()");
+  await cdp.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40});
+  await cdp.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40});
+  const focused = await cdp.evaluate(`({row: document.activeElement.dataset.row || '',
+    cid: document.activeElement.dataset.rowCandidate || '',
+    tab: document.activeElement.tabIndex})`);
+  state = await tableState(cdp);
+  assert.equal(focused.row, state.keys[1], 'Arrow down moves focus to the next row');
+  assert.equal(focused.tab, 0, 'Roving tabindex follows the focused row');
+  assert.equal(state.current, state.keys[1]);
+  await key(cdp, 'Enter', '\r');
+  const opened = await cdp.evaluate(`({open: document.querySelector('#candidate-drawer').open,
+    id: document.querySelector('#candidate-drawer [data-drawer-id]').textContent})`);
+  assert.deepEqual(opened, {open: true, id: focused.cid}, 'Enter opens the focused row');
+  await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
+  // A click opens a row; its drawer carries the diff copy, metrics and evidence hooks.
+  await tableDo(cdp, "t.querySelectorAll('tbody tr[data-row]')[2].querySelector('.wb-cell-cand').click()");
+  const clicked = await cdp.evaluate(`({open: document.querySelector('#candidate-drawer').open,
+    id: document.querySelector('#candidate-drawer [data-drawer-id]').textContent,
+    metrics: document.querySelectorAll('#candidate-drawer [data-drawer-kvs] .wb-metric').length})`);
+  assert.deepEqual(clicked, {open: true, id: state.cids[2], metrics: 1}, 'Row click opens the drawer');
+  await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
+  // Compare: tick one row, Shift-click another; the delta strip and both diffs appear.
+  await tableDo(cdp, "t.querySelectorAll('tbody tr[data-row]')[0].querySelector('[data-pick]').click()");
+  state = await tableState(cdp);
+  assert.ok(state.compare, 'One pick opens the compare panes');
+  assert.equal(state.labels[1], 'B · pick a second row');
+  await tableDo(cdp, `t.querySelectorAll('tbody tr[data-row]')[3].querySelector('.wb-cell-status')
+    .dispatchEvent(new MouseEvent('click', {bubbles: true, shiftKey: true}))`);
+  state = await tableState(cdp);
+  assert.ok(state.labels[0].startsWith('A · 47 · ') && state.labels[1].startsWith('B · '),
+    'A and B panes: ' + JSON.stringify(state.labels));
+  assert.equal(state.cells, 1, 'Directional delta for the shared metric');
+  assert.equal(await cdp.evaluate("document.querySelector('#candidate-drawer').open"), false,
+    'Shift-click compares instead of opening');
+  if (width === 1440 || width === 390) {
+    await viewShot(cdp, `trials-table-${width}.png`);
+  }
+  await tableDo(cdp, "t.querySelector('[data-compare-clear]').click()");
+  assert.equal((await tableState(cdp)).compare, false, 'Clear hides the compare panes');
+  if (width === 320) await viewShot(cdp, 'trials-table-320.png');
+}
+
+// An exported report keeps the table's search, sort, row and compared pair in its own hash.
+async function testTableHash(cdp) {
+  await tableDo(cdp, `const q = t.querySelector('[data-table-q]');
+    q.value = 'candidate-4'; q.dispatchEvent(new Event('input'));
+    t.querySelector('[data-sort=score]').click();
+    t.querySelector('[data-sort=score]').click();
+    const rows = t.querySelectorAll('tbody tr[data-row]');
+    rows[0].querySelector('[data-pick]').click();`);
+  await tableDo(cdp, `t.querySelectorAll('tbody tr[data-row]')[2].querySelector('[data-pick]').click();
+    t.querySelectorAll('tbody tr[data-row]')[1].focus();
+    t.querySelectorAll('tbody tr[data-row]')[1].dispatchEvent(
+      new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));`);
+  const before = await tableState(cdp);
+  const hash = await cdp.evaluate('location.hash');
+  assert.match(hash, /^#trials\?q=candidate-4&sort=-score&row=[^&]+&compare=[^&]+%2C[^&]+$/, hash);
+  assert.ok(!/token|Bearer/.test(hash));
+  const loads = cdp.loaded.size;
+  await cdp.send('Page.reload', {});
+  await waitUntil(() => cdp.loaded.size > loads, 'Report reload');
+  await settle(cdp);
+  const after = await tableState(cdp);
+  assert.deepEqual(
+    [after.q, after.sorts.score, after.keys, after.current, after.compare, after.labels],
+    [before.q, 'descending', before.keys, before.current, true, before.labels],
+    'Search, sort, focused row and compared pair survive a reload');
+  assert.equal(await cdp.evaluate('location.hash'), hash);
+}
+
 // Playback replays observations from the first trial; the scrubber is a real timeline.
 async function testPlayback(cdp, width) {
   const read = () => cdp.evaluate(`(() => {
@@ -635,7 +847,8 @@ async function main() {
   await mkdir(output, { recursive: true });
   // Never let a previous invocation's screenshots masquerade as this run's evidence.
   for (const name of ['lineage-desktop.png', 'score-desktop.png', 'lineage-mobile.png',
-    'score-mobile.png', 'score-short-desktop.png', 'campaign-served-desktop.png']) {
+    'score-mobile.png', 'score-short-desktop.png', 'campaign-served-desktop.png',
+    'trials-table-1440.png', 'trials-table-390.png', 'trials-table-320.png']) {
     await rm(new URL(name, output), { force: true });
   }
   const profile = await mkdtemp(join(tmpdir(), 'swarm-report-view-'));
@@ -787,6 +1000,12 @@ async function main() {
       if (height !== 700) {
         await screenshot(cdp, width === 1440 ? 'lineage-desktop.png' : 'lineage-mobile.png');
       }
+      await cdp.evaluate(`document.querySelector(${JSON.stringify(
+        width < 760 ? '[data-dock-tab=trials]' : '[data-tab=trials]')}).click()`);
+      await settle(cdp);
+      await assertPanel(cdp, 'trials', width);
+      await testTrialsTable(cdp, width);
+      if (width === 1440 && height === 1000) await testTableHash(cdp);
       assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), [], 'No page/CSP errors');
     }
     const comparison = new URL('synthetic-comparison.html', demo);
