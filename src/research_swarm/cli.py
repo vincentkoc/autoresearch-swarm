@@ -12,6 +12,7 @@ from typing import Any, TextIO
 import httpx
 
 from research_swarm.client import ResearchClient
+from research_swarm.publish import PublishError
 from research_swarm.swarm.canonical import canonical_bytes, record_digest, strict_json_loads
 from research_swarm.swarm.errors import ErrorCode, ResearchError
 from research_swarm.swarm.private_files import read_private
@@ -92,6 +93,45 @@ def parser() -> argparse.ArgumentParser:
     run_cmd.add_argument(
         "--quiet", action="store_true", help="Suppress live progress lines on stderr"
     )
+    run_cmd.add_argument(
+        "--publish", metavar="URL", help="Also publish progress to a shared service URL"
+    )
+    run_cmd.add_argument("--project", help="Service project ID used with --publish")
+    run_cmd.add_argument(
+        "--publish-token-file", type=Path, help="Private project bearer file for --publish"
+    )
+    run_cmd.add_argument(
+        "--publish-every",
+        type=float,
+        default=30.0,
+        help="Seconds between publish checks (default: 30)",
+    )
+    run_cmd.add_argument("--host-label", help="Label recorded with published results")
+    publish_cmd = commands.add_parser(
+        "publish", help="Publish a local campaign database to a shared service"
+    )
+    publish_cmd.add_argument("--db", type=Path, required=True, help="Local swarm campaign database")
+    publish_cmd.add_argument("--campaign", required=True, help="Campaign ID to publish")
+    publish_cmd.add_argument("--service", required=True, help="Shared service base URL")
+    publish_cmd.add_argument("--project", required=True, help="Service project ID")
+    publish_cmd.add_argument(
+        "--token-file",
+        type=Path,
+        dest="publish_token_file",
+        help="Private project bearer file (omit for open-access services)",
+    )
+    publish_cmd.add_argument(
+        "--every",
+        type=float,
+        help="Keep publishing changed revisions every SECONDS until the campaign completes",
+    )
+    publish_cmd.add_argument(
+        "--idle-exit",
+        type=float,
+        default=900.0,
+        help="With --every, exit after SECONDS without progress or active trials (default: 900)",
+    )
+    publish_cmd.add_argument("--host-label", help="Label recorded with published results")
     status_cmd = commands.add_parser("status", help="Show campaign progress and top candidates")
     status_cmd.add_argument(
         "campaign", nargs="?", help="Campaign ID (auto-selected if database contains only one)"
@@ -569,6 +609,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     database = args.db or campaign_database(
         args.state_dir or args.spec.parent, project_directory=args.state_dir is None
     )
+    publisher = _start_publisher(args, database)
     try:
         result, code = run_spec_overrides(
             args.spec,
@@ -583,8 +624,65 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
     except ValueError as error:
         raise ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)) from error
+    finally:
+        published = publisher.finish() if publisher is not None else None
+    if publisher is not None:
+        result = {**result, "publish": published.as_dict() if published else None}
     _emit_json(result)
     return code
+
+
+def _publish_options(args: argparse.Namespace, database: Path, campaign_id: str) -> Any:
+    from research_swarm.publish import PublishOptions, default_host_label
+
+    token_file = getattr(args, "publish_token_file", None)
+    every = args.publish_every if args.action == "run" else args.every
+    if every is not None and every <= 0:
+        raise ValueError("Publish interval must be positive")
+    from research_swarm.swarm.endpoints import controller_url
+
+    service = controller_url(args.publish if args.action == "run" else args.service)
+    return PublishOptions(
+        database=Path(database).expanduser().absolute(),
+        campaign_id=campaign_id,
+        service=service,
+        project_id=args.project,
+        token=_token(token_file) if token_file else None,
+        host_label=args.host_label or default_host_label(),
+        every=every,
+        idle_exit=getattr(args, "idle_exit", None),
+    )
+
+
+def _publish_log(message: str) -> None:
+    _emit_text(f"[publish] {message}\n", stream=sys.stderr)
+
+
+def _start_publisher(args: argparse.Namespace, database: Path) -> Any:
+    if args.publish is None:
+        if args.project or args.publish_token_file or args.host_label:
+            raise ValueError("--project, --publish-token-file and --host-label need --publish")
+        return None
+    if not args.project:
+        raise ValueError("--publish requires --project")
+    from research_swarm.publish import BackgroundPublisher
+    from research_swarm.swarm.spec import load_spec
+
+    campaign_id = load_spec(args.spec).campaign_id
+    publisher = BackgroundPublisher(_publish_options(args, database, campaign_id), log=_publish_log)
+    publisher.start()
+    return publisher
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    from research_swarm.publish import publish_loop
+
+    if args.controller or args.state_dir or args.token_file:
+        raise ValueError("Publish takes --service, --db and its own --token-file")
+    options = _publish_options(args, args.db, args.campaign)
+    result = publish_loop(options, log=_publish_log)
+    _emit_json(result.as_dict())
+    return 1 if result.exit_reason == "unreachable" else 0
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -745,6 +843,7 @@ _COMMAND_HANDLERS = {
     "events": _cmd_budget_or_events,
     "report": _cmd_report,
     "init": _cmd_init,
+    "publish": _cmd_publish,
 }
 
 
@@ -757,6 +856,12 @@ def main(argv: list[str] | None = None) -> int:
         return handler(args)
     except ResearchError as error:
         _emit_json(error.as_dict(), stream=sys.stderr)
+        return 2
+    except PublishError as error:
+        _emit_json(
+            ResearchError(ErrorCode.PROJECT_CONTRACT_INVALID, str(error)).as_dict(),
+            stream=sys.stderr,
+        )
         return 2
     except LegacyDatabaseError as error:
         _emit_json(
