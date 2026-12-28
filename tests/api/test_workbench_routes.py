@@ -89,3 +89,11 @@ def test_routes_round_trip_and_drop_everything_else() -> None:
     assert result["broken"] == {"project": "", "campaign": "ok", "tab": "", "candidate": ""}
     assert result["plain"] == {"project": "", "campaign": "", "tab": "", "candidate": ""}
     assert result["empty"] == ""
+
+
+@pytest.mark.parametrize("script", [_SCRIPT, _SERVICE_SCRIPT])
+def test_clearing_the_view_never_navigates_a_frame_in_place(script: str) -> None:
+    # Removing srcdoc from a live iframe navigates it and adds a history entry.
+    clear = script.split("function clearView() {", 1)[1].split("\n}\n", 1)[0]
+    assert "frame.replaceWith(blank)" in clear
+    assert "frame.removeAttribute('srcdoc')" not in script

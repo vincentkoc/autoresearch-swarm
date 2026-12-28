@@ -665,11 +665,18 @@ function syncFrameNote() {
 new MutationObserver(syncFrameNote).observe(status, {
   childList: true, characterData: true, subtree: true,
 });
+// Swap in a fresh blank frame: navigating the old one to blank in place would add a
+// joint-history entry, so Back would first un-blank the frame instead of going back.
 function clearView() {
   if (pendingFrame && pendingFrame !== frame) pendingFrame.remove();
   pendingFrame = null;
-  frame.removeAttribute('srcdoc');
-  frame.hidden = true;
+  const blank = frame.cloneNode(false);
+  for (const name of ['srcdoc', 'style', 'data-preload', 'aria-hidden', 'tabindex']) {
+    blank.removeAttribute(name);
+  }
+  blank.hidden = true;
+  frame.replaceWith(blank);
+  frame = blank;
   syncFrameNote();
 }
 function syncCohorts(snapshot) {
@@ -1657,11 +1664,18 @@ function syncFrameNote() {
 new MutationObserver(syncFrameNote).observe(status, {
   childList: true, characterData: true, subtree: true,
 });
+// Swap in a fresh blank frame: navigating the old one to blank in place would add a
+// joint-history entry, so Back would first un-blank the frame instead of going back.
 function clearView() {
   if (pendingFrame && pendingFrame !== frame) pendingFrame.remove();
   pendingFrame = null;
-  frame.removeAttribute('srcdoc');
-  frame.hidden = true;
+  const blank = frame.cloneNode(false);
+  for (const name of ['srcdoc', 'style', 'data-preload', 'aria-hidden', 'tabindex']) {
+    blank.removeAttribute(name);
+  }
+  blank.hidden = true;
+  frame.replaceWith(blank);
+  frame = blank;
   syncFrameNote();
 }
 function syncCampaignMeta(meta) {
