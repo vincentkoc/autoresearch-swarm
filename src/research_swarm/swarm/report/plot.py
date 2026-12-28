@@ -639,6 +639,7 @@ class TimePlot:
     baseline: tuple[float, float] | None  # (baseline value, percent from top)
     selection_drawn: bool
     plotted: int
+    x_max_hours: float = 1.0  # elapsed hours at the right edge of the plot
 
 
 def build_time_plot(
@@ -783,6 +784,7 @@ def build_time_plot(
         baseline=baseline,
         selection_drawn=draw_selection,
         plotted=len(points),
+        x_max_hours=xmax,
     )
 
 

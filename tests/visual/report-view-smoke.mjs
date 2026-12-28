@@ -537,6 +537,79 @@ async function testLineageLogoLayout(cdp) {
   await cdp.evaluate("document.documentElement.dataset.theme = 'overprint-pop'");
 }
 
+// Playback replays observations from the first trial; the scrubber is a real timeline.
+async function testPlayback(cdp, width) {
+  const read = () => cdp.evaluate(`(() => {
+    const fig = document.querySelector('[data-panel=overview] [data-playback]');
+    const dots = [...fig.querySelectorAll('[data-at]')];
+    return {shown: dots.filter(g => g.style.display !== 'none').length, total: dots.length,
+      readout: fig.querySelector('[data-playback-readout]').textContent,
+      replaying: fig.hasAttribute('data-replaying'),
+      head: fig.querySelector('[data-playhead]').style.display,
+      clipped: fig.querySelector('[data-series=best-observed]').hasAttribute('clip-path'),
+      pressed: fig.querySelector('[data-playback-play]').getAttribute('aria-pressed'),
+      bar: (() => { const r = fig.querySelector('.wb-playback').getBoundingClientRect();
+        return r.left >= -1 && r.right <= innerWidth + 1 && r.height > 0; })()};
+  })()`);
+  let state = await read();
+  assert.equal(state.shown, state.total, 'Full chart by default');
+  assert.ok(state.readout.startsWith('All ' + state.total + '/' + state.total), state.readout);
+  assert.ok(state.bar, 'Playback controls fit at ' + width);
+  await cdp.evaluate(`(() => {
+    const r = document.querySelector('[data-panel=overview] [data-playback-range]');
+    r.value = '400'; r.dispatchEvent(new Event('input'));
+  })()`);
+  state = await read();
+  assert.ok(state.shown > 0 && state.shown < state.total, 'Scrubbing hides later observations');
+  assert.ok(state.replaying && state.clipped && state.head === '', 'Best line clipped at the playhead');
+  assert.match(state.readout, /^t\+\d+:\d\d(:\d\d)? · \d+\/48 observations · best [\d.]+$/);
+  if (width === 1440 || width === 390) await screenshot(cdp, `overview-playback-${width}.png`);
+  await cdp.evaluate("document.querySelector('[data-panel=overview] [data-playback-play]').click()");
+  state = await read();
+  assert.equal(state.pressed, 'true', 'Play toggles to Pause');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  await cdp.evaluate("document.querySelector('[data-panel=overview] [data-playback-play]').click()");
+  await cdp.evaluate(`(() => {
+    const r = document.querySelector('[data-panel=overview] [data-playback-range]');
+    r.value = '1000'; r.dispatchEvent(new Event('input'));
+  })()`);
+  state = await read();
+  assert.ok(!state.replaying && !state.clipped && state.shown === state.total, 'Scrub to end restores');
+}
+
+// Lineage zoom: Fit shrinks the plane into the viewport; Ctrl+wheel zooms; reset returns to 100%.
+async function testLineageZoom(cdp, width) {
+  const read = () => cdp.evaluate(`(() => {
+    const net = document.querySelector('[data-panel=lineage] .wb-lineage');
+    const vp = net.querySelector('.op-net-viewport').getBoundingClientRect();
+    const plane = net.querySelector('.wb-net-plane').getBoundingClientRect();
+    const tools = net.querySelector('.wb-net-tools').getBoundingClientRect();
+    return {zoom: Number(net.dataset.zoom || 1), level: net.querySelector('[data-net-zoom-level]').textContent,
+      fits: plane.width <= vp.width + 1 && plane.height <= vp.height + 1,
+      vpHeight: vp.height, viewport: innerHeight,
+      toolsIn: tools.right <= innerWidth + 1 && tools.left >= -1,
+      cx: vp.left + vp.width / 2, cy: vp.top + vp.height / 2};
+  })()`);
+  let state = await read();
+  assert.ok(state.toolsIn, 'Zoom tools are visible at ' + width);
+  assert.ok(state.vpHeight >= 300 && state.vpHeight <= state.viewport, 'Graph fills the screen height');
+  await cdp.evaluate("document.querySelector('[data-panel=lineage] [data-net-zoom=fit]').click()");
+  state = await read();
+  assert.ok(state.zoom < 1 && state.fits, 'Fit shows the whole graph: ' + JSON.stringify(state));
+  assert.equal(state.level, Math.round(state.zoom * 100) + '%');
+  if (width === 1440 || width === 390) await screenshot(cdp, `lineage-fit-${width}.png`);
+  const before = state.zoom;
+  await cdp.send('Input.dispatchMouseEvent', {type: 'mouseWheel', x: state.cx, y: state.cy,
+    deltaX: 0, deltaY: -40, modifiers: 2});
+  await new Promise(resolve => setTimeout(resolve, 50));
+  state = await read();
+  assert.ok(state.zoom > before, 'Ctrl + wheel (trackpad pinch) zooms in');
+  await cdp.evaluate("document.querySelector('[data-panel=lineage] [data-net-zoom=reset]').click()");
+  state = await read();
+  assert.equal(state.level, '100%');
+  await cdp.evaluate("document.querySelector('[data-panel=lineage] [data-net-zoom=focus]').click()");
+}
+
 async function main() {
   // Operators must supply only the generated synthetic demo, never campaign data.
   assert.ok((await readFile(demo, 'utf8')).includes(title), 'Generate the synthetic demo first');
@@ -613,6 +686,7 @@ async function main() {
       await testChart(cdp, width);
       await testCandidateDrawer(cdp);
       await testExactCopiesAndBrain(cdp);
+      await testPlayback(cdp, width);
       await assertPanel(cdp, 'overview', width);
       if (width === 390) {
         // Mobile reading order is hero, leaderboard, chart, then the diff.
@@ -690,6 +764,7 @@ async function main() {
       assert.equal(await cdp.evaluate(`document.querySelector('.lineage [aria-pressed=true]').dataset.candidate`),
         'synthetic-run-A-candidate-3');
       await cdp.evaluate("document.activeElement.blur()");
+      if (height !== 700) await testLineageZoom(cdp, width);
       if (height !== 700) {
         await screenshot(cdp, width === 1440 ? 'lineage-desktop.png' : 'lineage-mobile.png');
       }
