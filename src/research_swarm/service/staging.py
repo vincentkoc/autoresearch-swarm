@@ -188,12 +188,12 @@ def _stage_git_commit(
             parts = PurePosixPath(rel).parts
             if any(part in _IGNORED_NAMES for part in parts):
                 continue
-            if _is_live_db_file(parts[-1]):
-                excluded_db += 1
-                continue
             if member.isdir():
                 target_dir = dest_root.joinpath(*parts)
                 target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                continue
+            if _is_live_db_file(parts[-1]):
+                excluded_db += 1
                 continue
             if not member.isreg() or member.issym() or member.islnk():
                 raise ValueError(f"Unsafe archive entry (non-regular file or link): {rel!r}")

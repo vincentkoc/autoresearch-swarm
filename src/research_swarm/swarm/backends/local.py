@@ -146,7 +146,9 @@ def _build_symlink_overlay(
     with os.scandir(source_dir) as entries:
         for entry in entries:
             name = entry.name
-            if name in _WORKSPACE_IGNORED_NAMES or is_live_database_file(name):
+            if name in _WORKSPACE_IGNORED_NAMES or (
+                not entry.is_dir(follow_symlinks=False) and is_live_database_file(name)
+            ):
                 continue
             if is_temp_parent and name == temp_name:
                 continue
@@ -193,9 +195,11 @@ def _prepare_workspace(
         for raw_path in _extract_diff_paths(diff_text):
             rel_path = _validate_relative_path(raw_path)
             parts = PurePosixPath(rel_path).parts
-            if any(
-                part in _WORKSPACE_IGNORED_NAMES or is_live_database_file(part) for part in parts
-            ) or (source_is_temp_parent and parts[0] == temp_name):
+            if (
+                any(part in _WORKSPACE_IGNORED_NAMES for part in parts)
+                or is_live_database_file(parts[-1])
+                or (source_is_temp_parent and parts[0] == temp_name)
+            ):
                 raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
             cur = source_root
             resolved_cur = source_root
@@ -216,12 +220,16 @@ def _prepare_workspace(
     if copy_all:
 
         def _ignore(directory: str, names: list[str]) -> set[str]:
-            ignored = {
-                name
-                for name in names
-                if name in _WORKSPACE_IGNORED_NAMES or is_live_database_file(name)
-            }
-            if Path(directory).resolve() == temp_parent and temp_name in names:
+            dir_path = Path(directory)
+            ignored: set[str] = set()
+            for name in names:
+                if name in _WORKSPACE_IGNORED_NAMES:
+                    ignored.add(name)
+                elif is_live_database_file(name):
+                    entry_path = dir_path / name
+                    if entry_path.is_symlink() or not entry_path.is_dir():
+                        ignored.add(name)
+            if dir_path.resolve() == temp_parent and temp_name in names:
                 ignored.add(temp_name)
             return ignored
 

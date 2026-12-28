@@ -401,6 +401,27 @@ def test_workspace_excludes_open_database_and_journals(tmp_path: Path, copy_all:
         connection.close()
 
 
+@pytest.mark.parametrize("copy_all", [False, True])
+def test_workspace_preserves_directories_with_database_suffixes(
+    tmp_path: Path, copy_all: bool
+) -> None:
+    project = tmp_path / "project"
+    fixtures_dir = project / "fixtures.db"
+    fixtures_dir.mkdir(parents=True)
+    original = "VALUE = 1\n"
+    (fixtures_dir / "eval.py").write_text(original, encoding="utf-8")
+    (fixtures_dir / "ignored.db").write_bytes(b"database-state")
+    workspace = _prepare_workspace(
+        project,
+        tmp_path / "workspace",
+        _unified_diff("fixtures.db/eval.py", original, "VALUE = 2\n"),
+        copy_all=copy_all,
+    )
+    assert (workspace / "fixtures.db" / "eval.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert not (workspace / "fixtures.db" / "ignored.db").exists()
+    assert (fixtures_dir / "eval.py").read_text(encoding="utf-8") == original
+
+
 async def test_apply_diff_enabled_via_backend_options(tmp_path: Path) -> None:
     (tmp_path / "script.py").write_text("VALUE = 1\nprint(f'score={VALUE}')\n", encoding="utf-8")
     diff = _unified_diff(
