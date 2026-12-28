@@ -117,10 +117,20 @@ def test_service_root_shell_csp_security_and_no_leaks(tmp_path: Path) -> None:
         assert "id=runtime-state" in header
         for ctrl_id in ("id=ctrl-start", "id=ctrl-pause", "id=ctrl-resume", "id=ctrl-cancel"):
             assert ctrl_id in header
-        assert "Switch project" in header
+        # The compact header opens the workspace sidebar and Settings; utilities live there.
+        assert "id=workspace-open" in header
+        assert "id=settings-open" in header
+        for moved in ("id=evidence-open", "id=disconnect", "id=refresh", "id=project-select"):
+            assert moved not in header
+        settings = html.split("id=settings-drawer", 1)[1].split("</dialog>", 1)[0]
+        for ctrl in ("id=evidence-open", "id=audit-open", "id=refresh", "id=auto-refresh"):
+            assert ctrl in settings
+        assert "Disconnect" in settings
 
         # Admin project switcher and project-scoped API paths exist in the shell.
-        assert "id=project-select" in header
+        workspace = html.split("id=workspace-drawer", 1)[1].split("</dialog>", 1)[0]
+        for ctrl in ("id=project-list", "id=campaign-list", "id=workspace-filter"):
+            assert ctrl in workspace
         assert "v1/projects" in _SERVICE_SCRIPT
         assert "v1/projects/" in _SERVICE_SCRIPT
         assert "/report" in _SERVICE_SCRIPT

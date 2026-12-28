@@ -4,8 +4,10 @@ STYLE = """
 #evidence-dialog{width:min(64rem,96vw);max-width:96vw}
 #evidence-content{display:grid;gap:12px;overflow-wrap:anywhere}
 #evidence-content pre{white-space:pre-wrap;max-height:28rem;overflow:auto}
-#evidence-content summary{cursor:pointer}
-#evidence-content button{margin:4px}
+#evidence-content details summary{cursor:pointer;display:flex;align-items:center;
+justify-content:space-between;gap:8px;list-style:none}
+#evidence-content details summary::-webkit-details-marker{display:none}
+#evidence-content .ev-summary-title{font:500 13px/1.4 var(--op-mono);color:var(--op-ink)}
 #evidence-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 #evidence-query{min-width:10rem;flex:1}
 #evidence-context{white-space:normal}
@@ -49,15 +51,43 @@ SCRIPT = r"""
     if (cls) node.className = cls;
     return node;
   }
-  function jsonBlock(label, value, open = false) {
+  function makeCopyButton(getText, label = 'Copy') {
+    const btn = el('button', label, 'wb-copy-btn');
+    btn.type = 'button';
+    btn.title = 'Copy to clipboard';
+    btn.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const raw = typeof getText === 'function' ? getText() : String(getText || '');
+      if (!raw) return;
+      shellCopyText(raw).then(ok => {
+        if (!ok) return;
+        btn.dataset.copied = 'true';
+        btn.textContent = 'Copied';
+        clearTimeout(btn._t);
+        btn._t = setTimeout(() => {
+          delete btn.dataset.copied;
+          btn.textContent = label;
+        }, 1400);
+      });
+    });
+    return btn;
+  }
+  function textBlock(label, text, open = false, cls = 'op-log') {
     const details = el('details');
     details.open = open;
-    details.append(el('summary', label), el('pre', JSON.stringify(value, null, 2), 'op-log'));
+    const sum = el('summary');
+    sum.append(el('span', label, 'ev-summary-title'), makeCopyButton(() => text));
+    details.append(sum, el('pre', text, cls));
     return details;
+  }
+  function jsonBlock(label, value, open = false) {
+    const formatted = JSON.stringify(value, null, 2);
+    return textBlock(label, formatted, open, 'op-log');
   }
   function start(clear = true) {
     const n = ++epoch;
-    owner = {project: projectId, campaign: picker.value};
+    owner = {project: projectId, campaign: activeCampaignId};
     continuation = null;
     more.hidden = true;
     if (clear) content.replaceChildren();
@@ -68,7 +98,7 @@ SCRIPT = r"""
   }
   function current(n) {
     return epoch === n && owner && owner.project === projectId &&
-      owner.campaign === picker.value && dialog.open;
+      owner.campaign === activeCampaignId && dialog.open;
   }
   function path() { return campaignBase(owner.campaign); }
   async function guarded(n, fn) {
@@ -84,7 +114,8 @@ SCRIPT = r"""
     more.disabled = false;
   }
   function show() {
-    if (!token || !projectId || !picker.value) return false;
+    if (!token || !projectId || !activeCampaignId) return false;
+    closeSettings();
     if (!dialog.open) dialog.showModal();
     return true;
   }
@@ -96,7 +127,11 @@ SCRIPT = r"""
       const data = await read(path() + '/candidate?' +
         new URLSearchParams({identifier}));
       if (!current(n)) return;
-      content.append(jsonBlock('Full candidate payload', data, true));
+      const diffText = data?.candidate?.diff;
+      if (typeof diffText === 'string' && diffText.trim()) {
+        content.append(textBlock('Unified diff', diffText, true, 'wb-diff'));
+      }
+      content.append(jsonBlock('Full candidate payload', data, !diffText));
       const related = el('button', 'Show matching trials & attempts', 'op-button');
       related.type = 'button';
       related.addEventListener('click', () => trials());
@@ -112,6 +147,10 @@ SCRIPT = r"""
         '/evidence?' + params);
       if (!current(n)) return;
       if (!cursor) {
+        const diffText = data?.candidate?.diff;
+        if (typeof diffText === 'string' && diffText.trim()) {
+          content.append(textBlock('Unified diff', diffText, true, 'wb-diff'));
+        }
         content.append(jsonBlock('Trial', data.trial),
           jsonBlock('Full candidate (diff, parameters, recorded provenance)', data.candidate));
       }
@@ -189,7 +228,7 @@ SCRIPT = r"""
     query.value = '';
     if (dialog.open) dialog.close();
   }
-  document.querySelector('#evidence-open').addEventListener('click', () => {
+  document.querySelector('#evidence-open')?.addEventListener('click', () => {
     if (show()) { query.value = ''; trials(); }
   });
   document.querySelector('#evidence-close').addEventListener('click', close);
@@ -207,14 +246,19 @@ SCRIPT = r"""
   });
   dialog.addEventListener('cancel', close);
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
-  picker.addEventListener('change', close);
-  projectSelect?.addEventListener('change', close);
+  window.addEventListener('swarm-context-change', close);
   disconnectBtn.addEventListener('click', close);
   window.addEventListener('message', event => {
-    if (event.source !== frame?.contentWindow || event.data?.type !== 'swarm-evidence' ||
-        typeof event.data.candidate_id !== 'string' || !event.data.candidate_id ||
-        event.data.candidate_id.length > 200) return;
-    candidate(event.data.candidate_id);
+    if (event.source !== frame?.contentWindow) return;
+    if (event.data?.type === 'swarm-evidence' &&
+        typeof event.data.candidate_id === 'string' && event.data.candidate_id &&
+        event.data.candidate_id.length <= 200) {
+      candidate(event.data.candidate_id);
+    } else if (event.data?.type === 'swarm-trial-evidence' &&
+        typeof event.data.trial_id === 'string' && event.data.trial_id &&
+        event.data.trial_id.length <= 200) {
+      if (show()) attempts(event.data.trial_id);
+    }
   });
 })();
 """
