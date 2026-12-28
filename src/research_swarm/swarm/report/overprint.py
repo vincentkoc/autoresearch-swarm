@@ -48,19 +48,16 @@ SCRIPT = """
     document.body.classList.add('overprint-' + theme);
     if (picker) picker.value = theme;
     document.dispatchEvent(new Event('swarm-theme-change'));
-    const frame = document.querySelector('iframe');
-    if (frame && frame.contentWindow) {
-      frame.contentWindow.postMessage({type: 'swarm-theme', theme}, '*');
-    }
+    // A live shell may hold a visible report and its preloading replacement.
+    document.querySelectorAll('iframe').forEach(frame => {
+      if (frame.contentWindow) frame.contentWindow.postMessage({type: 'swarm-theme', theme}, '*');
+    });
   }
   if (picker) picker.addEventListener('change', () => apply(picker.value));
   window.addEventListener('message', event => {
     if (parent !== window && event.source === parent && event.data?.type === 'swarm-theme') {
       apply(event.data.theme);
     }
-  });
-  document.addEventListener('swarm-frame-ready', () => {
-    if (picker) apply(picker.value);
   });
   // Secondary header actions sit inline on wide screens and fold into one menu on narrow.
   const menus = [...document.querySelectorAll('details.wb-more')];

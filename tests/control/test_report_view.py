@@ -16,7 +16,13 @@ import pytest
 from research_swarm.cli import main
 from research_swarm.swarm.canonical import canonical_bytes
 from research_swarm.swarm.report import overprint
-from research_swarm.swarm.report.view import _SCRIPT, _operator_inks, render_report_html
+from research_swarm.swarm.report.view import (
+    _SCRIPT,
+    _operator_inks,
+    _operator_key,
+    _operator_label,
+    render_report_html,
+)
 from tests.control.test_report_plot import METRIC, snapshot
 
 
@@ -1229,3 +1235,38 @@ def test_lineage_summary_never_promises_complete_ancestry(
         if tag == "details" and "wb-lineage-details" in (attrs.get("class") or "")
     ]
     assert len(details) == 1 and "open" not in details[0]
+
+
+def test_live_refresh_bridge_accepts_only_the_parent_and_moves_ids_and_offsets() -> None:
+    bridge = _SCRIPT.split("// Live refresh bridge.", 1)[1]
+    assert "if (parent === window || event.source !== parent) return;" in bridge
+    for message in ("swarm-state-request", "swarm-restore", "swarm-reveal"):
+        assert f"data?.type === '{message}'" in bridge
+    # The reader's place and the rendered ids cross the bridge; nothing reaches storage or HTTP.
+    for forbidden in ("fetch(", "Storage", "innerHTML", "document.cookie"):
+        assert forbidden not in bridge
+    assert "query.value = state.query.slice(0, 200)" in bridge
+    # Arrivals play once after reveal, and never for reduced-motion readers.
+    assert "{once: true}" in _SCRIPT and "classList.remove('wb-arrive')" in _SCRIPT
+    css = overprint.WORKBENCH_STYLE
+    assert ".wb-arrive { animation: wb-arrive-row 600ms ease-out 1; }" in css
+    reduced = css.split("@media (prefers-reduced-motion: reduce) {", 1)[1].split("}", 1)[0]
+    assert "animation: none" in reduced
+    assert ".wb-shell-frame[data-preload] { opacity: 0; pointer-events: none; }" in css
+
+
+def test_operator_labels_collapse_to_one_ink_and_key_entry_per_model() -> None:
+    diff = "llm-code-diff@openai:gpt-5.5"
+    crossover = "llm-code-crossover@openai:gpt-5.5"
+    tiered = "llm-code-diff@openai:gpt-5.5·high·priority"
+    assert _operator_label(diff) == _operator_label(crossover) == "openai:gpt-5.5"
+    assert _operator_label(tiered) == "openai:gpt-5.5·high·priority"
+    assert _operator_label("seed") == "seed"
+    assert _operator_label("llm-code-diff@") == "llm-code-diff@"
+    inks = _operator_inks([diff, crossover, tiered, "seed"])
+    assert inks[diff] == inks[crossover] != inks[tiered]
+    assert inks["seed"] == "yellow"
+    key = _operator_key([diff, crossover, "seed"], inks)
+    assert key.count("<span title=") == 2
+    assert f"<span title='{crossover}, {diff}'>" in key
+    assert key.count(">openai:gpt-5.5</span>") == 1 and ">seed</span>" in key
