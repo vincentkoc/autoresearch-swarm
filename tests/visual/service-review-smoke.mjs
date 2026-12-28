@@ -164,7 +164,9 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('synthetic-revision')"),'Full candidate bridge');
     assert.ok(requests.some(p=>p.includes('/candidate?identifier=candidate-1')));
     await clickVisible('#evidence-close');
+    let expectedEvidenceResponses=0;
     async function holdAttempt() {
+      expectedEvidenceResponses++;
       holdEvidence=true; pendingEvidence=null;
       await clickVisible('#evidence-open');
       await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content button') !== null"),'Trial list for delayed receipt');
@@ -174,10 +176,17 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     async function releaseAndCheck() {
       const respond=pendingEvidence; pendingEvidence=null; holdEvidence=false; respond();
       await waitUntil(() => cdp.evaluate("!document.querySelector('#evidence-dialog').open && document.querySelector('#evidence-content').textContent === ''"),'Stale evidence cleared');
-      // Allow all pending response callbacks to run before asserting absence.
-      await cdp.evaluate("new Promise(resolve=>setTimeout(resolve,150))");
+      await waitUntil(() => cdp.evaluate('window.__evidenceResponses === '+expectedEvidenceResponses),
+        'Delayed evidence response consumed');
       assert.equal(await cdp.evaluate("document.querySelector('#evidence-content').textContent"),'');
     }
+    await cdp.evaluate(`window.__evidenceResponses=0;
+      const originalJson=Response.prototype.json;
+      Response.prototype.json=async function() {
+        const value=await originalJson.call(this);
+        if(this.url.includes('/evidence?')) window.__evidenceResponses++;
+        return value;
+      };`);
     await holdAttempt();
     await cdp.evaluate(`document.querySelector('#campaign').value='old-baseline';
       document.querySelector('#campaign').dispatchEvent(new Event('change'));`);
