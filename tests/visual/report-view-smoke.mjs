@@ -329,8 +329,10 @@ async function testChart(cdp, width) {
 
 // Candidate drawer: opens from the leaderboard, steps with Next/Prev and J/K, follows parents.
 async function testCandidateDrawer(cdp) {
-  const read = () => cdp.evaluate(`(() => {
+  const read = () => cdp.evaluate(`(async () => {
     const drawer = document.querySelector('#candidate-drawer');
+    // Measure the settled drawer, not a frame of its entrance animation.
+    await Promise.all(drawer.getAnimations({subtree: true}).map(a => a.finished.catch(() => {})));
     const body = drawer.querySelector('.wb-drawer-body').getBoundingClientRect();
     const diff = drawer.querySelector('[data-drawer-diff]').getBoundingClientRect();
     return {
@@ -359,7 +361,7 @@ async function testCandidateDrawer(cdp) {
   assert.ok(state.width <= Math.min(viewportWidth, 36 * 16) + 1, 'Drawer width is bounded');
   assert.ok(state.box.left >= -1 && state.box.right <= viewportWidth + 1
     && state.box.top >= -1 && state.box.bottom <= state.viewportHeight + 1,
-    'Candidate drawer stays inside the viewport');
+    'Candidate drawer stays inside the viewport: ' + JSON.stringify([state.box, state.viewportHeight]));
   await key(cdp, 'j', 'j');
   state = await read();
   assert.equal(state.id, order[1], 'J steps to the next candidate in leaderboard order');
