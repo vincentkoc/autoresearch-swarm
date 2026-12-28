@@ -338,6 +338,8 @@ async function testCandidateDrawer(cdp) {
       prev: drawer.querySelector('[data-drawer-prev]').disabled,
       parents: [...drawer.querySelectorAll('.wb-chip-link')].map(chip => chip.dataset.selectCandidate),
       width: drawer.getBoundingClientRect().width,
+      box: drawer.getBoundingClientRect().toJSON(),
+      viewportHeight: innerHeight,
       gap: Math.round(body.bottom - diff.bottom),
     };
   })()`);
@@ -352,6 +354,9 @@ async function testCandidateDrawer(cdp) {
   assert.equal(state.pos, '1 / 50');
   assert.equal(state.prev, true, 'No previous candidate before the leader');
   assert.ok(state.width <= Math.min(viewportWidth, 36 * 16) + 1, 'Drawer width is bounded');
+  assert.ok(state.box.left >= -1 && state.box.right <= viewportWidth + 1
+    && state.box.top >= -1 && state.box.bottom <= state.viewportHeight + 1,
+    'Candidate drawer stays inside the viewport');
   await key(cdp, 'j', 'j');
   state = await read();
   assert.equal(state.id, order[1], 'J steps to the next candidate in leaderboard order');
@@ -390,6 +395,141 @@ async function screenshot(cdp, name) {
   const png = Buffer.from(data, 'base64');
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   await writeFile(new URL(name, output), png);
+}
+
+// Clipboard writes are intercepted only at the browser API boundary; UI handlers stay real.
+async function testExactCopiesAndBrain(cdp) {
+  const state = await cdp.evaluate('(' + (async function () {
+    const writes = [];
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+      writeText: async text => { writes.push(text); },
+    }});
+    const clickCopy = async selector => {
+      document.querySelector(selector).click();
+      await Promise.resolve();
+      return writes.at(-1);
+    };
+    const result = {};
+    try {
+      result.overviewDiff = await clickCopy('[data-copy-diff-cid]');
+      document.querySelector('.wb-rank-row').click();
+      result.id = await clickCopy('[data-copy-id]');
+      result.diff = await clickCopy('[data-copy-drawer-diff]');
+      result.params = await clickCopy('[data-copy-drawer-params]');
+      const execCopy = document.execCommand;
+      const clipboardWrite = navigator.clipboard.writeText;
+      try {
+        navigator.clipboard.writeText = async () => { throw new Error('Synthetic denial'); };
+        document.execCommand = command => {
+          const ta = document.querySelector('#candidate-drawer textarea');
+          result.fallbackText = ta?.value;
+          result.fallbackInModal = command === 'copy' && document.activeElement === ta;
+          return result.fallbackInModal;
+        };
+        document.querySelector('[data-copy-drawer-diff]').focus();
+        await clickCopy('[data-copy-drawer-diff]');
+        result.fallbackClean = !document.querySelector('#candidate-drawer textarea');
+        result.focusRestored = document.activeElement.matches('[data-copy-drawer-diff]');
+      } finally {
+        document.execCommand = execCopy;
+        navigator.clipboard.writeText = clipboardWrite;
+      }
+      document.querySelector('#candidate-drawer [data-close-dialog]').click();
+      document.querySelector('[data-tab=brain]').click();
+      const wrap = document.querySelector('[data-program-switcher]');
+      const versions = [...wrap.querySelectorAll('[data-prog-ver]')];
+      result.labels = versions.map(b => b.textContent);
+      result.before = await clickCopy('[data-copy-program]');
+      result.formatted = wrap.querySelector('[data-prog-md-view]').innerHTML;
+      result.rawHidden = getComputedStyle(wrap.querySelector('[data-prog-raw-view]')).display === 'none';
+      versions[1].click();
+      result.after = await clickCopy('[data-copy-program]');
+      document.querySelector('[data-prog-mode=raw]').click();
+      result.raw = wrap.querySelector('[data-prog-raw-view]').textContent;
+      result.formattedHidden = getComputedStyle(wrap.querySelector('[data-prog-md-view]')).display === 'none';
+      result.rawVisible = wrap.querySelector('[data-prog-raw-view]').checkVisibility();
+      result.unsafeTags = wrap.querySelectorAll('[data-prog-md-view] script, [data-prog-md-view] img').length;
+      versions[0].click();
+      result.back = await clickCopy('[data-copy-program]');
+      result.labelsAfter = versions.map(b => b.textContent);
+      result.shortButtons = versions.every(b => b.textContent.length < 40 && b.getBoundingClientRect().height <= 32);
+      result.width = document.documentElement.scrollWidth;
+      document.querySelector('[data-prog-mode=formatted]').click();
+      document.querySelector('[data-tab=overview]').click();
+      return result;
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else delete navigator.clipboard;
+    }
+  }).toString() + ')()');
+  const diff = " \n--- a/example.py\n+++ b/example.py\n@@ -1 +1 @@\n" + ("+print('synthetic <&> λ')" + "x".repeat(750) + "\n").repeat(400) + '\n ';
+  assert.ok(diff.length > 200_000, 'Large copy fixture exceeds message-size pitfalls');
+  assert.equal(state.overviewDiff, diff, 'Overview copies exact captured diff, not its 26-line preview');
+  assert.equal(state.diff, diff, 'Drawer copies the entire captured diff including whitespace');
+  assert.equal(state.fallbackText, diff, 'Clipboard rejection falls back without changing text');
+  assert.ok(state.fallbackInModal && state.fallbackClean && state.focusRestored,
+    'Fallback textarea is focusable inside the modal, cleaned up, and focus is restored');
+  assert.equal(state.id, 'synthetic-run-A-candidate-47', 'Copy uses canonical ID');
+  assert.deepEqual(JSON.parse(state.params), Object.fromEntries(Array.from({length: 20}, (_, i) => ['parameter-' + i, [i, 'λ<&>']])));
+  const active = '\r\n# Synthetic strategy\r\n\r\n**Keep** `exact text`.\r\n\r\n- Measure first\r\n- Keep evidence\r\n';
+  const draft = '# Draft\n\n<!--<script>\n</ScRiPt><img src=x onerror=alert(1)>\n\n```py\nx < 3\n```\n';
+  assert.equal(state.before, active);
+  assert.equal(state.after, draft);
+  assert.equal(state.raw, draft);
+  assert.equal(state.back, active);
+  assert.deepEqual(state.labels, ['v0 · 50% · active', 'v1 · 75% · best']);
+  assert.deepEqual(state.labelsAfter, state.labels, 'Switching versions never replaces button text with Markdown');
+  assert.match(state.formatted, /<h1>Synthetic strategy<\/h1>/);
+  assert.match(state.formatted, /<strong>Keep<\/strong>/);
+  assert.ok(state.rawHidden && state.formattedHidden && state.rawVisible && state.shortButtons);
+  assert.equal(state.unsafeTags, 0, 'Markdown never produces executable tags');
+  assert.ok(state.width <= viewportWidth, 'Program-only Brain layout fits the viewport');
+}
+
+async function testLineageLogoLayout(cdp) {
+  for (const theme of ['overprint-pop', 'overprint-night']) {
+    const state = await cdp.evaluate('(' + (function (theme) {
+      const root = document.documentElement;
+      root.dataset.theme = theme;
+      const nodes = [...document.querySelectorAll('.lineage .op-node')];
+      const sample = node => {
+        const name = node.querySelector('.wb-node-name');
+        const marks = node.querySelector('.wb-llm-marks');
+        const nameStyle = getComputedStyle(name);
+        const parentStyle = getComputedStyle(node.querySelector('b'));
+        const icons = [...marks.querySelectorAll('svg')].map(svg => {
+          const box = svg.getBoundingClientRect();
+          return {width: box.width, height: box.height, color: getComputedStyle(svg).color};
+        });
+        return {nameHeight: name.getBoundingClientRect().height,
+          background: nameStyle.backgroundColor, color: nameStyle.color,
+          parentColor: parentStyle.color, row: nameStyle.gridRowStart,
+          marksDisplay: getComputedStyle(marks).display, icons};
+      };
+      const details = document.querySelector('.wb-lineage-details');
+      return {selected: sample(nodes.find(n => n.getAttribute('aria-pressed') === 'true')),
+        unselected: sample(nodes.find(n => n.getAttribute('aria-pressed') !== 'true')),
+        collapsed: !details.open, summary: details.querySelector('summary').textContent,
+        drawersHidden: [...document.querySelectorAll('dialog:not([open])')].every(d => getComputedStyle(d).display === 'none')};
+    }).toString() + ')(' + JSON.stringify(theme) + ')');
+    for (const node of [state.selected, state.unselected]) {
+      assert.equal(node.background, 'rgba(0, 0, 0, 0)', 'Name is not a filled status chip');
+      assert.equal(node.color, node.parentColor, 'Name inherits selected/unselected contrast');
+      assert.equal(node.row, 'auto');
+      assert.ok(node.nameHeight > 12 && node.nameHeight < 21, 'Name keeps text line height, not the vendor span height');
+      assert.equal(node.marksDisplay, 'flex', 'Inline flex marks are blockified as a flex item');
+      assert.equal(node.icons.length, 2, 'Model and host marks render');
+      for (const icon of node.icons) {
+        assert.equal(icon.width, 13);
+        assert.equal(icon.height, 13);
+        assert.equal(icon.color, node.parentColor);
+      }
+    }
+    assert.ok(state.collapsed && state.drawersHidden);
+    assert.equal(state.summary, 'Capture details');
+  }
+  await cdp.evaluate("document.documentElement.dataset.theme = 'overprint-pop'");
 }
 
 async function main() {
@@ -467,6 +607,7 @@ async function main() {
       await testDrawers(cdp);
       await testChart(cdp, width);
       await testCandidateDrawer(cdp);
+      await testExactCopiesAndBrain(cdp);
       await assertPanel(cdp, 'overview', width);
       if (width === 390) {
         // Mobile reading order is hero, leaderboard, chart, then the diff.
@@ -495,6 +636,7 @@ async function main() {
         await cdp.evaluate("document.querySelector('[data-dock-tab=lineage]').click()");
       }
       await assertPanel(cdp, 'lineage', width);
+      await testLineageLogoLayout(cdp);
       assert.ok(await cdp.evaluate(`[...document.querySelectorAll('[data-parent]')].every(edge =>
         !edge.hasAttribute('marker-end') && /^M [\\d.]+ [\\d.]+( [HV] [\\d.]+)+$/.test(edge.getAttribute('d'))
           && edge.querySelector('title').textContent.includes('opacity'))`),

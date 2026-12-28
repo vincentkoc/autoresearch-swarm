@@ -883,8 +883,8 @@ def test_trials_view_compares_side_by_side_and_lists_every_candidate() -> None:
     ]
     # A and B sit side by side; a root candidate says it has no diff instead of leaving a void.
     assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in overprint.WORKBENCH_STYLE
-    assert "data-compare-label-a>A · candidate-0 · 4</div>" in trials
-    assert "data-compare-label-b>B · candidate-1 · 2</div>" in trials
+    assert "<span data-compare-label-a>A · candidate-0 · 4</span>" in trials
+    assert "<span data-compare-label-b>B · candidate-1 · 2</span>" in trials
     pane_a = trials.split("data-compare-diff-a>", 1)[1].split("</pre>", 1)[0]
     assert "No diff recorded: candidate-0 is a root candidate." in pane_a
     assert "+x = 2" in trials.split("data-compare-diff-b>", 1)[1].split("</pre>", 1)[0]
@@ -947,7 +947,8 @@ def test_brain_view_is_ruled_readable_and_links_candidates() -> None:
     buttons = re.findall(r"data-prog-ver='(\d)' aria-pressed='(true|false)'[^>]*>([^<]+)<", brain)
     assert buttons == [("0", "true", "v0 · 67% · active · best"), ("1", "false", "v1 · 33%")]
     assert "active v0 · best v0 at 67% hit rate" in brain
-    assert "<pre class=op-log data-prog-content># v0</pre>" in brain
+    assert "<pre class=op-log data-prog-raw-view hidden># v0</pre>" in brain
+    assert "<div class=wb-md data-prog-md-view><h1>v0</h1></div>" in brain
     assert "<span class=number>1/2</span><strong class=number>50%</strong>" in brain
 
 
@@ -992,8 +993,13 @@ def test_report_script_keeps_its_security_invariants() -> None:
         assert forbidden not in html
     tags = Tags()
     tags.feed(html)
-    assert sum(tag == "script" for tag, _ in tags.tags) == 1
-    assert tags.scripts[0] == _SCRIPT
+    scripts = [attrs for tag, attrs in tags.tags if tag == "script"]
+    assert scripts == [{"type": "application/json", "data-program-history": None}, {}]
+    assert json.loads(tags.scripts[0]) == [
+        {"version": entry["version"], "rationale": entry["rationale"], "content": entry["content"]}
+        for entry in press_evidence()["research"]["brain"]["program"]["history"]
+    ]
+    assert tags.scripts[1] == _SCRIPT
     expected = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
     assert f"script-src 'sha256-{expected}'" in html
     # Captured text reaches the page only as escaped attributes and text nodes.
@@ -1006,7 +1012,8 @@ def test_report_script_keeps_its_security_invariants() -> None:
     tags = Tags()
     hostile = render(value)
     tags.feed(hostile)
-    assert sum(tag == "script" for tag, _ in tags.tags) == 1
+    assert [attrs for tag, attrs in tags.tags if tag == "script"] == scripts
+    assert tags.scripts[1] == _SCRIPT
     assert not any(tag in {"img", "iframe", "link", "object"} for tag, _ in tags.tags)
     assert not any(key.startswith("on") for _, attrs in tags.tags for key in attrs)
     assert records(hostile)["candidate-1"]["diff"] == attack
@@ -1123,3 +1130,96 @@ def test_failure_only_and_other_cohort_candidates_have_no_invented_score() -> No
     assert other["receipt"]["evaluation_id"] is None
     assert other["status"] == "unscored"
     assert other["summary"] == "No captured observation in the selected cohort."
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "# Title\n\n**bold** and `inline`\n\n- one\n- two\n\n1. first\n2. second"
+        "\n\n> quote\n\n```py\nx < 3\n```",
+        "</ScRiPt><script>window.__programAttack = true</script><img src=x onerror=alert(1)>",
+        "<!--<script>\n</script>\n<&>\u2028\u2029\n",
+        "   \r\n# Unicode λ\r\nlast line\r\n",
+    ],
+)
+def test_program_history_is_safe_exact_and_separate_from_buttons(content: str) -> None:
+    value = press_evidence()
+    history = value["research"]["brain"]["program"]["history"]
+    history[0].update(content=content, rationale=content)
+    brain = panel(render(value), "brain")
+    parsed = Tags()
+    parsed.feed(brain)
+    assert len(parsed.scripts) == 1
+    assert json.loads(parsed.scripts[0])[0]["content"] == content
+    assert json.loads(parsed.scripts[0])[0]["rationale"] == content
+    assert "<" not in parsed.scripts[0]  # Includes HTML's script double-escape corner case.
+    assert not any(tag in {"img", "iframe"} for tag, _ in parsed.tags)
+    assert not any(key.startswith("on") for _, attrs in parsed.tags for key in attrs)
+    buttons = [attrs for tag, attrs in parsed.tags if tag == "button" and "data-prog-ver" in attrs]
+    assert len(buttons) == 2
+    assert all(
+        "data-prog-content" not in attrs and "data-prog-rationale" not in attrs for attrs in buttons
+    )
+    assert "data-prog-content]" not in _SCRIPT
+    if content.startswith("# Title"):
+        for fragment in (
+            "<h1>Title</h1>",
+            "<strong>bold</strong>",
+            "<code>inline</code>",
+            "<ul><li>one</li><li>two</li></ul>",
+            "<ol><li>first</li>",
+            "<blockquote>quote</blockquote>",
+            "<pre><code>x &lt; 3</code></pre>",
+        ):
+            assert fragment in brain
+
+
+def test_copy_registry_keeps_large_diff_whitespace_and_all_parameters() -> None:
+    value = press_evidence()
+    diff = " \r\n--- a/file\r\n+++ b/file\r\n" + "+λ<&> \"'\n" * 40_000 + "\n "
+    params = {f"parameter-{n}": {"value": [n, "λ<&>\n"]} for n in range(20)}
+    value["research"]["candidates"]["items"][1].update(diff_preview=diff, params=params)
+    html = render(value)
+    rec = records(html)["candidate-1"]
+    assert rec["diff"] == diff
+    assert json.loads(rec["params"]) == params
+    assert len(rec["diff"]) > 200_000
+    for attr in (
+        "data-copy-diff-cid",
+        "data-copy-id",
+        "data-copy-drawer-diff",
+        "data-copy-drawer-params",
+        "data-copy-program",
+        "data-copy-compare",
+    ):
+        assert attr in html
+    assert "Copy full unified diff" not in html
+
+
+@pytest.mark.parametrize(
+    "truncated,missing,omitted", [(False, False, 0), (True, False, 0), (True, True, 7)]
+)
+def test_lineage_summary_never_promises_complete_ancestry(
+    truncated: bool, missing: bool, omitted: int
+) -> None:
+    value = evidence()
+    candidates = value["research"]["candidates"]
+    candidates.update(total=3 + omitted, complete=not omitted)
+    candidates["items"][2].update(
+        parent_ids=["missing-parent"] if missing else ["candidate-0"],
+        parent_ids_complete=not truncated,
+    )
+    lineage = panel(render(value), "lineage")
+    assert f"3 of {3 + omitted} candidates captured" in lineage
+    assert "all parent links present" not in lineage
+    assert "not a full ancestry claim" in lineage
+    assert f"{int(truncated)} truncated parent lists" in lineage
+    assert f"{int(missing)} uncaptured parent edges" in lineage
+    parsed = Tags()
+    parsed.feed(lineage)
+    details = [
+        attrs
+        for tag, attrs in parsed.tags
+        if tag == "details" and "wb-lineage-details" in (attrs.get("class") or "")
+    ]
+    assert len(details) == 1 and "open" not in details[0]
