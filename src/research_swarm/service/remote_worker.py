@@ -480,6 +480,8 @@ async def propose_locally(
     provider["extra_args"] = ()
     provider["base_url"] = settings.provider_base_urls.get(str(provider["provider"]))
     generate = settings.provider_factory(**provider)
+    # Local usage matches the service's charge, which prices this arm's tokens itself.
+    options.price_provider(arm, generate)
     operator = options.build_llm_arm(arm, generate, Path(spec.task_dir))
     try:
         if context.get("program"):

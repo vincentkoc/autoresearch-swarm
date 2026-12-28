@@ -452,7 +452,9 @@ The effective settings appear in the arm label, for example
 the provider, model, reasoning, priority, requests and tokens from the current
 process. When a model sets its own prices, its tokens are charged at those rates
 rather than the campaign-wide `price_per_million_*` rates. That cost counts toward
-`max_cost`.
+`max_cost`. On remote runners the enrolled worker sends the model's reasoning and
+priority fields with its own key and reports only token counts; the service prices
+those tokens at the arm's model rates, so a worker never sets the charged cost.
 
 `CodeDiff` (`llm-code-diff`) and `CodeCrossover` (`llm-code-crossover`) read one file
 (`path`) or multiple files (`paths`) directly from `repo_dir` (defaulting to `task_dir`)

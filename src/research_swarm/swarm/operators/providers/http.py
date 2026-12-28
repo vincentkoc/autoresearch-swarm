@@ -6,6 +6,7 @@ import json
 import math
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -79,6 +80,10 @@ def _is_seed_unsupported(exc: httpx.HTTPStatusError, seed_param: str) -> bool:
 
 
 _SETTINGS_REJECTION_STATUS_CODES = frozenset({400, 403, 404, 422})
+# Words a provider uses when it refuses an effort or tier: OpenAI reasoning_effort and
+# service_tier, OpenRouter reasoning.effort, Anthropic effort and speed, Ollama think.
+_REASONING_TERMS = ("reasoning", "effort", "think")
+_PRIORITY_TERMS = ("tier", "priority", "speed")
 
 
 def _settings_rejection(
@@ -89,7 +94,10 @@ def _settings_rejection(
     settings: RequestSettings,
     secret: str | None,
 ) -> ProviderError | None:
-    """Report a client error on a request carrying reasoning/priority as a proposer error."""
+    """Report a client error that names the request's reasoning or priority as a proposer error.
+
+    Other client errors keep their original HTTP error, even on requests carrying settings.
+    """
     status = exc.response.status_code
     if not settings.active or status not in _SETTINGS_REJECTION_STATUS_CODES:
         return None
@@ -97,9 +105,21 @@ def _settings_rejection(
         detail = exc.response.text.strip()
     except Exception:
         detail = ""
-    detail = _redact_secret(detail, secret)[:512] or exc.response.reason_phrase
+    lowered = detail.lower()
+    blamed = replace(
+        settings,
+        reasoning=(
+            settings.reasoning if any(term in lowered for term in _REASONING_TERMS) else None
+        ),
+        priority=(
+            settings.priority if any(term in lowered for term in _PRIORITY_TERMS) else "default"
+        ),
+    )
+    if not blamed.active:
+        return None
+    detail = _redact_secret(detail, secret)[:512]
     return ProviderError(
-        f"{label} rejected model {model!r} with {settings.describe()} (HTTP {status}): {detail}"
+        f"{label} rejected model {model!r} with {blamed.describe()} (HTTP {status}): {detail}"
     )
 
 

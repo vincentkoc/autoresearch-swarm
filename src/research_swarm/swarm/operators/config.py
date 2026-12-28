@@ -581,6 +581,14 @@ def search_options(spec: CampaignSpec) -> SearchOptions:
     return _options(spec)
 
 
+def arm_token_prices(spec: CampaignSpec, arm_name: str) -> tuple[float, float] | None:
+    """The model-entry token rates for one portfolio arm; None means campaign rates."""
+    for arm in search_options(spec).llm_arms():
+        if arm.name == arm_name:
+            return arm.entry.token_prices() if arm.entry is not None else None
+    return None
+
+
 def from_spec(spec: CampaignSpec) -> SearchPortfolio:
     return _options(spec).build(spec)
 

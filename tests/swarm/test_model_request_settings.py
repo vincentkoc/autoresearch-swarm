@@ -285,11 +285,42 @@ async def test_unavailable_tier_is_a_provider_error_with_provider_message() -> N
         assert "priority=fast" in message and "HTTP 400" in message
         assert bodies[-1]["service_tier"] == "priority"
 
+        # Only the setting the provider names is blamed.
+        both = build_provider(
+            "openai",
+            model="gpt-5.5",
+            base_url=f"{base_url}/v1",
+            reasoning="high",
+            priority="fast",
+            max_retries=0,
+        )
+        with pytest.raises(ProviderError) as both_info:
+            await both("p", SCHEMA, 1)
+        assert "priority=fast" in str(both_info.value)
+        assert "reasoning" not in str(both_info.value).split("(HTTP")[0]
+    finally:
+        server.shutdown()
+
+    reply = {"error": {"message": "output_config.effort xhigh is not supported"}}
+    server, base_url = _start_server(_recording_handler(400, reply, bodies))
+    try:
         anth = build_provider(
             "anthropic", model="claude", base_url=base_url, reasoning="xhigh", max_retries=0
         )
         with pytest.raises(ProviderError, match="reasoning=xhigh"):
             await anth("p", SCHEMA, 1)
+    finally:
+        server.shutdown()
+
+    # A client error unrelated to reasoning or priority keeps its HTTP error.
+    reply = {"error": {"message": "max_tokens is too large for this model"}}
+    server, base_url = _start_server(_recording_handler(400, reply, bodies))
+    try:
+        unrelated = build_provider(
+            "openai", model="gpt-5.5", base_url=f"{base_url}/v1", reasoning="high", max_retries=0
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            await unrelated("p", SCHEMA, 1)
 
         # Without reasoning/priority settings the original HTTP error contract is unchanged.
         plain = build_provider("openai", model="gpt-5.5", base_url=f"{base_url}/v1", max_retries=0)
