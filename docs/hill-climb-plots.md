@@ -6,7 +6,7 @@ The renderer is read-only, has no extra dependency, and writes standalone SVG
 
 ## CLI
 
-To plot the [quickstart campaign](../README.md#five-minute-cpu-quickstart), read
+To plot the [program campaign](run-a-campaign.md#run-the-supplied-campaign), read
 its SQLite database. The CLI takes the metric, unit, direction and comparison
 digest from the campaign snapshot.
 
