@@ -129,7 +129,7 @@ def test_service_root_shell_csp_security_and_no_leaks(tmp_path: Path) -> None:
 
         # Admin project switcher and project-scoped API paths exist in the shell.
         workspace = html.split("id=workspace-drawer", 1)[1].split("</dialog>", 1)[0]
-        for ctrl in ("id=project-list", "id=campaign-list", "id=workspace-filter"):
+        for ctrl in ("id=project-picker", "id=campaign-list", "id=workspace-filter"):
             assert ctrl in workspace
         assert "v1/projects" in _SERVICE_SCRIPT
         assert "v1/projects/" in _SERVICE_SCRIPT

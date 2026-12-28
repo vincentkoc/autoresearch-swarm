@@ -22,10 +22,12 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       {project_id:'alpha'}, {project_id:'beta'},
     ]});
     // List and detail share the service's public campaign view.
+    const now = Date.now() / 1000;
     const campaigns = [{campaign_id:'new-replay',runtime_state:'completed',
-      desired_state:'completed',summary:{trials:2,confirmed_score:0.867901}},
+      desired_state:'completed',summary:{trials:2,confirmed_score:0.867901},
+      updated_at:now - (27 * 3600 + 120)},
       {campaign_id:'old-baseline',runtime_state:'failed',desired_state:'failed',
-        request:{max_trials:12}}];
+        request:{max_trials:12},updated_at:now - 300}];
     if (/\/campaigns$/.test(u.pathname)) return send({items:campaigns,next_cursor:null});
     const detail = campaigns.find(c => u.pathname.endsWith('/campaigns/' + c.campaign_id));
     if (detail) return send(detail);
@@ -120,15 +122,27 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
         return {inView:d.left>=-1 && d.right<=innerWidth+1 && d.top>=-1 && d.bottom<=innerHeight+1,
           rows:rows.map(r => r.textContent), current:rows[0].getAttribute('aria-current'),
           states:rows.map(r => r.querySelector('.wb-state-sq').dataset.state),
-          pills:[...document.querySelectorAll('#project-list [data-project-id]')].map(b => b.textContent),
+          projects:[...document.querySelectorAll('#project-picker option')].map(o => o.value),
+          picked:document.querySelector('#project-picker').value,
           hittable:rows[0]===hit || rows[0].contains(hit)};
       })()`);
       assert.ok(ws.inView && ws.hittable, 'Workspace drawer fits and is hittable at '+width);
-      assert.deepEqual(ws.pills,['alpha','beta']);
+      assert.deepEqual(ws.projects,['alpha','beta']);
+      assert.equal(ws.picked,'alpha');
       assert.deepEqual(ws.states,['completed','failed']);
       assert.equal(ws.current,'true');
       assert.ok(ws.rows[0].includes('2 trials') && ws.rows[0].includes('best 0.8679'), ws.rows[0]);
       assert.ok(ws.rows[1].includes('max 12 trials'), ws.rows[1]);
+      assert.ok(ws.rows[0].includes('updated 1d 3h ago'), ws.rows[0]);
+      assert.ok(ws.rows[1].includes('updated 5m ago'), ws.rows[1]);
+      // Search matches other projects as well as campaigns.
+      await cdp.evaluate(`{ const f=document.querySelector('#workspace-filter');
+        f.value='bet'; f.dispatchEvent(new Event('input')); }`);
+      assert.deepEqual(await cdp.evaluate(
+        "[...document.querySelectorAll('#project-matches [data-project-id]')].map(b => b.dataset.projectId)"),
+        ['beta']);
+      await cdp.evaluate(`{ const f=document.querySelector('#workspace-filter');
+        f.value=''; f.dispatchEvent(new Event('input')); }`);
       if (width === 1440) {
         const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
         writeFileSync('artifacts/report-view/service-workspace-desktop.png',Buffer.from(shot.data,'base64'));
@@ -294,7 +308,8 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     assert.equal(await cdp.evaluate("document.querySelector('#workspace-drawer').open"),false);
     await holdAttempt();
     await cdp.evaluate(`document.querySelector('#workspace-open').click();
-      document.querySelector('[data-project-id="beta"]').click();`);
+      { const p=document.querySelector('#project-picker');
+        p.value='beta'; p.dispatchEvent(new Event('change')); }`);
     await releaseAndCheck();
     await waitUntil(() => cdp.evaluate("document.querySelector('#status').textContent.includes('2 trials')"),'Changed project');
     assert.equal(await cdp.evaluate("document.querySelector('#workspace-proj').textContent"),'beta / ');

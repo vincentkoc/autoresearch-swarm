@@ -682,7 +682,8 @@ const workspaceProjLabel = document.querySelector('#workspace-proj');
 const workspaceCampLabel = document.querySelector('#workspace-camp');
 const headerStateSq = document.querySelector('#header-state-sq');
 const headerTrials = document.querySelector('#header-trials');
-const projectList = document.querySelector('#project-list');
+const projectPicker = document.querySelector('#project-picker');
+const projectMatches = document.querySelector('#project-matches');
 const projectSectionLabel = document.querySelector('#project-section-label');
 const campaignList = document.querySelector('#campaign-list');
 const campaignCount = document.querySelector('#campaign-count');
@@ -837,35 +838,57 @@ function syncWorkspaceTrigger() {
       : (projectId ? 'Project token · ' + projectId : '');
   }
 }
+function relativeAge(ts) {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return '';
+  const secs = Math.max(0, Date.now() / 1000 - ts);
+  if (secs < 60) return 'just now';
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor(secs % 86400 / 3600);
+  const m = Math.floor(secs % 3600 / 60);
+  if (d) return d + 'd' + (h && d < 7 ? ' ' + h + 'h' : '') + ' ago';
+  if (h) return h + 'h' + (m ? ' ' + m + 'm' : '') + ' ago';
+  return m + 'm ago';
+}
+function switchProject(id) {
+  if (!token || !adminMode || !id || id === projectId) return;
+  loadProject(id, false).catch(error => { status.textContent = error.message; });
+}
+if (projectPicker) {
+  projectPicker.addEventListener('change', () => switchProject(projectPicker.value));
+}
 function renderWorkspaceLists() {
-  if (projectList) {
-    projectList.replaceChildren();
-    if (projectSectionLabel) {
-      projectSectionLabel.textContent = adminMode ? 'Projects' : 'Project';
+  const needle = (workspaceFilter ? workspaceFilter.value : '').trim().toLowerCase();
+  const projects = adminMode ? projectsList : (projectId ? [{project_id: projectId}] : []);
+  if (projectPicker) {
+    projectPicker.replaceChildren();
+    for (const proj of projects) {
+      projectPicker.add(new Option(proj.project_id, proj.project_id, false,
+        proj.project_id === projectId));
     }
-    const items = adminMode
-      ? projectsList
-      : (projectId ? [{project_id: projectId}] : []);
-    for (const proj of items) {
+    projectPicker.disabled = !adminMode || projects.length < 2;
+    if (projectSectionLabel) {
+      projectSectionLabel.textContent = adminMode ? 'Project · ' + projects.length : 'Project';
+    }
+  }
+  if (projectMatches) {
+    projectMatches.replaceChildren();
+    const hits = adminMode && needle
+      ? projects.filter(p => p.project_id !== projectId &&
+          p.project_id.toLowerCase().includes(needle))
+      : [];
+    for (const proj of hits) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'wb-proj-pill';
       btn.dataset.projectId = proj.project_id;
-      btn.textContent = proj.project_id;
-      if (proj.project_id === projectId) btn.setAttribute('aria-current', 'true');
-      btn.disabled = !adminMode;
-      btn.addEventListener('click', () => {
-        if (!token || !adminMode || proj.project_id === projectId) return;
-        loadProject(proj.project_id, false).catch(error => {
-          status.textContent = error.message;
-        });
-      });
-      projectList.append(btn);
+      btn.textContent = 'Open project ' + proj.project_id;
+      btn.addEventListener('click', () => switchProject(proj.project_id));
+      projectMatches.append(btn);
     }
+    projectMatches.hidden = !hits.length;
   }
   if (campaignList) {
     campaignList.replaceChildren();
-    const needle = (workspaceFilter ? workspaceFilter.value : '').trim().toLowerCase();
     let shown = 0;
     for (const cid of campaignOrder) {
       const meta = campaignsById.get(cid);
@@ -920,6 +943,14 @@ function renderWorkspaceLists() {
         sSpan.textContent = 'best ' + scoreText;
         sub.append(sSpan);
       }
+      const age = relativeAge(meta.updated_at);
+      if (age) {
+        const aSpan = document.createElement('span');
+        aSpan.className = 'wb-camp-age';
+        aSpan.textContent = 'updated ' + age;
+        aSpan.title = new Date(meta.updated_at * 1000).toLocaleString();
+        sub.append(aSpan);
+      }
       btn.append(sq, name, sub);
       btn.addEventListener('click', () => {
         if (cid === activeCampaignId) { closeWorkspace(); return; }
@@ -946,6 +977,8 @@ function renderWorkspaceLists() {
   }
 }
 if (workspaceFilter) workspaceFilter.addEventListener('input', renderWorkspaceLists);
+// Keep relative "updated" labels current while the sidebar is open.
+setInterval(() => { if (workspaceDrawer && workspaceDrawer.open) renderWorkspaceLists(); }, 60000);
 
 function selectCampaign(cid) {
   activeCampaignId = cid || '';
@@ -1710,11 +1743,12 @@ def service_html() -> str:
         "<h2 id=workspace-title>Workspaces</h2></div>"
         "<button type=button id=workspace-close class=op-button data-tone=quiet>Close</button>"
         "</div><div class=wb-drawer-body>"
-        "<input id=workspace-filter class=op-input type=search placeholder='Filter campaigns…' "
-        "aria-label='Filter campaigns'>"
         "<section class=wb-settings-group>"
-        "<span id=project-section-label class=wb-settings-label>Projects</span>"
-        "<div id=project-list class=wb-proj-pills></div></section>"
+        "<label class=wb-settings-label for=project-picker id=project-section-label>Project</label>"
+        "<select id=project-picker class=op-input aria-label=Project></select></section>"
+        "<input id=workspace-filter class=op-input type=search "
+        "placeholder='Search projects and campaigns…' aria-label='Search projects and campaigns'>"
+        "<div id=project-matches class=wb-proj-pills hidden></div>"
         "<section class=wb-settings-group>"
         "<div class=wb-code-head><span class=wb-settings-label>Campaigns</span>"
         "<span id=campaign-count class=wb-panel-sub>0</span></div>"
