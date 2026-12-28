@@ -79,20 +79,21 @@ def test_campaign_shell_csp_controls_and_xss_invariants() -> None:
     assert "/snapshot" in _SCRIPT and "/trials" in _SCRIPT
     assert "Read-only capture" in _SCRIPT
 
-    # One header row: Submit beside a single overflow menu holding every secondary action.
+    # One compact header row: the sliders button opens a Settings drawer with every utility.
     header = html.split("id=shell-bar hidden>", 1)[1].split("</header>", 1)[0]
     actions = header.split("<div class=wb-header-actions>", 1)[1]
-    assert actions.startswith(
-        "<button type=button id=submit-open class=op-button hidden>Submit</button>"
-        "<details class=wb-more open>"
-    )
-    menu = actions.split("<div class=wb-more-menu>", 1)[1].split("</div></details>", 1)[0]
+    assert actions.startswith("<button type=button id=settings-open class=wb-icon-btn ")
+    assert "<details class=wb-more" not in html
+    for moved in ("id=submit-open", "id=refresh", "id=audit-open", "id=disconnect"):
+        assert moved not in header
+    menu = html.split("id=settings-drawer", 1)[1].split("</dialog>", 1)[0]
     order = [
         menu.index(hook)
         for hook in (
+            overprint.THEME_CONTROL,
             "id=auto-refresh",
             "id=refresh",
-            overprint.THEME_CONTROL,
+            "id=submit-open",
             "id=audit-open",
             "id=disconnect",
         )

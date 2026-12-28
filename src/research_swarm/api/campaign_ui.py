@@ -7,8 +7,57 @@ from research_swarm.api import service_review
 from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.view import _SCRIPT as REPORT_SCRIPT
 
+_SLIDERS_ICON = (
+    "<svg viewBox='0 0 16 16' width='16' height='16' aria-hidden='true' focusable='false'>"
+    "<path d='M2 4H14M2 8H14M2 12H14' stroke='currentColor' stroke-width='1.35' "
+    "stroke-linecap='square'/>"
+    "<rect x='4.2' y='2.4' width='2.6' height='3.2' fill='var(--paper)' "
+    "stroke='currentColor' stroke-width='1.35'/>"
+    "<rect x='9.4' y='6.4' width='2.6' height='3.2' fill='var(--paper)' "
+    "stroke='currentColor' stroke-width='1.35'/>"
+    "<rect x='5.8' y='10.4' width='2.6' height='3.2' fill='var(--paper)' "
+    "stroke='currentColor' stroke-width='1.35'/>"
+    "</svg>"
+)
+
+_SIDEBAR_ICON = (
+    "<svg viewBox='0 0 16 16' width='14' height='14' aria-hidden='true' focusable='false'>"
+    "<rect x='2' y='2.5' width='12' height='11' fill='none' stroke='currentColor' "
+    "stroke-width='1.35'/>"
+    "<path d='M6 2.5V13.5' stroke='currentColor' stroke-width='1.35'/>"
+    "</svg>"
+)
+
+_COPY_HELPER_JS = r"""
+async function shellCopyText(text) {
+  const value = String(text ?? '');
+  if (!value) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+"""
+
 _SCRIPT = (
     overprint.SCRIPT
+    + _COPY_HELPER_JS
     + """
 const POLL_MS = 3000;
 const loginWrap = document.querySelector('#login-wrap');
@@ -18,6 +67,7 @@ const mobileDock = document.querySelector('#shell-dock');
 const titleEl = document.querySelector('#active-title');
 const picker = document.querySelector('#campaign');
 const cohorts = document.querySelector('#cohort');
+const cohortWrap = document.querySelector('#cohort-wrap');
 const autoWrap = document.querySelector('#auto-wrap');
 const autoRefresh = document.querySelector('#auto-refresh');
 const submitOpen = document.querySelector('#submit-open');
@@ -30,6 +80,9 @@ const candDiff = document.querySelector('#cand-diff');
 const candSubmit = document.querySelector('#cand-submit');
 const submitStatus = document.querySelector('#submit-status');
 const auditBtn = document.querySelector('#audit-open');
+const settingsOpen = document.querySelector('#settings-open');
+const settingsDrawer = document.querySelector('#settings-drawer');
+const settingsClose = document.querySelector('#settings-close');
 const shellTabs = [...document.querySelectorAll('[data-shell-tab]')];
 const dockTabs = [...document.querySelectorAll('[data-shell-dock]')];
 let frame = document.querySelector('iframe');
@@ -47,8 +100,38 @@ let activeTab = 'overview';
 let focusCandidate = null;
 const base = new URL('./', location.href);
 
+function openDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.showModal === 'function') {
+    if (!dlg.open) dlg.showModal();
+  } else {
+    dlg.setAttribute('open', '');
+  }
+}
+function closeDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+  else dlg.removeAttribute('open');
+}
+function closeSettings() { closeDialog(settingsDrawer); }
+if (settingsOpen) settingsOpen.addEventListener('click', () => openDialog(settingsDrawer));
+if (settingsClose) settingsClose.addEventListener('click', closeSettings);
+if (settingsDrawer) {
+  settingsDrawer.addEventListener('click', event => {
+    if (event.target === settingsDrawer) closeSettings();
+  });
+}
 
 window.addEventListener('message', async event => {
+  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-copy' &&
+      Number.isInteger(event.data.id) && typeof event.data.text === 'string') {
+    const owner = frame;
+    const ok = await shellCopyText(event.data.text);
+    if (frame === owner && owner.contentWindow) {
+      owner.contentWindow.postMessage({type: 'swarm-copy-result', id: event.data.id, ok}, '*');
+    }
+    return;
+  }
   if (frame && event.source === frame.contentWindow && token && picker.value &&
       event.data?.type === 'swarm-focus' && typeof event.data.id === 'string' &&
       event.data.id.length <= 200) {
@@ -142,24 +225,14 @@ window.addEventListener('message', event => {
 });
 if (auditBtn) {
   auditBtn.addEventListener('click', () => {
+    closeSettings();
     if (frame && frame.contentWindow) {
       frame.contentWindow.postMessage({type: 'swarm-audit'}, '*');
     }
   });
 }
-function openSubmit() {
-  if (!submitDialog) return;
-  if (typeof submitDialog.showModal === 'function') {
-    if (!submitDialog.open) submitDialog.showModal();
-  } else {
-    submitDialog.setAttribute('open', '');
-  }
-}
-function closeSubmit() {
-  if (!submitDialog) return;
-  if (typeof submitDialog.close === 'function' && submitDialog.open) submitDialog.close();
-  else submitDialog.removeAttribute('open');
-}
+function openSubmit() { closeSettings(); openDialog(submitDialog); }
+function closeSubmit() { closeDialog(submitDialog); }
 if (submitOpen) submitOpen.addEventListener('click', openSubmit);
 if (submitClose) submitClose.addEventListener('click', closeSubmit);
 if (submitDialog) {
@@ -206,7 +279,20 @@ async function postJson(path, body) {
   }
   return data;
 }
-function clearView() { frame.removeAttribute('srcdoc'); frame.hidden = true; }
+// Status lives in Settings; mirror it in the main area while no report is visible.
+const frameNote = document.querySelector('#frame-note');
+function syncFrameNote() {
+  frameNote.textContent = status.textContent;
+  frameNote.hidden = !frame.hidden || headerBar.hidden;
+}
+new MutationObserver(syncFrameNote).observe(status, {
+  childList: true, characterData: true, subtree: true,
+});
+function clearView() {
+  frame.removeAttribute('srcdoc');
+  frame.hidden = true;
+  syncFrameNote();
+}
 function syncCohorts(snapshot) {
   const previous = cohorts.value;
   cohorts.replaceChildren();
@@ -219,7 +305,9 @@ function syncCohorts(snapshot) {
   if (previous && [...cohorts.options].some(opt => opt.value === previous)) {
     cohorts.value = previous;
   }
-  cohorts.hidden = cohorts.options.length < 2;
+  const hide = cohorts.options.length < 2;
+  cohorts.hidden = hide;
+  if (cohortWrap) cohortWrap.hidden = hide;
 }
 async function showCampaign() {
   const current = ++generation;
@@ -227,6 +315,7 @@ async function showCampaign() {
   clearView();
   cohorts.replaceChildren();
   cohorts.hidden = true;
+  if (cohortWrap) cohortWrap.hidden = true;
   focusCandidate = null;
   lastRevision = null;
   lastTrialCount = null;
@@ -264,6 +353,7 @@ async function showView(current = ++generation) {
     nextFrame.hidden = false;
     frame.replaceWith(nextFrame);
     frame = nextFrame;
+    syncFrameNote();
     await loaded;
     document.dispatchEvent(new Event('swarm-frame-ready'));
     setActiveTab(activeTab, true);
@@ -312,6 +402,7 @@ login.addEventListener('submit', async event => {
   picker.replaceChildren();
   picker.hidden = true;
   cohorts.hidden = true;
+  if (cohortWrap) cohortWrap.hidden = true;
   submitStatus.textContent = '';
   loginStatus.textContent = 'Connecting…';
   status.textContent = 'Loading campaigns…';
@@ -404,8 +495,11 @@ picker.addEventListener('change', () => {
   submitStatus.textContent = '';
   showCampaign();
 });
-cohorts.addEventListener('change', () => showView());
-document.querySelector('#refresh').addEventListener('click', showCampaign);
+cohorts.addEventListener('change', () => { closeSettings(); showView(); });
+document.querySelector('#refresh').addEventListener('click', () => {
+  closeSettings();
+  showCampaign();
+});
 autoRefresh.addEventListener('change', () => {
   if (autoRefresh.checked) {
     startPolling();
@@ -427,6 +521,7 @@ document.querySelector('#disconnect').addEventListener('click', () => {
   ++generation;
   stopPolling();
   closeSubmit();
+  closeSettings();
   token = '';
   lastRevision = null;
   lastTrialCount = null;
@@ -442,6 +537,7 @@ document.querySelector('#disconnect').addEventListener('click', () => {
   picker.replaceChildren();
   cohorts.replaceChildren();
   picker.hidden = cohorts.hidden = true;
+  if (cohortWrap) cohortWrap.hidden = true;
   headerBar.hidden = true;
   mobileDock.hidden = true;
   loginWrap.hidden = false;
@@ -458,19 +554,18 @@ def campaign_shell() -> str:
     report_digest = base64.b64encode(hashlib.sha256(REPORT_SCRIPT.encode()).digest()).decode()
     shell_css = (
         overprint.STYLE + overprint.WORKBENCH_STYLE + "html,body{height:100%;overflow:hidden}"
-        "#status,#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
+        "#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
         "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
-        ".wb-brand select{width:auto;max-width:220px}"
-        "#auto-wrap{display:inline-flex;align-items:center;gap:6px;cursor:pointer;"
-        "font:12px var(--op-mono);white-space:nowrap;color:var(--op-muted)}"
+        ".wb-brand select{width:auto;max-width:240px}"
+        "#auto-wrap{display:inline-flex;align-items:center;gap:8px;cursor:pointer;"
+        "font:12px var(--op-mono);color:var(--op-ink)}"
         "#auto-wrap input{width:14px;height:14px;margin:0;accent-color:var(--op-ink)}"
         "#submit-form{display:grid;gap:12px}"
         "#submit-form textarea{font-family:var(--op-mono);resize:vertical}"
         "@media(max-width:760px){"
         # The shell dock sits in the page flow so it never covers the report frame.
         ".op #shell-dock{position:static;flex:none}"
-        "#status{display:none}"
-        ".wb-brand select{max-width:132px}"
+        ".wb-brand select{max-width:180px}"
         "}"
     )
     return (
@@ -497,8 +592,6 @@ def campaign_shell() -> str:
         "<h1 id=active-title>Campaigns</h1>"
         "<select id=campaign class=op-input aria-label=Campaign hidden></select>"
         "<button type=button id=more-campaigns class=op-button hidden>More campaigns</button>"
-        "<select id=cohort class=op-input aria-label='Comparison cohort' hidden></select>"
-        "<span id=status>Connect to your workspace.</span>"
         "</div>"
         "<div class='op-tablist wb-nav-tabs' role=tablist aria-label='Workbench views'>"
         "<button type=button class=op-tab role=tab data-shell-tab=overview "
@@ -511,26 +604,47 @@ def campaign_shell() -> str:
         "aria-selected=false tabindex=-1>Brain</button>"
         "</div>"
         "<div class=wb-header-actions>"
-        # Submit is an ordinary action here: the one primary button belongs to the report.
-        "<button type=button id=submit-open class=op-button hidden>Submit</button>"
-        + overprint.more_menu(
-            "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox> "
-            "Auto-refresh (3s)</label>"
-            "<button type=button id=refresh class=op-button data-tone=quiet>Refresh</button>"
-            + overprint.THEME_CONTROL
-            + "<button type=button id=audit-open class=op-button data-tone=quiet>Audit</button>"
-            "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
-            "Disconnect</button>"
-        )
-        + "</div></header>"
+        f"<button type=button id=settings-open class=wb-icon-btn aria-label='Settings' "
+        f"title='Settings'>{_SLIDERS_ICON}</button>"
+        "</div></header>"
         "<iframe class=wb-shell-frame title='Campaign view' "
         "sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' hidden></iframe>"
+        "<p id=frame-note class=wb-frame-note aria-hidden=true hidden></p>"
         "<nav class='op-dock wb-dock' id=shell-dock aria-label='Views' hidden>"
         "<button type=button data-shell-dock=overview aria-current=page>Overview</button>"
         "<button type=button data-shell-dock=trials>Trials</button>"
         "<button type=button data-shell-dock=lineage>Lineage</button>"
         "<button type=button data-shell-dock=brain>Brain</button>"
         "</nav>"
+        "<dialog class='op-dialog op-drawer wb-drawer wb-drawer-right' id=settings-drawer "
+        "aria-labelledby=settings-title>"
+        "<div class=wb-drawer-head><div class=wb-drawer-heading>"
+        "<h2 id=settings-title>Settings</h2></div>"
+        "<button type=button id=settings-close class=op-button data-tone=quiet>Close</button>"
+        "</div><div class=wb-drawer-body>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Appearance</span>"
+        + overprint.THEME_CONTROL
+        + "</section>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Live updates</span>"
+        "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox> "
+        "Auto-refresh (3s)</label>"
+        "<div class=wb-settings-actions>"
+        "<button type=button id=refresh class=op-button>Refresh now</button>"
+        "</div>"
+        "<span id=status class=wb-settings-drawer-status role=status>"
+        "Connect to your workspace.</span></section>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Campaign tools</span>"
+        "<label id=cohort-wrap class=op-field hidden>Comparison cohort"
+        "<select id=cohort class=op-input aria-label='Comparison cohort' hidden></select></label>"
+        "<div class=wb-settings-actions>"
+        "<button type=button id=submit-open class=op-button hidden>Submit candidate</button>"
+        "<button type=button id=audit-open class=op-button>Audit &amp; provenance</button>"
+        "</div></section>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Session</span>"
+        "<div class=wb-settings-actions>"
+        "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
+        "Disconnect</button></div></section>"
+        "</div></dialog>"
         "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog>"
         "<div class=wb-drawer-head><div class=wb-drawer-heading><h2>Submit candidate</h2></div>"
         "<button type=button id=submit-close class=op-button data-tone=quiet>Close</button></div>"
@@ -551,6 +665,7 @@ def campaign_shell() -> str:
 
 _SERVICE_SCRIPT = (
     overprint.SCRIPT
+    + _COPY_HELPER_JS
     + """
 const POLL_MS = 3000;
 const loginWrap = document.querySelector('#login-wrap');
@@ -559,18 +674,31 @@ const projectInput = document.querySelector('#project');
 const tokenInput = document.querySelector('#token');
 const headerBar = document.querySelector('#shell-bar');
 const mobileDock = document.querySelector('#shell-dock');
-const projectBadge = document.querySelector('#project-badge');
-const projectSelect = document.querySelector('#project-select');
-const titleEl = document.querySelector('#active-title');
-const picker = document.querySelector('#campaign');
+const workspaceOpen = document.querySelector('#workspace-open');
+const workspaceDrawer = document.querySelector('#workspace-drawer');
+const workspaceClose = document.querySelector('#workspace-close');
+const workspaceFilter = document.querySelector('#workspace-filter');
+const workspaceProjLabel = document.querySelector('#workspace-proj');
+const workspaceCampLabel = document.querySelector('#workspace-camp');
+const headerStateSq = document.querySelector('#header-state-sq');
+const headerTrials = document.querySelector('#header-trials');
+const projectList = document.querySelector('#project-list');
+const projectSectionLabel = document.querySelector('#project-section-label');
+const campaignList = document.querySelector('#campaign-list');
+const campaignCount = document.querySelector('#campaign-count');
 const moreCampaignsBtn = document.querySelector('#more-campaigns');
 const cohorts = document.querySelector('#cohort');
+const cohortWrap = document.querySelector('#cohort-wrap');
 const runtimePill = document.querySelector('#runtime-state');
 const controlsWrap = document.querySelector('#campaign-controls');
 const startBtn = document.querySelector('#ctrl-start');
 const pauseBtn = document.querySelector('#ctrl-pause');
 const resumeBtn = document.querySelector('#ctrl-resume');
 const cancelBtn = document.querySelector('#ctrl-cancel');
+const settingsOpen = document.querySelector('#settings-open');
+const settingsDrawer = document.querySelector('#settings-drawer');
+const settingsClose = document.querySelector('#settings-close');
+const sessionScope = document.querySelector('#session-scope');
 const autoWrap = document.querySelector('#auto-wrap');
 const autoRefresh = document.querySelector('#auto-refresh');
 const submitOpen = document.querySelector('#submit-open');
@@ -590,8 +718,11 @@ let frame = document.querySelector('iframe');
 const status = document.querySelector('#status');
 const loginStatus = document.querySelector('#login-status');
 let projectId = '';
+let activeCampaignId = '';
 let token = '';
 let adminMode = false;
+let projectsList = [];
+let campaignOrder = [];
 let campaignCursor = null;
 let generation = 0;
 let pollTimer = null;
@@ -608,6 +739,7 @@ let lastUpdated = '';
 let activeTab = 'overview';
 let focusCandidate = null;
 const campaignsById = new Map();
+const liveTrialsById = new Map();
 const base = new URL('./', location.href);
 
 function projectBase() {
@@ -616,9 +748,225 @@ function projectBase() {
 function campaignBase(campaignId) {
   return projectBase() + '/campaigns/' + encodeURIComponent(campaignId);
 }
+function openDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.showModal === 'function') {
+    if (!dlg.open) dlg.showModal();
+  } else {
+    dlg.setAttribute('open', '');
+  }
+}
+function closeDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+  else dlg.removeAttribute('open');
+}
+function closeWorkspace() { closeDialog(workspaceDrawer); }
+function closeSettings() { closeDialog(settingsDrawer); }
+if (workspaceOpen) {
+  workspaceOpen.addEventListener('click', () => {
+    closeSettings();
+    renderWorkspaceLists();
+    openDialog(workspaceDrawer);
+  });
+}
+if (workspaceClose) workspaceClose.addEventListener('click', closeWorkspace);
+if (workspaceDrawer) {
+  workspaceDrawer.addEventListener('click', event => {
+    if (event.target === workspaceDrawer) closeWorkspace();
+  });
+}
+if (settingsOpen) {
+  settingsOpen.addEventListener('click', () => {
+    closeWorkspace();
+    openDialog(settingsDrawer);
+  });
+}
+if (settingsClose) settingsClose.addEventListener('click', closeSettings);
+if (settingsDrawer) {
+  settingsDrawer.addEventListener('click', event => {
+    if (event.target === settingsDrawer) closeSettings();
+  });
+}
+
+function fmtScore(val) {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '';
+  if (Math.abs(val) >= 1e-4 && Math.abs(val) < 1e6) {
+    const s = val.toFixed(4);
+    return s.replace(/0+$/, '').replace(/[.]$/, '');
+  }
+  return val.toPrecision(4);
+}
+function campaignStateOf(meta) {
+  if (!meta) return 'idle';
+  return (typeof meta.runtime_state === 'string' && meta.runtime_state)
+    || (typeof meta.desired_state === 'string' && meta.desired_state)
+    || 'idle';
+}
+function trialCountOf(cid, meta) {
+  if (liveTrialsById.has(cid)) return liveTrialsById.get(cid);
+  if (meta && meta.summary && typeof meta.summary.trials === 'number') return meta.summary.trials;
+  return null;
+}
+function syncWorkspaceTrigger() {
+  const meta = activeCampaignId ? campaignsById.get(activeCampaignId) || null : null;
+  const st = campaignStateOf(meta);
+  if (headerStateSq) {
+    headerStateSq.dataset.state = st;
+    headerStateSq.title = st;
+  }
+  if (workspaceProjLabel) {
+    workspaceProjLabel.textContent = projectId ? projectId + ' / ' : '';
+  }
+  if (workspaceCampLabel) {
+    workspaceCampLabel.textContent = activeCampaignId || 'No campaigns';
+  }
+  const trials = lastTrialCount ?? trialCountOf(activeCampaignId, meta);
+  if (headerTrials) {
+    if (typeof trials === 'number') {
+      headerTrials.textContent = trials + 't';
+      headerTrials.title = trials + (trials === 1 ? ' trial' : ' trials');
+      headerTrials.hidden = false;
+    } else {
+      headerTrials.hidden = true;
+    }
+  }
+  if (sessionScope) {
+    sessionScope.textContent = adminMode
+      ? 'Admin token · ' + projectsList.length + ' projects'
+      : (projectId ? 'Project token · ' + projectId : '');
+  }
+}
+function renderWorkspaceLists() {
+  if (projectList) {
+    projectList.replaceChildren();
+    if (projectSectionLabel) {
+      projectSectionLabel.textContent = adminMode ? 'Projects' : 'Project';
+    }
+    const items = adminMode
+      ? projectsList
+      : (projectId ? [{project_id: projectId}] : []);
+    for (const proj of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wb-proj-pill';
+      btn.dataset.projectId = proj.project_id;
+      btn.textContent = proj.project_id;
+      if (proj.project_id === projectId) btn.setAttribute('aria-current', 'true');
+      btn.disabled = !adminMode;
+      btn.addEventListener('click', () => {
+        if (!token || !adminMode || proj.project_id === projectId) return;
+        loadProject(proj.project_id, false).catch(error => {
+          status.textContent = error.message;
+        });
+      });
+      projectList.append(btn);
+    }
+  }
+  if (campaignList) {
+    campaignList.replaceChildren();
+    const needle = (workspaceFilter ? workspaceFilter.value : '').trim().toLowerCase();
+    let shown = 0;
+    for (const cid of campaignOrder) {
+      const meta = campaignsById.get(cid);
+      if (!meta) continue;
+      const st = campaignStateOf(meta);
+      if (needle && !cid.toLowerCase().includes(needle) && !st.toLowerCase().includes(needle)) {
+        continue;
+      }
+      shown++;
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wb-camp-item';
+      btn.dataset.campaignId = cid;
+      if (cid === activeCampaignId) btn.setAttribute('aria-current', 'true');
+
+      const sq = document.createElement('span');
+      sq.className = 'wb-state-sq';
+      sq.dataset.state = st;
+      sq.title = st;
+
+      const name = document.createElement('span');
+      name.className = 'wb-camp-name';
+      name.textContent = cid;
+
+      const sub = document.createElement('span');
+      sub.className = 'wb-camp-meta';
+      const stSpan = document.createElement('span');
+      stSpan.textContent = st;
+      sub.append(stSpan);
+
+      const trials = trialCountOf(cid, meta);
+      const maxTrials = meta.request && typeof meta.request.max_trials === 'number'
+        ? meta.request.max_trials : null;
+      if (typeof trials === 'number') {
+        const tSpan = document.createElement('span');
+        tSpan.textContent = trials + (trials === 1 ? ' trial' : ' trials');
+        sub.append(tSpan);
+      } else if (typeof maxTrials === 'number') {
+        const tSpan = document.createElement('span');
+        tSpan.textContent = 'max ' + maxTrials + ' trials';
+        sub.append(tSpan);
+      }
+      const best = meta.summary
+        ? (typeof meta.summary.confirmed_score === 'number'
+            ? meta.summary.confirmed_score : meta.summary.selected_score)
+        : null;
+      const scoreText = fmtScore(best);
+      if (scoreText) {
+        const sSpan = document.createElement('span');
+        sSpan.className = 'wb-camp-score';
+        sSpan.textContent = 'best ' + scoreText;
+        sub.append(sSpan);
+      }
+      btn.append(sq, name, sub);
+      btn.addEventListener('click', () => {
+        if (cid === activeCampaignId) { closeWorkspace(); return; }
+        selectCampaign(cid);
+        closeWorkspace();
+      });
+      li.append(btn);
+      campaignList.append(li);
+    }
+    if (campaignCount) {
+      campaignCount.textContent = needle
+        ? shown + ' / ' + campaignOrder.length
+        : String(campaignOrder.length);
+    }
+    if (!shown) {
+      const empty = document.createElement('li');
+      const msg = document.createElement('p');
+      msg.className = 'wb-panel-sub';
+      msg.style.padding = '10px 4px';
+      msg.textContent = needle ? 'No matching campaigns.' : 'No campaigns in this project.';
+      empty.append(msg);
+      campaignList.append(empty);
+    }
+  }
+}
+if (workspaceFilter) workspaceFilter.addEventListener('input', renderWorkspaceLists);
+
+function selectCampaign(cid) {
+  activeCampaignId = cid || '';
+  submitStatus.textContent = '';
+  window.dispatchEvent(new Event('swarm-context-change'));
+  syncWorkspaceTrigger();
+  renderWorkspaceLists();
+  if (activeCampaignId) showCampaign();
+}
 
 window.addEventListener('message', async event => {
-  if (frame && event.source === frame.contentWindow && token && projectId && picker.value &&
+  if (frame && event.source === frame.contentWindow && event.data?.type === 'swarm-copy' &&
+      Number.isInteger(event.data.id) && typeof event.data.text === 'string') {
+    const owner = frame;
+    const ok = await shellCopyText(event.data.text);
+    if (frame === owner && owner.contentWindow) {
+      owner.contentWindow.postMessage({type: 'swarm-copy-result', id: event.data.id, ok}, '*');
+    }
+    return;
+  }
+  if (frame && event.source === frame.contentWindow && token && projectId && activeCampaignId &&
       event.data?.type === 'swarm-focus' && typeof event.data.id === 'string' &&
       event.data.id.length <= 200) {
     focusCandidate = event.data.id;
@@ -626,8 +974,8 @@ window.addEventListener('message', async event => {
     await showView();
     return;
   }
-  if (!frame || event.source !== frame.contentWindow || !token || !projectId || !picker.value ||
-      event.data?.type !== 'swarm-trials-request') return;
+  if (!frame || event.source !== frame.contentWindow || !token || !projectId ||
+      !activeCampaignId || event.data?.type !== 'swarm-trials-request') return;
   const request = event.data;
   if (!Number.isInteger(request.id) || typeof request.q !== 'string' || request.q.length > 200 ||
       (request.cursor !== null && typeof request.cursor !== 'string')) return;
@@ -636,7 +984,7 @@ window.addEventListener('message', async event => {
   const query = new URLSearchParams({limit: '25', q: request.q});
   if (request.cursor) query.set('cursor', request.cursor);
   try {
-    const path = campaignBase(picker.value) + '/trials?' + query;
+    const path = campaignBase(activeCampaignId) + '/trials?' + query;
     const page = await read(path);
     if (frame === owner && current === generation) {
       owner.contentWindow.postMessage({type: 'swarm-trials-page', id: request.id, page}, '*');
@@ -650,7 +998,7 @@ window.addEventListener('message', async event => {
 });
 
 moreCampaignsBtn.addEventListener('click', async event => {
-  if (!campaignCursor || !projectId || !token) return;
+  if (!campaignCursor || !token || !projectId) return;
   event.target.disabled = true;
   const current = generation;
   try {
@@ -658,14 +1006,12 @@ moreCampaignsBtn.addEventListener('click', async event => {
     const page = await read(projectBase() + '/campaigns?' + query);
     if (current !== generation) return;
     for (const item of page.items || []) {
+      if (!campaignsById.has(item.campaign_id)) campaignOrder.push(item.campaign_id);
       campaignsById.set(item.campaign_id, item);
-      picker.add(new Option(item.campaign_id + ' · ' +
-        (item.runtime_state || item.desired_state || 'unknown'), item.campaign_id));
     }
     campaignCursor = page.next_cursor || null;
     event.target.hidden = !campaignCursor;
-    picker.hidden = picker.options.length < 2;
-    if (titleEl) titleEl.hidden = picker.options.length >= 2;
+    renderWorkspaceLists();
   } catch (error) { status.textContent = error.message; }
   finally { event.target.disabled = false; }
 });
@@ -678,6 +1024,7 @@ function statusText() {
   if (lastTrialCount !== null) {
     parts.push(lastTrialCount + (lastTrialCount === 1 ? ' trial' : ' trials'));
   }
+  if (lastRuntimeState) parts.push(lastRuntimeState);
   if (lastEventKind) parts.push(lastEventKind);
   if (lastUpdated) parts.push(lastUpdated);
   return parts.join(' · ') || 'Live service';
@@ -718,24 +1065,14 @@ window.addEventListener('message', event => {
 });
 if (auditBtn) {
   auditBtn.addEventListener('click', () => {
+    closeSettings();
     if (frame && frame.contentWindow) {
       frame.contentWindow.postMessage({type: 'swarm-audit'}, '*');
     }
   });
 }
-function openSubmit() {
-  if (!submitDialog) return;
-  if (typeof submitDialog.showModal === 'function') {
-    if (!submitDialog.open) submitDialog.showModal();
-  } else {
-    submitDialog.setAttribute('open', '');
-  }
-}
-function closeSubmit() {
-  if (!submitDialog) return;
-  if (typeof submitDialog.close === 'function' && submitDialog.open) submitDialog.close();
-  else submitDialog.removeAttribute('open');
-}
+function openSubmit() { closeSettings(); openDialog(submitDialog); }
+function closeSubmit() { closeDialog(submitDialog); }
 if (submitOpen) submitOpen.addEventListener('click', openSubmit);
 if (submitClose) submitClose.addEventListener('click', closeSubmit);
 if (submitDialog) {
@@ -752,7 +1089,7 @@ function stopPolling() {
 }
 function startPolling() {
   stopPolling();
-  if (!autoRefresh.checked || !token || !projectId || !picker.value || document.hidden) return;
+  if (!autoRefresh.checked || !token || !projectId || !activeCampaignId || document.hidden) return;
   pollTimer = setInterval(pollOnce, POLL_MS);
 }
 async function read(path, asText = false) {
@@ -788,7 +1125,20 @@ async function postJson(path, body = null) {
   }
   return data;
 }
-function clearView() { frame.removeAttribute('srcdoc'); frame.hidden = true; }
+// Status lives in Settings; mirror it in the main area while no report is visible.
+const frameNote = document.querySelector('#frame-note');
+function syncFrameNote() {
+  frameNote.textContent = status.textContent;
+  frameNote.hidden = !frame.hidden || headerBar.hidden;
+}
+new MutationObserver(syncFrameNote).observe(status, {
+  childList: true, characterData: true, subtree: true,
+});
+function clearView() {
+  frame.removeAttribute('srcdoc');
+  frame.hidden = true;
+  syncFrameNote();
+}
 function syncCampaignMeta(meta) {
   const runtime = meta && typeof meta.runtime_state === 'string' ? meta.runtime_state : '';
   const desired = meta && typeof meta.desired_state === 'string' ? meta.desired_state : '';
@@ -811,6 +1161,7 @@ function syncCampaignMeta(meta) {
   if (submitOpen) {
     submitOpen.disabled = desired === 'cancelled';
   }
+  syncWorkspaceTrigger();
 }
 function syncCohorts(snapshot) {
   const previous = cohorts.value;
@@ -824,7 +1175,9 @@ function syncCohorts(snapshot) {
   if (previous && [...cohorts.options].some(opt => opt.value === previous)) {
     cohorts.value = previous;
   }
-  cohorts.hidden = cohorts.options.length < 2;
+  const hide = cohorts.options.length < 2;
+  cohorts.hidden = hide;
+  if (cohortWrap) cohortWrap.hidden = hide;
 }
 function absorbEvents(events) {
   if (!events || typeof events !== 'object') return false;
@@ -854,18 +1207,18 @@ async function showCampaign() {
   clearView();
   cohorts.replaceChildren();
   cohorts.hidden = true;
+  if (cohortWrap) cohortWrap.hidden = true;
   focusCandidate = null;
   lastRevision = null;
   lastTrialCount = null;
   lastLifecycleEventId = 0;
   lastCampaignEventId = 0;
   lastEventKind = '';
-  if (!picker.value) return;
-  if (titleEl) titleEl.textContent = picker.value;
-  syncCampaignMeta(campaignsById.get(picker.value) || null);
+  if (!activeCampaignId) return;
+  syncCampaignMeta(campaignsById.get(activeCampaignId) || null);
   status.textContent = 'Loading campaign…';
   try {
-    const cid = picker.value;
+    const cid = activeCampaignId;
     const [meta, snapshot, events] = await Promise.all([
       read(campaignBase(cid)),
       read(campaignBase(cid) + '/snapshot'),
@@ -873,11 +1226,13 @@ async function showCampaign() {
     ]);
     if (current !== generation) return;
     campaignsById.set(cid, meta);
-    syncCampaignMeta(meta);
-    absorbEvents(events);
     lastRevision = snapshot.campaign_revision ?? null;
     lastTrialCount = snapshot.meter.trials;
+    liveTrialsById.set(cid, lastTrialCount);
+    syncCampaignMeta(meta);
+    absorbEvents(events);
     syncCohorts(snapshot);
+    renderWorkspaceLists();
     await showView(current);
     if (current !== generation) return;
     startPolling();
@@ -894,7 +1249,7 @@ async function showView(current = ++generation) {
     if (cohorts.value) params.set('cohort', cohorts.value);
     if (focusCandidate) params.set('focus', focusCandidate);
     const query = params.toString() ? '?' + params : '';
-    const path = campaignBase(picker.value) + '/report' + query;
+    const path = campaignBase(activeCampaignId) + '/report' + query;
     const html = await read(path, true);
     if (current !== generation) return;
     const nextFrame = frame.cloneNode(false);
@@ -904,6 +1259,7 @@ async function showView(current = ++generation) {
     nextFrame.hidden = false;
     frame.replaceWith(nextFrame);
     frame = nextFrame;
+    syncFrameNote();
     await loaded;
     document.dispatchEvent(new Event('swarm-frame-ready'));
     setActiveTab(activeTab, true);
@@ -916,12 +1272,13 @@ async function showView(current = ++generation) {
   }
 }
 async function pollOnce() {
-  if (polling || !autoRefresh.checked || !token || !projectId || !picker.value || document.hidden) {
+  if (polling || !autoRefresh.checked || !token || !projectId || !activeCampaignId ||
+      document.hidden) {
     return;
   }
   polling = true;
   const current = generation;
-  const campaignId = picker.value;
+  const campaignId = activeCampaignId;
   try {
     const evParams = new URLSearchParams({
       after: String(lastLifecycleEventId),
@@ -933,18 +1290,20 @@ async function pollOnce() {
       read(campaignBase(campaignId) + '/snapshot'),
       read(campaignBase(campaignId) + '/events?' + evParams),
     ]);
-    if (current !== generation || picker.value !== campaignId || !autoRefresh.checked) return;
+    if (current !== generation || activeCampaignId !== campaignId || !autoRefresh.checked) return;
     campaignsById.set(campaignId, meta);
-    syncCampaignMeta(meta);
     absorbEvents(events);
     const nextRevision = snapshot.campaign_revision ?? null;
     const nextTrialCount = snapshot.meter.trials;
     const changed = nextRevision !== lastRevision || nextTrialCount !== lastTrialCount;
     lastRevision = nextRevision;
     lastTrialCount = nextTrialCount;
+    liveTrialsById.set(campaignId, nextTrialCount);
+    syncCampaignMeta(meta);
     lastUpdated = timeLabel();
     if (changed) {
       syncCohorts(snapshot);
+      renderWorkspaceLists();
       await showView(current);
     } else {
       status.textContent = statusText();
@@ -956,8 +1315,8 @@ async function pollOnce() {
   }
 }
 async function runLifecycleAction(action) {
-  if (actionBusy || !token || !projectId || !picker.value) return;
-  const campaignId = picker.value;
+  if (actionBusy || !token || !projectId || !activeCampaignId) return;
+  const campaignId = activeCampaignId;
   if (action === 'cancel' &&
       !window.confirm('Cancel campaign ' + campaignId + '? This stops execution permanently.')) {
     return;
@@ -967,7 +1326,7 @@ async function runLifecycleAction(action) {
   status.textContent = 'Applying ' + action + '…';
   try {
     const updated = await postJson(campaignBase(campaignId) + '/' + action);
-    if (picker.value === campaignId) {
+    if (activeCampaignId === campaignId) {
       campaignsById.set(campaignId, updated);
       syncCampaignMeta(updated);
       lastUpdated = timeLabel();
@@ -978,7 +1337,7 @@ async function runLifecycleAction(action) {
     status.textContent = error.message;
   } finally {
     actionBusy = false;
-    if (picker.value) syncCampaignMeta(campaignsById.get(picker.value) || null);
+    if (activeCampaignId) syncCampaignMeta(campaignsById.get(activeCampaignId) || null);
   }
 }
 if (startBtn) startBtn.addEventListener('click', () => runLifecycleAction('start'));
@@ -991,13 +1350,17 @@ async function loadProject(nextProject, fromLogin = false) {
   stopPolling();
   closeSubmit();
   projectId = nextProject;
+  activeCampaignId = '';
+  window.dispatchEvent(new Event('swarm-context-change'));
   clearView();
   campaignsById.clear();
-  picker.replaceChildren();
+  liveTrialsById.clear();
+  campaignOrder = [];
   cohorts.replaceChildren();
-  picker.hidden = true;
   cohorts.hidden = true;
+  if (cohortWrap) cohortWrap.hidden = true;
   moreCampaignsBtn.hidden = true;
+  if (workspaceFilter) workspaceFilter.value = '';
   lastRevision = null;
   lastTrialCount = null;
   lastRuntimeState = '';
@@ -1016,12 +1379,11 @@ async function loadProject(nextProject, fromLogin = false) {
   if (current !== generation) return false;
   for (const item of page.items || []) {
     campaignsById.set(item.campaign_id, item);
-    picker.add(new Option(item.campaign_id + ' · ' +
-        (item.runtime_state || item.desired_state || 'unknown'), item.campaign_id));
+    campaignOrder.push(item.campaign_id);
   }
   campaignCursor = page.next_cursor || null;
   moreCampaignsBtn.hidden = !campaignCursor;
-  if (!picker.options.length) {
+  if (!campaignOrder.length) {
     if (!adminMode && fromLogin) {
       token = '';
       projectId = '';
@@ -1029,36 +1391,26 @@ async function loadProject(nextProject, fromLogin = false) {
       status.textContent = 'No campaigns in project.';
       return false;
     }
-    if (projectSelect && adminMode) projectSelect.value = projectId;
-    if (titleEl) {
-      titleEl.textContent = 'No campaigns';
-      titleEl.hidden = false;
-    }
     loginWrap.hidden = true;
     headerBar.hidden = false;
     mobileDock.hidden = false;
     autoWrap.hidden = true;
     submitOpen.hidden = true;
     disconnectBtn.hidden = false;
+    syncWorkspaceTrigger();
+    renderWorkspaceLists();
     status.textContent = 'No campaigns in project ' + nextProject + '.';
     return true;
   }
-  if (projectBadge) {
-    projectBadge.textContent = projectId;
-    projectBadge.hidden = adminMode;
-  }
-  if (projectSelect && adminMode) {
-    projectSelect.value = projectId;
-    projectSelect.hidden = false;
-  }
-  picker.hidden = picker.options.length < 2;
-  if (titleEl) titleEl.hidden = picker.options.length >= 2;
+  activeCampaignId = campaignOrder[0];
   loginWrap.hidden = true;
   headerBar.hidden = false;
   mobileDock.hidden = false;
   autoWrap.hidden = false;
   submitOpen.hidden = false;
   disconnectBtn.hidden = false;
+  syncWorkspaceTrigger();
+  renderWorkspaceLists();
   await showCampaign();
   return true;
 }
@@ -1076,31 +1428,20 @@ login.addEventListener('submit', async event => {
   }
   token = nextToken;
   adminMode = !nextProject;
-  if (projectSelect) {
-    projectSelect.replaceChildren();
-    projectSelect.hidden = true;
-  }
-  if (projectBadge) projectBadge.hidden = false;
+  projectsList = [];
   loginStatus.textContent = 'Connecting…';
   try {
     if (adminMode) {
       const payload = await read('v1/projects');
       if (current !== generation) return;
-      const projects = payload.projects || [];
-      if (!projects.length) {
+      projectsList = payload.projects || [];
+      if (!projectsList.length) {
         token = '';
         adminMode = false;
         loginStatus.textContent = 'No projects configured on this service.';
         return;
       }
-      if (projectSelect) {
-        for (const item of projects) {
-          projectSelect.add(new Option(item.project_id, item.project_id));
-        }
-        projectSelect.hidden = false;
-      }
-      if (projectBadge) projectBadge.hidden = true;
-      await loadProject(projects[0].project_id, true);
+      await loadProject(projectsList[0].project_id, true);
     } else {
       await loadProject(nextProject, true);
     }
@@ -1108,14 +1449,11 @@ login.addEventListener('submit', async event => {
     if (current === generation || !headerBar || headerBar.hidden) {
       token = '';
       projectId = '';
+      activeCampaignId = '';
       adminMode = false;
+      projectsList = [];
       campaignsById.clear();
-      picker.replaceChildren();
-      if (projectSelect) {
-        projectSelect.replaceChildren();
-        projectSelect.hidden = true;
-      }
-      if (projectBadge) projectBadge.hidden = false;
+      campaignOrder = [];
       loginStatus.textContent = error.message;
       status.textContent = error.message;
     }
@@ -1123,7 +1461,7 @@ login.addEventListener('submit', async event => {
 });
 submitForm.addEventListener('submit', async event => {
   event.preventDefault();
-  if (!token || !projectId || !picker.value) {
+  if (!token || !projectId || !activeCampaignId) {
     submitStatus.textContent = 'Connect and select a campaign first.';
     return;
   }
@@ -1152,7 +1490,7 @@ submitForm.addEventListener('submit', async event => {
   candSubmit.disabled = true;
   submitStatus.textContent = 'Submitting…';
   try {
-    const receipt = await postJson(campaignBase(picker.value) + '/candidates', payload);
+    const receipt = await postJson(campaignBase(activeCampaignId) + '/candidates', payload);
     candId.value = '';
     candParams.value = '';
     candDiff.value = '';
@@ -1167,33 +1505,24 @@ submitForm.addEventListener('submit', async event => {
     candSubmit.disabled = false;
   }
 });
-if (projectSelect) {
-  projectSelect.addEventListener('change', () => {
-    if (!token || !projectSelect.value) return;
-    loadProject(projectSelect.value, false).catch(error => {
-      status.textContent = error.message;
-    });
-  });
-}
-picker.addEventListener('change', () => {
-  submitStatus.textContent = '';
+cohorts.addEventListener('change', () => { closeSettings(); showView(); });
+document.querySelector('#refresh').addEventListener('click', () => {
+  closeSettings();
   showCampaign();
 });
-cohorts.addEventListener('change', () => showView());
-document.querySelector('#refresh').addEventListener('click', showCampaign);
 autoRefresh.addEventListener('change', () => {
   if (autoRefresh.checked) {
     startPolling();
     pollOnce();
   } else {
     stopPolling();
-    if (token && projectId && picker.value) status.textContent = statusText();
+    if (token && projectId && activeCampaignId) status.textContent = statusText();
   }
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stopPolling();
-  } else if (autoRefresh.checked && token && projectId && picker.value) {
+  } else if (autoRefresh.checked && token && projectId && activeCampaignId) {
     startPolling();
     pollOnce();
   }
@@ -1202,12 +1531,18 @@ disconnectBtn.addEventListener('click', () => {
   ++generation;
   stopPolling();
   closeSubmit();
+  closeWorkspace();
+  closeSettings();
   token = '';
   projectId = '';
+  activeCampaignId = '';
   adminMode = false;
+  projectsList = [];
   projectInput.value = '';
   tokenInput.value = '';
   campaignsById.clear();
+  liveTrialsById.clear();
+  campaignOrder = [];
   lastRevision = null;
   lastTrialCount = null;
   lastRuntimeState = '';
@@ -1227,22 +1562,17 @@ disconnectBtn.addEventListener('click', () => {
   candDiff.value = '';
   submitStatus.textContent = '';
   clearView();
-  picker.replaceChildren();
   cohorts.replaceChildren();
-  picker.hidden = cohorts.hidden = true;
+  cohorts.hidden = true;
+  if (cohortWrap) cohortWrap.hidden = true;
   moreCampaignsBtn.hidden = true;
-  if (projectBadge) {
-    projectBadge.textContent = '';
-    projectBadge.hidden = false;
-  }
-  if (projectSelect) {
-    projectSelect.replaceChildren();
-    projectSelect.hidden = true;
-  }
+  if (workspaceFilter) workspaceFilter.value = '';
+  renderWorkspaceLists();
   headerBar.hidden = true;
   mobileDock.hidden = true;
   loginWrap.hidden = false;
   disconnectBtn.hidden = true;
+  window.dispatchEvent(new Event('swarm-context-change'));
   loginStatus.textContent = 'Disconnected. Enter a project ID and bearer token to connect.';
   status.textContent = 'Disconnected';
   projectInput.focus();
@@ -1287,11 +1617,8 @@ def service_html() -> str:
         + overprint.WORKBENCH_STYLE
         + service_review.STYLE
         + "html,body{height:100%;overflow:hidden}"
-        "#status,#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
+        "#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
         "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
-        ".wb-brand select{width:auto;max-width:220px}"
-        "#project-badge{font:12px var(--op-mono);color:var(--op-muted);"
-        "border:1px solid var(--op-rule);padding:2px 7px;white-space:nowrap}"
         "#runtime-state{white-space:nowrap;text-transform:uppercase;letter-spacing:.05em;"
         "color:var(--op-muted)}"
         "#runtime-state[data-state=running],#runtime-state[data-state=starting]{"
@@ -1302,21 +1629,18 @@ def service_html() -> str:
         "#runtime-state[data-state=failed],#runtime-state[data-state=cancelled]{"
         "color:var(--op-danger)}"
         "#campaign-controls{display:inline-flex;align-items:center;gap:4px}"
-        "#auto-wrap{display:inline-flex;align-items:center;gap:6px;cursor:pointer;"
-        "font:12px var(--op-mono);white-space:nowrap;color:var(--op-muted)}"
+        "#auto-wrap{display:inline-flex;align-items:center;gap:8px;cursor:pointer;"
+        "font:12px var(--op-mono);color:var(--op-ink)}"
         "#auto-wrap input{width:14px;height:14px;margin:0;accent-color:var(--op-ink)}"
         "#submit-form{display:grid;gap:12px}"
         "#submit-form textarea{font-family:var(--op-mono);resize:vertical}"
+        "@media(max-width:960px){#runtime-state{display:none}}"
         "@media(max-width:760px){"
         # The shell dock sits in the page flow so it never covers the report frame.
         ".op #shell-dock{position:static;flex:none}"
-        "#status,#project-badge{display:none}"
-        "#shell-bar{height:auto;min-height:0;flex-wrap:wrap;padding:8px 12px;gap:8px}"
-        "#shell-bar .wb-brand{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:6px}"
-        "#shell-bar .wb-brand #active-title{display:none}"
-        "#shell-bar .wb-brand select{flex:1 0 100%;width:100%;max-width:100%;min-height:36px}"
-        "#shell-bar .wb-header-actions{margin-left:0;flex:1 0 100%;flex-wrap:wrap}"
-        "#shell-bar #campaign-controls{flex-wrap:wrap}"
+        "#shell-bar{padding:0 10px;gap:8px}"
+        "#shell-bar .wb-brand{flex:1 1 auto;min-width:0;gap:6px}"
+        "#shell-bar .wb-header-actions{flex:none;gap:6px}"
         "}"
     )
     return (
@@ -1340,14 +1664,16 @@ def service_html() -> str:
         "</div></form></div></div>"
         "<header class='op-shell-bar wb-header' id=shell-bar hidden>"
         "<div class=wb-brand>"
-        "<span id=project-badge></span>"
-        "<select id=project-select class=op-input aria-label=Project hidden></select>"
-        "<h1 id=active-title>Campaigns</h1>"
-        "<select id=campaign class=op-input aria-label=Campaign hidden></select>"
-        "<button type=button id=more-campaigns class=op-button hidden>More campaigns</button>"
-        "<select id=cohort class=op-input aria-label='Comparison cohort' hidden></select>"
+        "<button type=button id=workspace-open class=wb-ws-trigger "
+        "aria-label='Open project and campaign sidebar' title='Switch project or campaign'>"
+        f"{_SIDEBAR_ICON}"
+        "<span id=header-state-sq class=wb-state-sq data-state=idle></span>"
+        "<span class=wb-ws-trigger-label>"
+        "<span id=workspace-proj class=wb-ws-trigger-proj></span>"
+        "<span id=workspace-camp>Campaigns</span></span>"
+        "<span id=header-trials class=wb-ws-trigger-meta hidden></span>"
+        "<span aria-hidden=true>▾</span></button>"
         "<span id=runtime-state class=op-badge hidden></span>"
-        "<span id=status>Connect to a project.</span>"
         "</div>"
         "<div class='op-tablist wb-nav-tabs' role=tablist aria-label='Workbench views'>"
         "<button type=button class=op-tab role=tab data-shell-tab=overview "
@@ -1360,33 +1686,72 @@ def service_html() -> str:
         "aria-selected=false tabindex=-1>Brain</button>"
         "</div>"
         "<div class=wb-header-actions>"
-        "<button type=button id=evidence-open class=op-button>Evidence</button>"
         "<div id=campaign-controls hidden>"
         "<button type=button id=ctrl-start class=op-button hidden>Start</button>"
         "<button type=button id=ctrl-pause class=op-button hidden>Pause</button>"
         "<button type=button id=ctrl-resume class=op-button hidden>Resume</button>"
         "<button type=button id=ctrl-cancel class=op-button data-tone=quiet hidden>Cancel</button>"
         "</div>"
-        # Submit is an ordinary action here: the one primary button belongs to the report.
-        "<button type=button id=submit-open class=op-button hidden>Submit</button>"
-        + overprint.more_menu(
-            "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox checked> "
-            "Auto-refresh (3s)</label>"
-            "<button type=button id=refresh class=op-button data-tone=quiet>Refresh</button>"
-            + overprint.THEME_CONTROL
-            + "<button type=button id=audit-open class=op-button data-tone=quiet>Audit</button>"
-            "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
-            "Switch project</button>"
-        )
-        + "</div></header>"
+        f"<button type=button id=settings-open class=wb-icon-btn aria-label='Settings' "
+        f"title='Settings'>{_SLIDERS_ICON}</button>"
+        "</div></header>"
         "<iframe class=wb-shell-frame title='Campaign view' "
         "sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' hidden></iframe>"
+        "<p id=frame-note class=wb-frame-note aria-hidden=true hidden></p>"
         "<nav class='op-dock wb-dock' id=shell-dock aria-label='Views' hidden>"
         "<button type=button data-shell-dock=overview aria-current=page>Overview</button>"
         "<button type=button data-shell-dock=trials>Trials</button>"
         "<button type=button data-shell-dock=lineage>Lineage</button>"
         "<button type=button data-shell-dock=brain>Brain</button>"
         "</nav>"
+        "<dialog class='op-dialog op-drawer wb-drawer wb-drawer-left' id=workspace-drawer "
+        "aria-labelledby=workspace-title>"
+        "<div class=wb-drawer-head><div class=wb-drawer-heading>"
+        "<h2 id=workspace-title>Workspaces</h2></div>"
+        "<button type=button id=workspace-close class=op-button data-tone=quiet>Close</button>"
+        "</div><div class=wb-drawer-body>"
+        "<input id=workspace-filter class=op-input type=search placeholder='Filter campaigns…' "
+        "aria-label='Filter campaigns'>"
+        "<section class=wb-settings-group>"
+        "<span id=project-section-label class=wb-settings-label>Projects</span>"
+        "<div id=project-list class=wb-proj-pills></div></section>"
+        "<section class=wb-settings-group>"
+        "<div class=wb-code-head><span class=wb-settings-label>Campaigns</span>"
+        "<span id=campaign-count class=wb-panel-sub>0</span></div>"
+        "<ul id=campaign-list class=wb-camp-list></ul>"
+        "<button type=button id=more-campaigns class=op-button hidden>More campaigns</button>"
+        "</section></div></dialog>"
+        "<dialog class='op-dialog op-drawer wb-drawer wb-drawer-right' id=settings-drawer "
+        "aria-labelledby=settings-title>"
+        "<div class=wb-drawer-head><div class=wb-drawer-heading>"
+        "<h2 id=settings-title>Settings</h2></div>"
+        "<button type=button id=settings-close class=op-button data-tone=quiet>Close</button>"
+        "</div><div class=wb-drawer-body>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Appearance</span>"
+        + overprint.THEME_CONTROL
+        + "</section>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Live updates</span>"
+        "<label id=auto-wrap hidden><input id=auto-refresh type=checkbox checked> "
+        "Auto-refresh (3s)</label>"
+        "<div class=wb-settings-actions>"
+        "<button type=button id=refresh class=op-button>Refresh now</button>"
+        "</div>"
+        "<span id=status class=wb-settings-drawer-status role=status>"
+        "Connect to a project.</span></section>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Campaign tools</span>"
+        "<label id=cohort-wrap class=op-field hidden>Comparison cohort"
+        "<select id=cohort class=op-input aria-label='Comparison cohort' hidden></select></label>"
+        "<div class=wb-settings-actions>"
+        "<button type=button id=submit-open class=op-button hidden>Submit candidate</button>"
+        "<button type=button id=audit-open class=op-button>Audit &amp; provenance</button>"
+        "<button type=button id=evidence-open class=op-button>Raw evidence &amp; events</button>"
+        "</div></section>"
+        "<section class=wb-settings-group><span class=wb-settings-label>Session</span>"
+        "<span id=session-scope class=wb-settings-drawer-status></span>"
+        "<div class=wb-settings-actions>"
+        "<button type=button id=disconnect class=op-button data-tone=quiet hidden>"
+        "Disconnect</button></div></section>"
+        "</div></dialog>"
         "<dialog class='op-dialog op-drawer wb-drawer' id=submit-dialog>"
         "<div class=wb-drawer-head><div class=wb-drawer-heading><h2>Submit candidate</h2></div>"
         "<button type=button id=submit-close class=op-button data-tone=quiet>Close</button></div>"

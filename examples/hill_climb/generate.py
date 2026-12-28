@@ -155,6 +155,42 @@ def main() -> None:
             < observations[best]["primary_metric"]["value"]
         ):
             best = i
+    # Adversarial, public-only UI fixture: exact copying is independent of clipped display.
+    for candidate in candidates:
+        candidate["operator"] = "llm-code-diff@openrouter:anthropic/claude-sonnet"
+    candidates[best]["diff_preview"] = (
+        " \n--- a/example.py\n+++ b/example.py\n@@ -1 +1 @@\n"
+        + ("+print('synthetic <&> λ')" + "x" * 750 + "\n") * 400
+        + "\n "
+    )
+    candidates[best]["params"] = {f"parameter-{i}": [i, "λ<&>"] for i in range(20)}
+    campaign["research"]["brain"] = {
+        "program": {
+            "active_version": 0,
+            "best_version": 1,
+            "best_hit_rate": 0.75,
+            "history": [
+                {
+                    "version": 0,
+                    "hit_rate": 0.5,
+                    "rationale": "Synthetic active version",
+                    "content": (
+                        "\r\n# Synthetic strategy\r\n\r\n**Keep** `exact text`.\r\n"
+                        "\r\n- Measure first\r\n- Keep evidence\r\n"
+                    ),
+                },
+                {
+                    "version": 1,
+                    "hit_rate": 0.75,
+                    "rationale": "Synthetic draft <&>",
+                    "content": (
+                        "# Draft\n\n<!--<script>\n</ScRiPt><img src=x onerror=alert(1)>"
+                        "\n\n```py\nx < 3\n```\n"
+                    ),
+                },
+            ],
+        },
+    }
     html.write_text(
         render_report_html(
             [campaign],

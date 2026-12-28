@@ -173,6 +173,10 @@ def test_overflow_menu_markup_is_static_and_scripted_by_the_shared_asset() -> No
     # Open by default so the actions are reachable without script; narrowed by the theme asset.
     assert "document.querySelectorAll('details.wb-more')" in overprint.SCRIPT
     assert "menu.open = !narrow.matches;" in overprint.SCRIPT
-    for html in (campaign_shell(), render(evidence())):
-        assert html.count("<details class=wb-more open>") == 1
-        assert html.count(overprint.SCRIPT) == 1
+    # The live shell moved its utilities into the Settings drawer; the report keeps one menu.
+    shell = campaign_shell()
+    assert "<details class=wb-more" not in shell
+    assert shell.count(overprint.SCRIPT) == 1
+    report = render(evidence())
+    assert report.count("<details class=wb-more open>") == 1
+    assert report.count(overprint.SCRIPT) == 1

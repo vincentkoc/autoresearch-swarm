@@ -289,9 +289,12 @@ def test_report_view_displays_three_word_aliases_and_preserves_exact_ids_and_bra
 
     # Lineage chips keep exact data-candidate while displaying 3-word names.
     lineage = html.split("data-panel=lineage", 1)[1].split("data-panel=brain", 1)[0]
-    assert f"data-candidate='{hex_a}'" in lineage and f"<b>{alias_a}</b>" in lineage
-    assert f"data-candidate='{hex_b}'" in lineage and f"<b>{alias_b}</b>" in lineage
-    assert f"data-candidate='{native}'" in lineage and f"<b>{native}</b>" in lineage
+    assert f"data-candidate='{hex_a}'" in lineage
+    assert f"<span class=wb-node-name>{alias_a}</span>" in lineage
+    assert f"data-candidate='{hex_b}'" in lineage
+    assert f"<span class=wb-node-name>{alias_b}</span>" in lineage
+    assert f"data-candidate='{native}'" in lineage
+    assert f"<span class=wb-node-name>{native}</span>" in lineage
 
     # Brain prose links legacy 8-char hex prefix, full hex, and native 3-word slug,
     # displaying the clean 3-word alias while leaving ordinary word 'baseline' unlinked.
@@ -598,7 +601,7 @@ def test_aliases_cover_full_campaign_not_only_bounded_snapshot(
     )
     html = render_report_html([snap], comparison_digest=snap["comparison_digest"], metric=metric)
     for row in page["items"]:
-        assert f"<b>{aliases[row['id']]}</b>" in html
+        assert f"<span class=wb-node-name>{aliases[row['id']]}</span>" in html
 
 
 def test_exact_named_slug_precedes_alias_in_cli_and_api(

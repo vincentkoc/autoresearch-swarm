@@ -98,7 +98,8 @@ def test_service_review_is_visible_private_and_scoped() -> None:
         assert f"id={control}" in html or f'id="{control}"' in html
     assert "order: 'newest'" in _SERVICE_SCRIPT
     assert "owner.project === projectId" in _SERVICE_SCRIPT
-    assert "owner.campaign === picker.value" in _SERVICE_SCRIPT
+    assert "owner.campaign === activeCampaignId" in _SERVICE_SCRIPT
+    assert "swarm-context-change" in _SERVICE_SCRIPT
     assert "owner.generation" not in _SERVICE_SCRIPT
     assert "event.source !== frame?.contentWindow" in _SERVICE_SCRIPT
     assert "node.textContent = text" in _SERVICE_SCRIPT

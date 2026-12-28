@@ -21,10 +21,14 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     if (u.pathname === '/v1/projects') return send({projects: [
       {project_id:'alpha'}, {project_id:'beta'},
     ]});
-    if (/\/campaigns$/.test(u.pathname)) return send({
-      items:[{campaign_id:'new-replay',runtime_state:'completed'},
-        {campaign_id:'old-baseline',runtime_state:'completed'}],next_cursor:null,
-    });
+    // List and detail share the service's public campaign view.
+    const campaigns = [{campaign_id:'new-replay',runtime_state:'completed',
+      desired_state:'completed',summary:{trials:2,confirmed_score:0.867901}},
+      {campaign_id:'old-baseline',runtime_state:'failed',desired_state:'failed',
+        request:{max_trials:12}}];
+    if (/\/campaigns$/.test(u.pathname)) return send({items:campaigns,next_cursor:null});
+    const detail = campaigns.find(c => u.pathname.endsWith('/campaigns/' + c.campaign_id));
+    if (detail) return send(detail);
     if (u.pathname.endsWith('/snapshot')) return send({
       campaign_revision:'fixed',meter:{trials:2},observed_cohorts:[],
     });
@@ -76,7 +80,8 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     await waitUntil(() => cdp.evaluate(
       "!document.querySelector('iframe').hidden && document.querySelector('#status').textContent.includes('2 trials')"),
       'Service login and report');
-    assert.equal(await cdp.evaluate("document.querySelector('#campaign').value"),'new-replay');
+    assert.equal(await cdp.evaluate("document.querySelector('#workspace-camp').textContent"),'new-replay');
+    assert.equal(await cdp.evaluate("document.querySelector('#workspace-proj').textContent"),'alpha / ');
     assert.ok(requests.some(p => p.includes('order=newest')));
     const embedded = await waitUntil(async () => {
       const {targetInfos} = await cdp.send('Target.getTargets');
@@ -90,12 +95,70 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       await cdp.send('Emulation.setDeviceMetricsOverride',{
         width,height:900,deviceScaleFactor:1,mobile:width<760,
       });
-      if (width < 760) {
-        assert.ok(await cdp.evaluate(`['#project-select','#campaign'].every(selector => {
-          const r=document.querySelector(selector).getBoundingClientRect();
-          return r.width >= innerWidth-30 && r.height >= 36 && r.right <= innerWidth;
-        })`),'Readable full-width project and campaign selectors at '+width);
+      // Compact header: workspace trigger and Settings stay hittable without overflow.
+      assert.ok(await cdp.evaluate(`(() => {
+        const bar=document.querySelector('#shell-bar');
+        return bar.scrollWidth <= bar.clientWidth + 1 &&
+          ['#workspace-open','#settings-open'].every(selector => {
+            const node=document.querySelector(selector);
+            const r=node.getBoundingClientRect();
+            const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+            return r.width>=28 && r.height>=28 && r.left>=0 && r.right<=innerWidth &&
+              (hit===node || node.contains(hit));
+          });
+      })()`),'Compact header controls at '+width);
+      await cdp.evaluate("document.querySelector('#workspace-open').click()");
+      await waitUntil(() => cdp.evaluate("document.querySelector('#workspace-drawer').open"),
+        'Workspace drawer at '+width);
+      const ws=await cdp.evaluate(`(async () => {
+        const drawer=document.querySelector('#workspace-drawer');
+        await Promise.all(drawer.getAnimations().map(a => a.finished.catch(() => {})));
+        const d=drawer.getBoundingClientRect();
+        const rows=[...document.querySelectorAll('#campaign-list .wb-camp-item')];
+        const first=rows[0].getBoundingClientRect();
+        const hit=document.elementFromPoint(first.left+first.width/2,first.top+first.height/2);
+        return {inView:d.left>=-1 && d.right<=innerWidth+1 && d.top>=-1 && d.bottom<=innerHeight+1,
+          rows:rows.map(r => r.textContent), current:rows[0].getAttribute('aria-current'),
+          states:rows.map(r => r.querySelector('.wb-state-sq').dataset.state),
+          pills:[...document.querySelectorAll('#project-list [data-project-id]')].map(b => b.textContent),
+          hittable:rows[0]===hit || rows[0].contains(hit)};
+      })()`);
+      assert.ok(ws.inView && ws.hittable, 'Workspace drawer fits and is hittable at '+width);
+      assert.deepEqual(ws.pills,['alpha','beta']);
+      assert.deepEqual(ws.states,['completed','failed']);
+      assert.equal(ws.current,'true');
+      assert.ok(ws.rows[0].includes('2 trials') && ws.rows[0].includes('best 0.8679'), ws.rows[0]);
+      assert.ok(ws.rows[1].includes('max 12 trials'), ws.rows[1]);
+      if (width === 1440) {
+        const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
+        writeFileSync('artifacts/report-view/service-workspace-desktop.png',Buffer.from(shot.data,'base64'));
       }
+      await cdp.evaluate(`{ const f=document.querySelector('#workspace-filter');
+        f.value='old'; f.dispatchEvent(new Event('input')); }`);
+      assert.equal(await cdp.evaluate("document.querySelectorAll('#campaign-list .wb-camp-item').length"),1);
+      assert.equal(await cdp.evaluate("document.querySelector('#campaign-count').textContent"),'1 / 2');
+      await cdp.evaluate(`{ const f=document.querySelector('#workspace-filter');
+        f.value=''; f.dispatchEvent(new Event('input'));
+        document.querySelector('#workspace-close').click(); }`);
+      await cdp.evaluate("document.querySelector('#settings-open').click()");
+      await waitUntil(() => cdp.evaluate("document.querySelector('#settings-drawer').open"),
+        'Settings drawer at '+width);
+      const settings=await cdp.evaluate(`(async () => {
+        const drawer=document.querySelector('#settings-drawer');
+        await Promise.all(drawer.getAnimations().map(a => a.finished.catch(() => {})));
+        const d=drawer.getBoundingClientRect();
+        return {fits:d.left>=-1 && d.right<=innerWidth+1 && d.bottom<=innerHeight+1,
+          box:d.toJSON(), viewport:[innerWidth,innerHeight],
+          widths:['#evidence-open','#audit-open','#refresh','#disconnect'].map(s =>
+            document.querySelector(s).getBoundingClientRect().width)};
+      })()`);
+      assert.ok(settings.fits && settings.widths.every(w => w > 0),
+        'Settings drawer fits at '+width+': '+JSON.stringify(settings));
+      if (width === 390) {
+        const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
+        writeFileSync('artifacts/report-view/service-settings-mobile.png',Buffer.from(shot.data,'base64'));
+      }
+      await cdp.evaluate("document.querySelector('#settings-close').click()");
       for (const tab of ['overview','trials','lineage','brain']) {
         const attr=width<760 ? 'data-shell-dock':'data-shell-tab';
         assert.ok(await cdp.evaluate(`(() => {
@@ -130,7 +193,16 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       })()`),'Visible and hittable '+selector);
       await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
     }
-    await clickVisible('#evidence-open');
+    async function openEvidence() {
+      await cdp.evaluate("document.querySelector('#settings-open').click()");
+      await waitUntil(() => cdp.evaluate("document.querySelector('#settings-drawer').open"),'Settings open');
+      await cdp.evaluate(`Promise.all(document.querySelector('#settings-drawer').getAnimations()
+        .map(a => a.finished.catch(() => {}))).then(() => true)`);
+      await clickVisible('#evidence-open');
+      await waitUntil(() => cdp.evaluate("!document.querySelector('#settings-drawer').open"),
+        'Settings closes behind evidence');
+    }
+    await openEvidence();
     await waitUntil(() => cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.includes('clear-test-candidate')"),
       'Evidence trial list');
@@ -144,7 +216,7 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('second-candidate')"),'Retry page success');
     assert.equal(await cdp.evaluate("document.querySelectorAll('#evidence-content section').length"),2);
     assert.ok(requests.filter(p=>p.includes('cursor=trial-page-2')).every(p=>p.includes('q=A')));
-    await clickVisible('#evidence-content button');
+    await clickVisible('#evidence-content section button.op-button');
     await waitUntil(() => cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.includes('complete diagnostic sentinel')"),
       'Full attempt diagnostics');
@@ -170,13 +242,33 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('synthetic-revision')"),'Full candidate bridge');
     assert.ok(requests.some(p=>p.includes('/candidate?identifier=candidate-1')));
     await clickVisible('#evidence-close');
+    // Contextual trial evidence opens the complete attempt view directly.
+    await cdp.send('Runtime.evaluate',{expression:
+      "parent.postMessage({type:'swarm-trial-evidence',trial_id:'trial-1'},'*')"},sessionId);
+    await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('complete diagnostic sentinel')"),'Trial evidence bridge');
+    assert.ok(await cdp.evaluate("document.querySelector('#evidence-content .wb-copy-btn') !== null"),
+      'Evidence blocks expose copy buttons');
+    await clickVisible('#evidence-close');
+    // Sandboxed report copies through the shell; only its own frame may request writes.
+    const copyText='exact <&> λ\n  trailing ';
+    await cdp.evaluate(`window.__copied=[];
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+        writeText:async text => { window.__copied.push(text); }}});
+      window.postMessage({type:'swarm-copy',id:8,text:'forged'},'*');`);
+    await cdp.send('Runtime.evaluate',{expression:`window.__copyResult=null;
+      addEventListener('message', e => { if (e.data?.type==='swarm-copy-result') window.__copyResult=e.data; });
+      parent.postMessage({type:'swarm-copy',id:7,text:${JSON.stringify(copyText)}},'*');`},sessionId);
+    await waitUntil(async () => (await cdp.send('Runtime.evaluate',{
+      expression:'window.__copyResult && window.__copyResult.id === 7 && window.__copyResult.ok',
+      returnByValue:true},sessionId)).result.value,'Copy bridge result');
+    assert.deepEqual(await cdp.evaluate('window.__copied'),[copyText]);
     let expectedEvidenceResponses=0;
     async function holdAttempt() {
       expectedEvidenceResponses++;
       holdEvidence=true; pendingEvidence=null;
-      await clickVisible('#evidence-open');
-      await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content button') !== null"),'Trial list for delayed receipt');
-      await clickVisible('#evidence-content button');
+      await openEvidence();
+      await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content section button.op-button') !== null"),'Trial list for delayed receipt');
+      await cdp.evaluate("document.querySelector('#evidence-content section button.op-button').click()");
       await waitUntil(() => pendingEvidence,'Pending evidence response');
     }
     async function releaseAndCheck() {
@@ -194,15 +286,18 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
         return value;
       };`);
     await holdAttempt();
-    await cdp.evaluate(`document.querySelector('#campaign').value='old-baseline';
-      document.querySelector('#campaign').dispatchEvent(new Event('change'));`);
+    await cdp.evaluate(`document.querySelector('#workspace-open').click();
+      document.querySelector('[data-campaign-id="old-baseline"]').click();`);
     await releaseAndCheck();
     await waitUntil(() => cdp.evaluate("document.querySelector('#status').textContent.includes('2 trials')"),'Changed campaign');
+    assert.equal(await cdp.evaluate("document.querySelector('#workspace-camp').textContent"),'old-baseline');
+    assert.equal(await cdp.evaluate("document.querySelector('#workspace-drawer').open"),false);
     await holdAttempt();
-    await cdp.evaluate(`document.querySelector('#project-select').value='beta';
-      document.querySelector('#project-select').dispatchEvent(new Event('change'));`);
+    await cdp.evaluate(`document.querySelector('#workspace-open').click();
+      document.querySelector('[data-project-id="beta"]').click();`);
     await releaseAndCheck();
     await waitUntil(() => cdp.evaluate("document.querySelector('#status').textContent.includes('2 trials')"),'Changed project');
+    assert.equal(await cdp.evaluate("document.querySelector('#workspace-proj').textContent"),'beta / ');
     await holdAttempt();
     await cdp.evaluate("document.querySelector('#disconnect').click()");
     await releaseAndCheck();

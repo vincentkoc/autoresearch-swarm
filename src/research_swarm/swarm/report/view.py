@@ -67,6 +67,157 @@ _SCRIPT = (
     square.dataset.ink = ink || 'none';
     return square;
   }
+  const pendingCopies = new Map();
+  let copySeq = 0;
+  function flashCopied(btn, ok) {
+    if (!btn) return;
+    const label = btn.querySelector('[data-copy-label]');
+    const orig = btn.dataset.origLabel || (label ? label.textContent : btn.textContent);
+    btn.dataset.origLabel = orig;
+    if (ok) {
+      btn.dataset.copied = 'true';
+      if (label) label.textContent = 'Copied';
+      else btn.textContent = 'Copied';
+    } else if (label) {
+      label.textContent = 'Failed';
+    }
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      delete btn.dataset.copied;
+      if (label) label.textContent = orig;
+      else btn.textContent = orig;
+    }, 1400);
+  }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    const focused = document.activeElement;
+    try {
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      (document.querySelector('dialog[open]') || document.body).append(ta);
+      ta.select();
+      return Boolean(document.execCommand('copy'));
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+      if (focused instanceof HTMLElement) focused.focus({preventScroll: true});
+    }
+  }
+  function copyText(text, btn) {
+    const value = String(text ?? '');
+    if (!value) return;
+    if (parent !== window) {
+      const id = ++copySeq;
+      pendingCopies.set(id, {btn, text: value});
+      parent.postMessage({type: 'swarm-copy', id, text: value}, '*');
+      setTimeout(() => {
+        const entry = pendingCopies.get(id);
+        if (!entry) return;
+        pendingCopies.delete(id);
+        flashCopied(entry.btn, fallbackCopy(entry.text));
+      }, 600);
+      return;
+    }
+    const clip = navigator.clipboard;
+    if (clip && typeof clip.writeText === 'function') {
+      clip.writeText(value).then(
+        () => flashCopied(btn, true),
+        () => flashCopied(btn, fallbackCopy(value)),
+      );
+    } else {
+      flashCopied(btn, fallbackCopy(value));
+    }
+  }
+  function appendInlineMd(parentEl, line) {
+    const re = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      if (m.index > last) parentEl.append(document.createTextNode(line.slice(last, m.index)));
+      const tok = m[0];
+      if (tok.startsWith('`')) parentEl.append(make('code', '', tok.slice(1, -1)));
+      else parentEl.append(make('strong', '', tok.slice(2, -2)));
+      last = m.index + tok.length;
+    }
+    if (last < line.length) parentEl.append(document.createTextNode(line.slice(last)));
+  }
+  function renderMarkdownInto(container, text) {
+    container.replaceChildren();
+    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      if (!trimmed) { i++; continue; }
+      if (trimmed.startsWith('```')) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(lines[i++]);
+        }
+        if (i < lines.length) i++;
+        const pre = make('pre');
+        pre.append(make('code', '', codeLines.join('\n')));
+        container.append(pre);
+        continue;
+      }
+      const hm = /^(#{1,3})\s+(.*)$/.exec(trimmed);
+      if (hm) {
+        const h = make('h' + hm[1].length);
+        appendInlineMd(h, hm[2]);
+        container.append(h);
+        i++;
+        continue;
+      }
+      if (/^[-*]\s+/.test(trimmed)) {
+        const ul = make('ul');
+        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+          const li = make('li');
+          appendInlineMd(li, lines[i].trim().replace(/^[-*]\s+/, ''));
+          ul.append(li);
+          i++;
+        }
+        container.append(ul);
+        continue;
+      }
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const ol = make('ol');
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          const li = make('li');
+          appendInlineMd(li, lines[i].trim().replace(/^\d+\.\s+/, ''));
+          ol.append(li);
+          i++;
+        }
+        container.append(ol);
+        continue;
+      }
+      if (trimmed.startsWith('>')) {
+        const bq = make('blockquote');
+        const parts = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          parts.push(lines[i].trim().replace(/^>\s?/, ''));
+          i++;
+        }
+        appendInlineMd(bq, parts.join(' '));
+        container.append(bq);
+        continue;
+      }
+      const pLines = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (!cur || cur.startsWith('```') || /^(#{1,3})\s+/.test(cur) ||
+            /^[-*]\s+/.test(cur) || /^\d+\.\s+/.test(cur) || cur.startsWith('>')) break;
+        pLines.push(cur);
+        i++;
+      }
+      const p = make('p');
+      appendInlineMd(p, pLines.join(' '));
+      container.append(p);
+    }
+  }
 """
     + js_logo_helpers()
     + r"""
@@ -183,6 +334,12 @@ _SCRIPT = (
         activateTab(event.data.tab);
       } else if (event.data?.type === 'swarm-audit') {
         openDialog(auditDrawer);
+      } else if (event.data?.type === 'swarm-copy-result' && Number.isInteger(event.data.id)) {
+        const entry = pendingCopies.get(event.data.id);
+        if (entry) {
+          pendingCopies.delete(event.data.id);
+          flashCopied(entry.btn, event.data.ok || fallbackCopy(entry.text));
+        }
       }
     }
   });
@@ -322,23 +479,41 @@ _SCRIPT = (
       const label = alias && alias !== trial.candidate_id
         ? alias + ' (' + trial.candidate_id + ')'
         : trial.candidate_id;
+      const actions = make('div', 'wb-row-actions');
       const button = make('button', 'op-button', label);
       button.type = 'button';
       button.addEventListener('click', () => {
+        const detailWrap = box.querySelector('[data-browse-detail-wrap]');
         const detail = box.querySelector('[data-browse-detail]');
+        const detailLabel = box.querySelector('[data-browse-detail-label]');
         // Exact JSON and diffs remain plain text; never interpret user content as markup.
         detail.textContent = JSON.stringify(trial, null, 2);
+        if (detailLabel) {
+          detailLabel.textContent = 'Trial ' + (trial.trial_id || '') + ' · ' + label;
+        }
+        if (detailWrap) detailWrap.hidden = false;
         detail.hidden = false;
         if (!live) showCandidate(run, trial.candidate_id);
       });
-      cell.append(button);
+      actions.append(button);
       if (live) {
-        const expand = make('button', 'op-button', 'Expand lineage');
+        if (trial.trial_id) {
+          const evBtn = make('button', 'wb-copy-btn', 'Evidence');
+          evBtn.type = 'button';
+          evBtn.dataset.trialEvidence = trial.trial_id;
+          evBtn.title = 'Inspect full attempts, diagnostics, and diff for ' + trial.trial_id;
+          evBtn.addEventListener('click', () => parent.postMessage(
+            {type: 'swarm-trial-evidence', trial_id: trial.trial_id}, '*'));
+          actions.append(evBtn);
+        }
+        const expand = make('button', 'wb-copy-btn', 'Lineage');
         expand.type = 'button';
+        expand.title = 'Focus lineage on ' + trial.candidate_id;
         expand.addEventListener('click', () => parent.postMessage(
           {type: 'swarm-focus', id: trial.candidate_id}, '*'));
-        cell.append(expand);
+        actions.append(expand);
       }
+      cell.append(actions);
       const rec = record(run, trial.candidate_id);
       const op = (typeof trial.operator === 'string' && trial.operator)
         || (trial.candidate && typeof trial.candidate.operator === 'string'
@@ -475,7 +650,11 @@ _SCRIPT = (
     tests.hidden = !rec.tests;
     fill('[data-drawer-summary]', rec.summary);
     fill('[data-drawer-failing]', rec.failing ? 'Failing checks: ' + rec.failing : '');
+    const paramsWrap = candDrawer.querySelector('[data-drawer-params-wrap]');
+    if (paramsWrap) paramsWrap.hidden = !rec.params;
     fill('[data-drawer-params]', rec.params);
+    const copyDiffBtn = candDrawer.querySelector('[data-copy-drawer-diff]');
+    if (copyDiffBtn) copyDiffBtn.hidden = !rec.diff;
     renderDiffInto(
       candDrawer.querySelector('[data-drawer-diff]'), rec.diff || '', rec.nodiff, rec.omitted);
     const order = registries.get(run).order;
@@ -504,24 +683,25 @@ _SCRIPT = (
       .addEventListener('click', () => stepCandidate(-1));
     candDrawer.querySelector('[data-drawer-next]')
       .addEventListener('click', () => stepCandidate(1));
-    candDrawer.querySelector('[data-copy-id]').addEventListener('click', () => {
+    candDrawer.querySelector('[data-copy-id]').addEventListener('click', event => {
       const idEl = candDrawer.querySelector('[data-drawer-id]');
-      const status = candDrawer.querySelector('[data-copy-status]');
-      const selectId = () => {
-        const range = document.createRange();
-        range.selectNodeContents(idEl);
-        const selection = getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        status.textContent = 'Selected · press Ctrl/Cmd+C';
-      };
-      const clip = navigator.clipboard;
-      if (clip && typeof clip.writeText === 'function') {
-        clip.writeText(idEl.textContent).then(() => { status.textContent = 'Copied'; }, selectId);
-      } else {
-        selectId();
-      }
+      const btn = event.currentTarget;
+      copyText(idEl.textContent || '', btn);
     });
+    const copyDrawerDiff = candDrawer.querySelector('[data-copy-drawer-diff]');
+    if (copyDrawerDiff) {
+      copyDrawerDiff.addEventListener('click', () => {
+        const rec = record(drawer.run, drawer.cid);
+        if (rec && rec.diff) copyText(rec.diff, copyDrawerDiff);
+      });
+    }
+    const copyDrawerParams = candDrawer.querySelector('[data-copy-drawer-params]');
+    if (copyDrawerParams) {
+      copyDrawerParams.addEventListener('click', () => {
+        const rec = record(drawer.run, drawer.cid);
+        if (rec && rec.params) copyText(rec.params, copyDrawerParams);
+      });
+    }
   }
   // J / K step through the leaderboard while the candidate drawer is open.
   document.addEventListener('keydown', event => {
@@ -619,10 +799,12 @@ _SCRIPT = (
     function pane(side, rec) {
       const label = root.querySelector('[data-compare-label-' + side + ']');
       const pre = root.querySelector('[data-compare-diff-' + side + ']');
+      const copyBtn = root.querySelector('[data-copy-compare=' + side + ']');
       if (label) {
         label.textContent = side.toUpperCase() + ' · ' + rec.short
           + (rec.score ? ' · ' + rec.score : ' · unscored');
       }
+      if (copyBtn) copyBtn.hidden = !rec.diff;
       if (pre) renderDiffInto(pre, rec.diff || '', rec.nodiff, rec.omitted);
     }
     function updateCompare() {
@@ -645,18 +827,66 @@ _SCRIPT = (
     }
     if (selA) selA.addEventListener('change', updateCompare);
     if (selB) selB.addEventListener('change', updateCompare);
+    root.querySelectorAll('[data-copy-compare]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const sel = btn.dataset.copyCompare === 'a' ? selA : selB;
+        const rec = sel ? record(run, sel.value) : null;
+        if (rec && rec.diff) copyText(rec.diff, btn);
+      });
+    });
   });
 
-  // Evolved program.md version switcher in the Brain view.
+  // Overview diff copy buttons and browse-trial detail copy buttons.
+  document.querySelectorAll('[data-copy-diff-cid]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const rec = record(runOf(btn), btn.dataset.copyDiffCid || '');
+      if (rec && rec.diff) copyText(rec.diff, btn);
+    });
+  });
+  document.querySelectorAll('[data-copy-browse-detail]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const box = btn.closest('[data-trial-browser]');
+      const pre = box ? box.querySelector('[data-browse-detail]') : null;
+      if (pre && pre.textContent) copyText(pre.textContent, btn);
+    });
+  });
+
+  // Evolved program.md version switcher, formatted/raw toggle, and copy button in Brain view.
   document.querySelectorAll('[data-program-switcher]').forEach(wrap => {
     const btns = [...wrap.querySelectorAll('[data-prog-ver]')];
-    const ratEl = wrap.querySelector('[data-prog-rationale]');
-    const preEl = wrap.querySelector('[data-prog-content]');
+    const ratEl = wrap.querySelector('[data-prog-rationale-view]');
+    const mdEl = wrap.querySelector('[data-prog-md-view]');
+    const rawEl = wrap.querySelector('[data-prog-raw-view]');
+    const copyBtn = wrap.querySelector('[data-copy-program]');
+    const modeBtns = [...wrap.querySelectorAll('[data-prog-mode]')];
+    const dataNode = wrap.querySelector('[data-program-history]');
+    let history = [];
+    try { history = JSON.parse(dataNode ? dataNode.textContent || '[]' : '[]'); } catch {}
+    const byVer = new Map(history.map(item => [String(item.version), item]));
+    const initial = btns.find(btn => btn.getAttribute('aria-pressed') === 'true');
+    const initialEntry = initial ? byVer.get(String(initial.dataset.progVer)) : null;
+    let activeContent = initialEntry ? String(initialEntry.content || '') : '';
+    if (rawEl) rawEl.textContent = activeContent;
+    let mode = 'formatted';
+    function applyMode(nextMode) {
+      mode = nextMode === 'raw' ? 'raw' : 'formatted';
+      modeBtns.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.progMode === mode)));
+      if (mdEl) mdEl.hidden = mode !== 'formatted';
+      if (rawEl) rawEl.hidden = mode !== 'raw';
+    }
+    modeBtns.forEach(btn => btn.addEventListener('click', () => applyMode(btn.dataset.progMode)));
     btns.forEach(btn => btn.addEventListener('click', () => {
+      const entry = byVer.get(String(btn.dataset.progVer));
       btns.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
-      if (ratEl) ratEl.textContent = btn.dataset.progRationale || '';
-      if (preEl) preEl.textContent = btn.dataset.progContent || '';
+      if (!entry) return;
+      activeContent = String(entry.content || '');
+      if (ratEl) ratEl.textContent = String(entry.rationale || '');
+      if (rawEl) rawEl.textContent = activeContent;
+      if (mdEl) renderMarkdownInto(mdEl, activeContent);
     }));
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => copyText(activeContent, copyBtn));
+    }
   });
 
   // Initialize layout from the server-selected panel (including deep-linked lineage).
@@ -699,8 +929,111 @@ _COLUMN_UNITS = 1000.0
 _NODE_UNITS = 760.0
 
 
+_COPY_SVG = (
+    "<svg viewBox='0 0 16 16' width='11' height='11' aria-hidden='true' focusable='false'>"
+    "<rect x='5.5' y='5.5' width='8' height='8' fill='none' "
+    "stroke='currentColor' stroke-width='1.4'/>"
+    "<path d='M3.5 10.5H2.5V2.5H10.5V3.5' fill='none' stroke='currentColor' stroke-width='1.4'/>"
+    "</svg>"
+)
+
+
 def _e(value: object) -> str:
     return escape(str(value), quote=True)
+
+
+def _copy_btn(attrs: str, *, label: str = "Copy", title: str = "Copy to clipboard") -> str:
+    return (
+        f"<button type=button class=wb-copy-btn {attrs} title='{_e(title)}' "
+        f"aria-label='{_e(title)}'>{_COPY_SVG}<span data-copy-label>{_e(label)}</span></button>"
+    )
+
+
+_INLINE_MD_RE = re.compile(r"(`[^`]+`|\*\*[^*]+\*\*)")
+
+
+def _inline_markdown_safe(text: str) -> str:
+    parts: list[str] = []
+    cursor = 0
+    for match in _INLINE_MD_RE.finditer(text):
+        if match.start() > cursor:
+            parts.append(_e(text[cursor : match.start()]))
+        token = match.group(0)
+        if token.startswith("`"):
+            parts.append(f"<code>{_e(token[1:-1])}</code>")
+        else:
+            parts.append(f"<strong>{_e(token[2:-2])}</strong>")
+        cursor = match.end()
+    if cursor < len(text):
+        parts.append(_e(text[cursor:]))
+    return "".join(parts)
+
+
+def _render_markdown_safe(text: str) -> str:
+    """Render bounded, escaped Markdown for program.md without raw HTML passthrough."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        trimmed = lines[i].strip()
+        if not trimmed:
+            i += 1
+            continue
+        if trimmed.startswith("```"):
+            code_lines: list[str] = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            out.append(f"<pre><code>{_e(chr(10).join(code_lines))}</code></pre>")
+            continue
+        hm = re.match(r"^(#{1,3})\s+(.*)$", trimmed)
+        if hm:
+            lvl = len(hm.group(1))
+            out.append(f"<h{lvl}>{_inline_markdown_safe(hm.group(2))}</h{lvl}>")
+            i += 1
+            continue
+        if re.match(r"^[-*]\s+", trimmed):
+            items: list[str] = []
+            while i < len(lines) and re.match(r"^[-*]\s+", lines[i].strip()):
+                body = re.sub(r"^[-*]\s+", "", lines[i].strip())
+                items.append(f"<li>{_inline_markdown_safe(body)}</li>")
+                i += 1
+            out.append(f"<ul>{''.join(items)}</ul>")
+            continue
+        if re.match(r"^\d+\.\s+", trimmed):
+            items = []
+            while i < len(lines) and re.match(r"^\d+\.\s+", lines[i].strip()):
+                body = re.sub(r"^\d+\.\s+", "", lines[i].strip())
+                items.append(f"<li>{_inline_markdown_safe(body)}</li>")
+                i += 1
+            out.append(f"<ol>{''.join(items)}</ol>")
+            continue
+        if trimmed.startswith(">"):
+            qparts: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                qparts.append(re.sub(r"^>\s?", "", lines[i].strip()))
+                i += 1
+            out.append(f"<blockquote>{_inline_markdown_safe(' '.join(qparts))}</blockquote>")
+            continue
+        plines: list[str] = []
+        while i < len(lines):
+            cur = lines[i].strip()
+            if (
+                not cur
+                or cur.startswith("```")
+                or re.match(r"^(#{1,3})\s+", cur)
+                or re.match(r"^[-*]\s+", cur)
+                or re.match(r"^\d+\.\s+", cur)
+                or cur.startswith(">")
+            ):
+                break
+            plines.append(cur)
+            i += 1
+        out.append(f"<p>{_inline_markdown_safe(' '.join(plines))}</p>")
+    return "".join(out)
 
 
 def _fmt_unit(unit: str) -> str:
@@ -1484,7 +1817,8 @@ def _lineage(
             f"style='left:calc(100% * {graph.depth[cid]} / {generations});top:{top}px;"
             f"width:calc({_NODE_UNITS / _COLUMN_UNITS * 100:g}% / {generations})'>"
             f"<span class=wb-ink data-ink={cand.ink}></span>"
-            f"<b>{render_llm_marks_html(cand.operator)}{_e(cand.short)}</b>"
+            f"<b>{render_llm_marks_html(cand.operator)}"
+            f"<span class=wb-node-name>{_e(cand.short)}</span></b>"
             f"<small>{_e(detail)}</small></button>"
         )
     labels = "".join(
@@ -1745,21 +2079,40 @@ def _render_brain_view(
                 tags.append("best")
             ver_btns.append(
                 f"<button type=button class=op-button data-prog-ver='{_e(ver)}' "
-                f"aria-pressed='{'true' if entry is default_entry else 'false'}' "
-                f"data-prog-rationale='{_e(entry.get('rationale', ''))}' "
-                f"data-prog-content='{_e(entry.get('content', ''))}'>"
+                f"aria-pressed='{'true' if entry is default_entry else 'false'}'>"
                 f"v{_e(ver)} · {' · '.join(tags)}</button>"
             )
+        history_payload = [
+            {
+                "version": entry.get("version", 0),
+                "rationale": str(entry.get("rationale") or ""),
+                "content": str(entry.get("content") or ""),
+            }
+            for entry in history
+        ]
+        history_json = json.dumps(history_payload, separators=(",", ":")).replace("<", "\\u003c")
+        default_content = str(default_entry.get("content") or "")
         best_txt = f" at {_percent(best_hr)} hit rate" if isinstance(best_hr, (int, float)) else ""
         side.append(
             "<section class=wb-panel data-program-switcher><div class=wb-panel-head>"
             "<h2 class=wb-panel-title>Evolved program.md</h2>"
             f"<span class=wb-panel-sub>active v{_e(active_ver)} · best v{_e(best_ver)}"
             f"{best_txt}</span></div>"
+            "<div class=wb-prog-toolbar>"
             f"<div class=wb-prog-versions>{''.join(ver_btns)}</div>"
-            f"<p class=wb-prog-meta data-prog-rationale>"
+            "<div class=wb-prog-actions>"
+            "<div class=wb-prog-versions role=group aria-label='Program display mode'>"
+            "<button type=button class=op-button data-prog-mode=formatted aria-pressed=true>"
+            "Formatted</button>"
+            "<button type=button class=op-button data-prog-mode=raw aria-pressed=false>"
+            "Raw</button></div>"
+            + _copy_btn("data-copy-program", title="Copy program.md")
+            + "</div></div>"
+            f"<p class=wb-prog-meta data-prog-rationale-view>"
             f"{_e(default_entry.get('rationale', ''))}</p>"
-            f"<pre class=op-log data-prog-content>{_e(default_entry.get('content', ''))}</pre>"
+            f"<div class=wb-md data-prog-md-view>{_render_markdown_safe(default_content)}</div>"
+            f"<pre class=op-log data-prog-raw-view hidden>{_e(default_content)}</pre>"
+            f"<script type=application/json data-program-history>{history_json}</script>"
             "</section>"
         )
     if negative:
@@ -1836,7 +2189,8 @@ def _render_brain_view(
         + (primary or "<p class=wb-empty>No distilled insights recorded yet.</p>")
         + "</section>"
     )
-    return f"<div class=wb-brain-grid>{scratch}<div class=wb-brain-col>{''.join(side)}</div></div>"
+    grid_cls = "wb-brain-grid is-program-first" if (not primary and side) else "wb-brain-grid"
+    return f"<div class='{grid_cls}'>{scratch}<div class=wb-brain-col>{''.join(side)}</div></div>"
 
 
 def _trial_browser(inks: Mapping[str, str] | None = None) -> str:
@@ -1855,7 +2209,11 @@ def _trial_browser(inks: Mapping[str, str] | None = None) -> str:
         "<th>Status</th><th>Score</th>"
         "</tr></thead><tbody></tbody></table></div>"
         "<button type=button class=op-button data-browse-next disabled>Next page</button>"
-        "<pre class=wb-diff data-browse-detail hidden></pre></section>"
+        "<div class=wb-browse-detail-wrap data-browse-detail-wrap hidden>"
+        "<div class=wb-code-head>"
+        "<span class=wb-panel-sub data-browse-detail-label>Trial JSON</span>"
+        + _copy_btn("data-copy-browse-detail", title="Copy trial JSON")
+        + "</div><pre class=wb-diff data-browse-detail hidden></pre></div></section>"
     )
 
 
@@ -2023,7 +2381,7 @@ def render_report_html(
                 has_parents=bool(crow.get("parent_ids")),
                 summary=str(odata.get("summary") or ""),
                 trial_no=trial_ordinal.get(cid),
-                diff=str(crow.get("diff_preview") or "").strip(),
+                diff=str(crow.get("diff_preview") or ""),
             )
             omitted = crow.get("diff_omitted_chars")
             if type(omitted) is int and omitted > 0:
@@ -2058,9 +2416,7 @@ def render_report_html(
                     ):
                         cand.extra[str(key)] = float(value)
             if isinstance(crow.get("params"), dict) and crow["params"]:
-                cand.params = "Params: " + ", ".join(
-                    f"{key}={value}" for key, value in list(crow["params"].items())[:12]
-                )
+                cand.params = json.dumps(crow["params"], ensure_ascii=False, indent=2)
             timed = point_by_cand.get(cid)
             if timed is not None:
                 cand.hours = timed.hours
@@ -2301,10 +2657,15 @@ def render_report_html(
         )
         diff_title = "Selected diff" if is_selection else "Best observed diff"
         if winner_has_diff and winner:
+            copy_winner = _copy_btn(
+                f"data-copy-diff-cid='{_e(winner.cid)}'",
+                title="Copy captured unified diff",
+            )
             winner_code_panel = (
                 "<section class='wb-panel wb-diff-panel'><div class=wb-panel-head>"
                 f"<h2 class=wb-panel-title>{diff_title}</h2>"
-                f"<span class=wb-panel-sub>{_e(winner.short)}</span>{open_winner}</div>"
+                f"<span class=wb-panel-sub>{_e(winner.short)}</span>"
+                f"{copy_winner}{open_winner}</div>"
                 f"<pre class=wb-diff>{_render_diff_html(winner.diff, max_lines=26)}</pre>"
                 "</section>"
             )
@@ -2464,10 +2825,14 @@ def render_report_html(
 
             def pane(side: str, rec: JsonObject) -> str:
                 note = rec["omitted"] if rec["diff"] else rec["nodiff"]
+                copy_pane = _copy_btn(
+                    f"data-copy-compare={side}" + ("" if rec["diff"] else " hidden"),
+                    title=f"Copy candidate {side.upper()} diff",
+                )
                 return (
-                    f"<div class=wb-compare-pane><div class=wb-pane-label "
-                    f"data-compare-label-{side}>{side.upper()} · {_e(rec['short'])} · "
-                    f"{_e(rec['score'] or 'unscored')}</div>"
+                    "<div class=wb-compare-pane><div class=wb-pane-label>"
+                    f"<span data-compare-label-{side}>{side.upper()} · {_e(rec['short'])} · "
+                    f"{_e(rec['score'] or 'unscored')}</span>{copy_pane}</div>"
                     f"<pre class='wb-diff{'' if rec['diff'] else ' is-empty'}' "
                     f"data-compare-diff-{side}>"
                     f"{_render_diff_html(rec['diff'], note=note)}</pre></div>"
@@ -2597,6 +2962,37 @@ def render_report_html(
             inks=inks,
         )
         projection = snapshot.get("projection") or {}
+        cand_meta = (
+            research.get("candidates") if isinstance(research.get("candidates"), dict) else {}
+        )
+        cand_total = max(len(graph.rows), int(cand_meta.get("total") or len(graph.rows)))
+        cand_omitted = max(0, cand_total - len(graph.rows))
+        missing_n = len(graph.missing)
+        truncated_parents = sum(row.get("parent_ids_complete") is False for row in graph.rows)
+        if not graph.rows:
+            lineage_summary = "No candidates captured yet."
+        else:
+            parts = [f"{len(graph.rows)} of {cand_total} candidates captured"]
+            if cand_omitted:
+                parts.append(f"{cand_omitted} omitted")
+            if missing_n:
+                parts.append(
+                    f"{missing_n} uncaptured parent {'link' if missing_n == 1 else 'links'}"
+                )
+            if truncated_parents:
+                parts.append(f"{truncated_parents} truncated parent lists")
+            lineage_summary = " · ".join(parts)
+        lineage_tech = (
+            f"{_e(graph.scope)} · "
+            f"{missing_n} uncaptured parent edges; {truncated_parents} truncated parent lists; "
+            "not a full ancestry claim. "
+            f"Focus: {_e(projection.get('focus_candidate') or 'selection')}. "
+            f"Known missing ancestors: {_e(projection.get('known_missing_ancestors', []))}. "
+            f"Focus evidence: {_e(projection.get('focus_receipts', 0))} receipts "
+            f"(limit {_e(projection.get('focus_receipt_limit', 18))}); "
+            f"{_e(projection.get('focus_ancestry_pending', 0))} pending ancestry references; "
+            f"{_e(projection.get('focus_latest_receipts_omitted', 0))} latest receipts omitted."
+        )
         lineage_runs.append(
             f"<div class=wb-view data-run='{index}'"
             + (" hidden>" if index else ">")
@@ -2605,15 +3001,11 @@ def render_report_html(
                 "Lineage",
                 f"{len(graph.rows)} candidates · {len(graph.known)} parent edges",
             )
-            + f"<p class=op-meta>{_e(graph.scope)} · "
-            + f"{len(graph.missing)} uncaptured parent edges; not a full ancestry claim. "
-            + f"Focus: {_e(projection.get('focus_candidate') or 'selection')}. "
-            + f"Known missing ancestors: {_e(projection.get('known_missing_ancestors', []))}. "
-            + f"Focus evidence: {_e(projection.get('focus_receipts', 0))} receipts "
-            + f"(limit {_e(projection.get('focus_receipt_limit', 18))}); "
-            + f"{_e(projection.get('focus_ancestry_pending', 0))} pending ancestry references; "
-            + f"{_e(projection.get('focus_latest_receipts_omitted', 0))} latest receipts omitted."
-            + "</p>"
+            + "<div class=wb-lineage-meta-row>"
+            + f"<p class=op-meta>{_e(lineage_summary)}</p>"
+            + "<details class='op-details wb-lineage-details'>"
+            + "<summary>Capture details</summary>"
+            + f"<p class=op-meta>{lineage_tech}</p></details></div>"
             + "<div class=wb-lineage-toolbar><label class=wb-lineage-filter>"
             + "<span>Filter captured nodes</span>"
             + "<input class=op-input type=search data-lineage-filter></label>"
@@ -2815,8 +3207,8 @@ def render_report_html(
         "<span class=wb-drawer-llm data-drawer-llm hidden></span>"
         "<h2 id=candidate-drawer-title data-drawer-title>Candidate</h2></div>"
         "<div class=wb-id-line><code data-drawer-id></code>"
-        "<button type=button class=wb-link data-copy-id>Copy</button>"
-        "<span data-copy-status role=status></span>"
+        + _copy_btn("data-copy-id", title="Copy candidate ID")
+        + "<span data-copy-status role=status></span>"
         "<button type=button class=wb-link data-full-evidence hidden>Full evidence</button>"
         "</div></div>"
         "<div class=wb-drawer-nav>"
@@ -2833,8 +3225,14 @@ def render_report_html(
         "<div class=wb-tests-block data-drawer-tests hidden></div>"
         "<p class=wb-drawer-summary data-drawer-summary hidden></p>"
         "<div class=op-notice data-status=error data-drawer-failing hidden></div>"
+        "<div class=wb-code-head data-drawer-params-wrap hidden>"
+        "<h3 class=wb-section-kicker>Parameters</h3>"
+        + _copy_btn("data-copy-drawer-params", title="Copy parameters")
+        + "</div>"
         "<pre class=op-log data-drawer-params hidden></pre>"
-        "<h3 class=wb-section-kicker>Unified diff</h3>"
+        "<div class=wb-code-head><h3 class=wb-section-kicker>Unified diff</h3>"
+        + _copy_btn("data-copy-drawer-diff", title="Copy unified diff")
+        + "</div>"
         "<pre class='wb-diff is-drawer' data-drawer-diff></pre>"
         "</div></dialog>"
         "<dialog class='op-dialog op-drawer wb-drawer' id=audit-drawer>"
