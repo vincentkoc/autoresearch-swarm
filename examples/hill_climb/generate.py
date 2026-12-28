@@ -120,35 +120,17 @@ def synthetic_run(name: str, scores: list[float], interval: float) -> JsonObject
     return snapshot
 
 
-def main() -> None:
-    runs = [
-        synthetic_run("synthetic-run-A", [3.3, 3.2, 3.4, 3.0, 3.1, 2.9, 2.7, 2.8, 2.6, 2.65], 0.7),
-        synthetic_run(
-            "synthetic-run-B", [3.3, 3.4, 3.15, 3.2, 3.05, 3.1, 2.95, 2.9, 3.0, 2.8], 1.0
-        ),
-    ]
-    output = Path(__file__).with_name("synthetic-demo.svg")
-    output.write_text(
-        render_hill_climb_svg(
-            runs,
-            comparison_digest="synthetic-shared-contract",
-            metric=MetricDefinition(name="validation_loss", unit="nats", direction="minimize"),
-            title="SYNTHETIC DEMO · comparable research runs",
-            labels=("Synthetic search A", "Synthetic search B"),
-        ),
-        encoding="utf-8",
-    )
-    print(output)
-    html = output.with_suffix(".html")
+def cockpit_campaign(count: int = 48) -> JsonObject:
+    """The cockpit demo campaign after its first `count` trials."""
     campaign = synthetic_run(
         "synthetic-run-A",
-        [3.4 - 0.85 * (1 - math.exp(-i / 12)) + (0.15 if i % 4 == 2 else 0) for i in range(48)],
+        [3.4 - 0.85 * (1 - math.exp(-i / 12)) + (0.15 if i % 4 == 2 else 0) for i in range(count)],
         0.2,
     )
     best = 0
     candidates = campaign["research"]["candidates"]["items"]
     observations = campaign["recent_evaluations"]
-    for i in range(1, 48):
+    for i in range(1, count):
         candidates[i]["parent_ids"] = [candidates[best]["id"]]
         if (
             observations[i]["primary_metric"]["value"]
@@ -191,6 +173,30 @@ def main() -> None:
             ],
         },
     }
+    return campaign
+
+
+def main() -> None:
+    runs = [
+        synthetic_run("synthetic-run-A", [3.3, 3.2, 3.4, 3.0, 3.1, 2.9, 2.7, 2.8, 2.6, 2.65], 0.7),
+        synthetic_run(
+            "synthetic-run-B", [3.3, 3.4, 3.15, 3.2, 3.05, 3.1, 2.95, 2.9, 3.0, 2.8], 1.0
+        ),
+    ]
+    output = Path(__file__).with_name("synthetic-demo.svg")
+    output.write_text(
+        render_hill_climb_svg(
+            runs,
+            comparison_digest="synthetic-shared-contract",
+            metric=MetricDefinition(name="validation_loss", unit="nats", direction="minimize"),
+            title="SYNTHETIC DEMO · comparable research runs",
+            labels=("Synthetic search A", "Synthetic search B"),
+        ),
+        encoding="utf-8",
+    )
+    print(output)
+    html = output.with_suffix(".html")
+    campaign = cockpit_campaign()
     html.write_text(
         render_report_html(
             [campaign],
@@ -203,6 +209,18 @@ def main() -> None:
         encoding="utf-8",
     )
     print(html)
+    # The same campaign three trials earlier: the live shell proof swaps it for the full one.
+    html.with_name("synthetic-demo-earlier.html").write_text(
+        render_report_html(
+            [cockpit_campaign(45)],
+            comparison_digest="synthetic-shared-contract",
+            metric=MetricDefinition(name="validation_loss", unit="nats", direction="minimize"),
+            title="SYNTHETIC DEMO · campaign cockpit",
+            labels=("Synthetic loss optimization",),
+            project_repository="https://github.com/vincentkoc/autoresearch-swarm",
+        ),
+        encoding="utf-8",
+    )
     html.with_name("synthetic-comparison.html").write_text(
         render_report_html(
             runs,

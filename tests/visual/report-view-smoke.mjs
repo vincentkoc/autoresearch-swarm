@@ -1,6 +1,6 @@
 // Real-browser qualification of the synthetic report only. Node 22+, no npm packages.
 import assert from 'node:assert/strict';
-import {serviceOpenAccessSmoke, serviceReviewSmoke} from './service-review-smoke.mjs';
+import {serviceLiveSmoke, serviceOpenAccessSmoke, serviceReviewSmoke} from './service-review-smoke.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -20,7 +20,7 @@ const title = 'SYNTHETIC DEMO · campaign cockpit';
 const controller = new AbortController();
 const { signal } = controller;
 let viewportWidth = 1440;
-const deadline = setTimeout(() => controller.abort(new Error('Browser smoke exceeded 90s')), 90_000);
+const deadline = setTimeout(() => controller.abort(new Error('Browser smoke exceeded 150s')), 150_000);
 const interrupt = () => controller.abort(new Error('Browser smoke interrupted'));
 process.once('SIGINT', interrupt);
 process.once('SIGTERM', interrupt);
@@ -293,6 +293,7 @@ async function testChart(cdp, width) {
         .map(item => [...item.childNodes].filter(node => node.nodeType === 3)
           .map(node => node.textContent).join('')),
       selection: plot.querySelectorAll('[data-series=recorded-selection]').length,
+      keyTitle: document.querySelector('[data-panel=overview] .chart-key > span[title]')?.title,
     };
   })()`);
   assert.equal(chart.aspect, 'none');
@@ -321,8 +322,10 @@ async function testChart(cdp, width) {
   assert.deepEqual(chart.labels.map(label => label.split(' ')[0]), ['best', 'baseline']);
   assert.ok(chart.inside, 'Axis and series labels stay inside the viewport');
   assert.ok(chart.nonScaling, 'Strokes keep their width when the plot stretches');
+  // One entry per provider:model; the full operator name stays in the tooltip.
   assert.deepEqual(chart.key, ['Best observed', 'Baseline',
-    'llm-code-diff@openrouter:anthropic/claude-sonnet'], 'Key in the chart head');
+    'openrouter:anthropic/claude-sonnet'], 'Key in the chart head');
+  assert.equal(chart.keyTitle, 'llm-code-diff@openrouter:anthropic/claude-sonnet');
   assert.equal(chart.selection, 0, 'No selection trace without recorded selections');
 }
 
@@ -913,11 +916,29 @@ async function main() {
     await cdp.evaluate("document.querySelector('#disconnect').click()");
     assert.equal(await cdp.evaluate("document.querySelector('iframe').hasAttribute('srcdoc')"), false);
     assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), [], 'Shell CSP and page errors');
+    // The standalone shell keeps its chosen theme across a reload, and nothing else.
+    await cdp.evaluate(`{ const theme = document.querySelector('#swarm-theme');
+      theme.value = 'ink'; theme.dispatchEvent(new Event('change')); }`);
+    const reloaded = await cdp.send('Page.navigate', {url});
+    await waitUntil(() => cdp.loaded.has(reloaded.loaderId), 'Campaign shell reload');
+    const sticky = await cdp.evaluate(`({
+      ink: document.body.classList.contains('overprint-ink'),
+      theme: document.querySelector('#swarm-theme').value,
+      token: document.querySelector('#token').value,
+      keys: Object.keys(localStorage),
+      prefs: JSON.parse(localStorage.getItem('swarm-workbench-prefs')),
+    })`);
+    assert.deepEqual(sticky, {ink: true, theme: 'ink', token: '', keys: ['swarm-workbench-prefs'],
+      prefs: {theme: 'ink', tab: 'overview'}}, 'Standalone theme persists');
+    assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), [], 'Reloaded shell errors');
     assert.deepEqual(cdp.errors, [], 'No browser exceptions');
     await serviceReviewSmoke(cdp,
       await readFile(new URL('synthetic-service-shell.html', demo), 'utf8'), report, waitUntil);
     await serviceOpenAccessSmoke(cdp,
       await readFile(new URL('synthetic-service-open-shell.html', demo), 'utf8'), report, waitUntil);
+    await serviceLiveSmoke(cdp,
+      await readFile(new URL('synthetic-service-shell.html', demo), 'utf8'), report,
+      await readFile(new URL('synthetic-demo-earlier.html', demo), 'utf8'), waitUntil);
     console.log(`PASS: synthetic report, desktop/mobile layout, dual campaign views, generation decay, selection, no exceptions; PNGs: ${fileURLToPath(output)}`);
   } finally {
     cdp?.socket.close();
