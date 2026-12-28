@@ -51,9 +51,13 @@ uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
 
 ## Изучите результаты
 
-На [странице кампании](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) можно посмотреть оценки, родословные кандидатов и историю действий. Проследите связи на [графе экспериментов](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md), чтобы узнать, от какого кандидата унаследовано изменение. Связь указывает на происхождение, а не на улучшение результата. В этом [примере](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory) собраны 600 синтетических записей из шести областей исследований.
+В этой демонстрационной [кампании](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md) четыре модели предлагают изменения в обучении символьной языковой модели. Цвет точки показывает, какая модель предложила изменение. В рейтинге используются те же цвета. Оценки смоделированы для демонстрации интерфейса и не отражают реальное качество моделей.
 
-![Синтетические эксперименты расположены по кругу, родственные кандидаты соединены линиями](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![График потерь на валидационной выборке с отдельным цветом для каждой из четырёх моделей и пять лучших вариантов обучения](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+Изучите [граф экспериментов](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md) на [примере из 600 записей](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory).
 
 ## Разработка
 

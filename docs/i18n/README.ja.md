@@ -51,9 +51,13 @@ uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
 
 ## 結果を詳しく見る
 
-[キャンペーン画面](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md)にはスコア、候補の系譜、実行状況が表示されます。[実験グラフ](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md)でリンクをたどると、どの候補をもとに変更が加えられたかがわかります。リンクが示すのは候補の親子関係であり、性能の向上ではありません。この[サンプル](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory)には、6 つの研究分野にわたる 600 件の模擬実験データが含まれています。
+この[キャンペーン](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/campaign-view.md)は、4 つのモデルが文字単位の言語モデルの学習方法を提案する様子をシミュレートしたものです。各点の色は提案元のモデルを表し、ランキングでも同じ色を使っています。スコアは画面の説明用で、モデルの実際の性能を示すものではありません。
 
-![模擬実験を円形に配置し、関連する候補同士を線で結んだグラフ](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/symmetric-ring.png)
+GPT-5.4 · Claude Sonnet 4.6 · Gemini 3.1 Pro · DeepSeek V4 Flash
+
+![4 つのモデルを色分けした検証損失のグラフと上位 5 件の学習レシピ](https://raw.githubusercontent.com/vincentkoc/autoresearch-swarm/main/docs/images/campaign-overview.png)
+
+[600 件のサンプルデータ](https://github.com/vincentkoc/autoresearch-swarm/tree/main/examples/graph_inventory)で[実験グラフ](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/experiment-graph.md)を確認できます。
 
 ## 開発
 

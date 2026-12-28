@@ -1,43 +1,37 @@
 # Campaign view
 
-The campaign workspace is the only HTML view: About on the left, the scored
-experiment view in the center, and leaderboard/activity on the right.
-Resize or collapse either sidebar. Drag a divider between sidebar sections to
-change their heights. Focus a divider and use arrow keys to resize it; Enter on
-a vertical divider toggles its sidebar. Sidebar widths and section sizes are
-saved locally and reused by the standalone inventory graph on the same origin.
-**Reset panels** restores the defaults. On small screens, panels stack and
-dividers are hidden. Click or keyboard-select a graph point to inspect the exact
-candidate and score.
+## Read a campaign
 
-## Hill climb / Graph
+**Overview** opens with the best observed score, trial count, elapsed time and
+leaderboard. This example shows four models proposing changes to a character
+language model’s training recipe. The 48 trial scores are synthetic, not
+a comparison of model performance.
 
-The center opens on **Hill climb**. Switch to **Graph** in the same workspace;
-About, leaderboard, activity and resized/collapsed sidebars remain in place.
-The tabs support Left/Right and Home/End keyboard navigation.
+![Four model colors on the loss chart and the Top 5 training recipes](images/campaign-overview.png)
 
-- **Hill climb** plots individual eligible evaluation receipts chronologically by
-  controller commit time, with an independent running-best step curve for the
-  selected campaign. Minimize/maximize follows the declared metric. Switching
-  campaigns switches the curve, baseline and provenance together: runs are never
-  pooled. The last best holds to capture time without inventing another evaluation.
-  Original baselines, excluded receipts, missing timing and incomplete captures
-  remain explicit. No candidate-order chronology is substituted for missing times.
-- **Graph** draws arrows only from captured parent IDs to their children; it never
-  connects adjacent observations or infers parentage from scores. The score axis
-  retains unscored candidates on a separate rail. Nonselected edges fade by
-  generation age: maximum captured depth minus child depth, where depth is the
-  longest known parent path. Opacity is `max(0.08, 0.5 × 0.8^age)`.
-  The initial qualified-selection/best-observed ancestry stays bright. Selecting
-  a point highlights only its captured ancestors at 0.95 opacity; this is inspection,
-  not promotion. Cycles suppress ancestry highlighting and generation-age inference.
-  Missing parents and truncated parent lists are disclosed, never reconstructed.
+Each dot represents a measurement. In this example, each model uses a distinct
+operator. The legend, chart and leaderboard use the same colors: GPT-5.4 in
+blue, Claude Sonnet 4.6 in lilac, Gemini 3.1 Pro in green and DeepSeek V4 Flash
+in gold. Orange marks the seed. Colors are assigned per report, not permanent
+brand colors.
+
+`cosine-warmup` leads the **Top 5** with a validation loss of 2.55. This is the
+best observed result, not a confirmed winner.
+The step line tracks the best score seen
+so far. Select a dot to inspect that candidate without changing the selection.
+
+- **Trials & diffs** lets you compare two candidates and inspect any recorded
+  patches. A parameter-only run may have no code diff.
+- **Lineage** traces recorded parent links across generations. A link records
+  ancestry, not a score improvement. Missing parents are not inferred.
+- **Brain** shows the search notes and versions of `program.md` when recorded.
+
+The [experiment inventory](experiment-graph.md) is a separate graph browser.
 
 The reusable Python API remains
 `research_swarm.swarm.report.view.render_report_html(snapshots,
 comparison_digest=..., metric=..., labels=..., project_repository=...)`.
-No new data field or mode argument is required; both views use the same bounded
-snapshot and exact comparison/metric selection. Live adapters can render new
+The views share a bounded snapshot and the same comparison and metric. Live adapters can render new
 captures with this API without changing training, scheduling or controller state.
 
 ## Serve with the existing API
@@ -55,10 +49,10 @@ Disconnect clears the credential and displayed evidence; reloading requires
 reconnecting. Remote deployments should use their existing authenticated TLS
 ingress.
 
-The browser follows every page of the workspace-scoped campaign list. A
-single campaign loads directly; multiple campaigns appear in the picker.
+The picker loads up to 100 campaigns at a time. Choose **More campaigns**
+to load the next page when available.
 An empty store shows an empty state. Select a campaign to update the entire
-workspace, not just its graph. If captured evidence contains multiple comparison
+workspace. If captured evidence contains multiple comparison
 cohorts, a second selector keeps their scores separate. For a multi-fidelity
 campaign, choose a fidelity to see its trial scores, running best, leaderboard
 and recorded selections. The browser and local report command initially use the
@@ -84,12 +78,11 @@ research report view --file report.json \
 
 Open the file directly. A single export loads as-is, without a server or
 credential. Multiple explicitly supplied reports use a local picker and switch
-About, graph, leaderboard and activity together. File exports do not discover
+the chart, trials, leaderboard and lineage together. File exports do not discover
 other campaigns or make network requests.
 
 Add `--project-repository https://github.com/OWNER/REPO` when a captured export
-should link its main project in About. The Swarm repository link is always
-present. Repository attribution is never guessed.
+should link to its main project. Repository attribution is never guessed.
 
 The standalone `report plot` SVG export remains a compatibility utility; it is
-separate from the two modes inside the campaign workspace.
+separate from the interactive campaign workspace.

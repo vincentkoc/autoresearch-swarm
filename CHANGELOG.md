@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show a color-coded multi-model campaign in all eight READMEs and update the view guide.
+
 - Refresh the README with a CPU walkthrough, a CLI reference and seven translations.
 
 - Add an authenticated service Evidence viewer for full candidate payloads, paged trial
