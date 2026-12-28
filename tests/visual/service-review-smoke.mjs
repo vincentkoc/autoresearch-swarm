@@ -196,6 +196,8 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     async function openEvidence() {
       await cdp.evaluate("document.querySelector('#settings-open').click()");
       await waitUntil(() => cdp.evaluate("document.querySelector('#settings-drawer').open"),'Settings open');
+      await cdp.evaluate(`Promise.all(document.querySelector('#settings-drawer').getAnimations()
+        .map(a => a.finished.catch(() => {}))).then(() => true)`);
       await clickVisible('#evidence-open');
       await waitUntil(() => cdp.evaluate("!document.querySelector('#settings-drawer').open"),
         'Settings closes behind evidence');
