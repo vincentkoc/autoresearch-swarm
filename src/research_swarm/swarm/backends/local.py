@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
@@ -281,9 +281,12 @@ class LocalBackend:
         device: str = "cpu",
         data_dir: Path | None = None,
         apply_diff: bool = False,
+        base_env: Mapping[str, str] | None = None,
     ) -> None:
         if type(apply_diff) is not bool:
             raise ValueError("apply_diff must be a boolean")
+        # None inherits this process's environment; a mapping replaces it entirely.
+        self._base_env = None if base_env is None else dict(base_env)
         self._slots = Slots(slots)
         self._apply_diff = apply_diff
         self._env = _device_env(device)
@@ -321,7 +324,7 @@ class LocalBackend:
         )
         trial.write_text(json.dumps(asdict(attempt.trial), allow_nan=False), encoding="utf-8")
         env = {
-            **os.environ,
+            **(os.environ if self._base_env is None else self._base_env),
             **self._env,
             "SWARM_TRIAL": str(trial),
             "SWARM_ATTEMPT_ID": attempt.attempt_id,

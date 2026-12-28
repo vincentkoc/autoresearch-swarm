@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -207,11 +208,47 @@ def parser() -> argparse.ArgumentParser:
         "--quiet", action="store_true", help="Suppress live progress lines on stderr"
     )
     remote_worker = swarm_commands.add_parser(
-        "worker", help="Run a locally configured workload for an HTTP campaign"
+        "worker",
+        help="Run a locally configured workload for an HTTP campaign, "
+        "or pull remote runner trials from a shared service with --service",
     )
-    remote_worker.add_argument("spec", type=Path)
-    remote_worker.add_argument("--worker-id", required=True)
+    remote_worker.add_argument("spec", type=Path, nargs="?")
+    remote_worker.add_argument(
+        "--worker-id", help="Stable worker identity (default with --service: host and platform)"
+    )
     remote_worker.add_argument("--once", action="store_true", help="Attempt one claim and exit")
+    remote_worker.add_argument(
+        "--service", help="Shared service URL; pull trials for a remote runner profile"
+    )
+    remote_worker.add_argument("--project", help="Service project ID (with --service)")
+    remote_worker.add_argument("--runner", help="Remote runner profile ID (with --service)")
+    remote_worker.add_argument(
+        "--repo",
+        type=Path,
+        help="Local git clone holding the campaign's pinned commit (with --service)",
+    )
+    remote_worker.add_argument(
+        "--labels",
+        action="append",
+        default=[],
+        help="Extra capability labels, comma separated; the host label such as "
+        "macos-arm64 is always sent",
+    )
+    remote_worker.add_argument(
+        "--provider-base-url",
+        action="append",
+        default=[],
+        metavar="PROVIDER=URL",
+        help="Worker-local endpoint for a model provider, e.g. openai=http://127.0.0.1:8080/v1",
+    )
+    remote_worker.add_argument(
+        "--cache-dir",
+        type=Path,
+        help="Private workspace cache (default: ~/.cache/research-swarm/worker)",
+    )
+    remote_worker.add_argument(
+        "--poll-seconds", type=float, default=2.0, help="Idle claim interval (with --service)"
+    )
     from research_swarm.swarm.agents import add_arguments
 
     add_arguments(swarm_commands.add_parser("advise", help="Request campaign advice"))
@@ -532,6 +569,59 @@ def _cmd_service(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_service_worker(args: argparse.Namespace) -> int:
+    import socket
+
+    from research_swarm.service.remote import platform_label
+    from research_swarm.service.remote_worker import (
+        WorkerRejected,
+        WorkerSettings,
+        run_service_worker_until_signal,
+    )
+
+    if args.spec is not None or args.controller or args.state_dir:
+        raise ValueError("--service workers take no SPEC, --controller or --state-dir")
+    if not args.project or not args.runner or args.repo is None:
+        raise ValueError("--service workers require --project, --runner and --repo")
+    host = platform_label()
+    extra = [label.strip() for item in args.labels for label in item.split(",") if label.strip()]
+    labels = tuple(dict.fromkeys([host, *extra]))
+    worker_id = args.worker_id or re.sub(
+        r"[^A-Za-z0-9._-]+", "-", f"{socket.gethostname().split('.')[0]}-{host}"
+    ).strip("-.")
+    base_urls: dict[str, str] = {}
+    for item in args.provider_base_url:
+        provider, sep, url = item.partition("=")
+        if not sep or not provider.strip() or not url.strip():
+            raise ValueError("--provider-base-url takes PROVIDER=URL")
+        base_urls[provider.strip()] = url.strip()
+    cache_dir = (
+        args.cache_dir
+        if args.cache_dir is not None
+        else Path.home() / ".cache" / "research-swarm" / "worker"
+    )
+    settings = WorkerSettings(
+        service=args.service,
+        project_id=args.project,
+        runner_id=args.runner,
+        worker_id=worker_id,
+        repo=args.repo.expanduser().absolute(),
+        cache_dir=cache_dir.expanduser().absolute(),
+        token=_token(args.token_file) if args.token_file else None,
+        labels=labels,
+        poll_seconds=args.poll_seconds,
+        provider_base_urls=base_urls,
+    )
+    try:
+        ran = asyncio.run(run_service_worker_until_signal(settings, once=args.once))
+    except WorkerRejected as error:
+        raise ValueError(str(error)) from error
+    except httpx.HTTPStatusError as error:
+        raise ValueError(f"Worker request returned HTTP {error.response.status_code}") from error
+    _emit_json({"worker_id": worker_id, "labels": list(labels), "ran": ran})
+    return 0
+
+
 def _cmd_swarm(args: argparse.Namespace) -> int:
     if args.swarm_action == "advise":
         from research_swarm.swarm.agents import advise
@@ -540,8 +630,15 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         result = asyncio.run(advise(_database(args), args))
         _emit_json(result)
         return 0 if result["status"] == "ok" else 3
+    if args.swarm_action == "worker" and args.service:
+        return _cmd_service_worker(args)
     if args.swarm_action == "worker":
         from research_swarm.swarm.http_worker import run_worker
+
+        if args.spec is None or args.project or args.runner or args.repo:
+            raise ValueError("Supply a campaign SPEC, or --service with --project and --runner")
+        if not args.worker_id:
+            raise ValueError("A campaign worker requires --worker-id")
 
         if args.state_dir or not args.controller or not args.token_file:
             raise ValueError("Remote worker requires --controller and --token-file")
