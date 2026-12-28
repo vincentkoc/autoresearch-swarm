@@ -20,34 +20,12 @@ from typing import Any
 from research_swarm.service.config import ProjectProfile, RunnerProfile, validate_campaign_id
 from research_swarm.swarm.diff import validate_relative_path
 from research_swarm.swarm.private_files import private_state_directory, sync_directory
+from research_swarm.swarm.workspace_files import WORKSPACE_IGNORED_NAMES as _IGNORED_NAMES
+from research_swarm.swarm.workspace_files import is_live_database_file as _is_live_db_file
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _SHA256_REV_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
-_IGNORED_NAMES = frozenset(
-    {".git", ".venv", "node_modules", ".research", "__pycache__", ".openclaw"}
-)
-_LIVE_DB_SUFFIXES = (
-    ".sqlite",
-    ".sqlite-wal",
-    ".sqlite-shm",
-    ".sqlite-journal",
-    ".sqlite3",
-    ".sqlite3-wal",
-    ".sqlite3-shm",
-    ".sqlite3-journal",
-    ".db",
-    ".db-wal",
-    ".db-shm",
-    ".db-journal",
-    ".wal",
-    ".shm",
-)
 _MAX_ARCHIVE_STREAM_BYTES = 2 * 1024 * 1024 * 1024
-
-
-def _is_live_db_file(name: str) -> bool:
-    lower = name.lower()
-    return lower.endswith(_LIVE_DB_SUFFIXES)
 
 
 def _git_env(repo: Path) -> dict[str, str]:
@@ -210,12 +188,12 @@ def _stage_git_commit(
             parts = PurePosixPath(rel).parts
             if any(part in _IGNORED_NAMES for part in parts):
                 continue
-            if _is_live_db_file(parts[-1]):
-                excluded_db += 1
-                continue
             if member.isdir():
                 target_dir = dest_root.joinpath(*parts)
                 target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                continue
+            if _is_live_db_file(parts[-1]):
+                excluded_db += 1
                 continue
             if not member.isreg() or member.issym() or member.islnk():
                 raise ValueError(f"Unsafe archive entry (non-regular file or link): {rel!r}")

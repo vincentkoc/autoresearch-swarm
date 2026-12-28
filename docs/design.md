@@ -227,6 +227,23 @@ The local backend removes its temporary trial envelope and output files
 after it reads the result. A workload that needs a persistent checkpoint
 writes it to a durable project path.
 
+### Local diff workspaces
+
+With local `apply_diff` execution, each attempt gets a full copied task tree before
+its diff is applied, including baseline attempts without a diff. Unchanged
+evaluators and helper modules remain in the trial tree when they resolve
+`__file__` to locate imports or source files. A symlink overlay is not safe here:
+resolving an unchanged evaluator would otherwise select the unmodified source.
+Cache/environment exclusions and the service staging policy for database-named
+files (`.sqlite`, `.sqlite3`, `.db`) and journal suffixes apply to trial workspaces.
+These files are excluded rather than copied. Copies cost time and disk
+proportional to the included task tree; keep large immutable datasets outside it
+and use `SWARM_DATA` where appropriate, including read-only database datasets.
+Source-provided symlinks are preserved, but patches through a directory symlink
+escaping the copied tree are rejected without modifying the source,
+and absolute references to original files are not rewritten: this is workspace
+materialization, not an OS sandbox. Shared-service staging rejects source symlinks.
+
 ### Warm worker protocol
 
 When `options.backend.warm: true` is set (or `research_swarm.swarm.backends.warm:from_spec`

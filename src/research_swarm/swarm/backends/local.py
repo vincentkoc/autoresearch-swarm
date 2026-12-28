@@ -20,6 +20,8 @@ from research_swarm.swarm.backends.capacity import Slots
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Result
 from research_swarm.swarm.process import run_async
 from research_swarm.swarm.resources import workload_started
+from research_swarm.swarm.workspace_files import WORKSPACE_IGNORED_NAMES as _WORKSPACE_IGNORED_NAMES
+from research_swarm.swarm.workspace_files import is_live_database_file
 
 if TYPE_CHECKING:
     from research_swarm.swarm.backends.warm import WarmBackend
@@ -100,11 +102,6 @@ def _numbers(path: Path) -> dict[str, float]:
     return {key: float(value) for key, value in values.items()}
 
 
-_WORKSPACE_IGNORED_NAMES = frozenset(
-    {".git", ".venv", "node_modules", ".research", "__pycache__", ".openclaw"}
-)
-
-
 def _parse_metric_regex(pattern: str, metric_name: str, logs: Sequence[str]) -> dict[str, float]:
     compiled = re.compile(pattern, re.MULTILINE)
     combined = "\n".join(logs)
@@ -149,7 +146,9 @@ def _build_symlink_overlay(
     with os.scandir(source_dir) as entries:
         for entry in entries:
             name = entry.name
-            if name in _WORKSPACE_IGNORED_NAMES:
+            if name in _WORKSPACE_IGNORED_NAMES or (
+                not entry.is_dir(follow_symlinks=False) and is_live_database_file(name)
+            ):
                 continue
             if is_temp_parent and name == temp_name:
                 continue
@@ -196,8 +195,10 @@ def _prepare_workspace(
         for raw_path in _extract_diff_paths(diff_text):
             rel_path = _validate_relative_path(raw_path)
             parts = PurePosixPath(rel_path).parts
-            if any(part in _WORKSPACE_IGNORED_NAMES for part in parts) or (
-                source_is_temp_parent and parts[0] == temp_name
+            if (
+                any(part in _WORKSPACE_IGNORED_NAMES for part in parts)
+                or is_live_database_file(parts[-1])
+                or (source_is_temp_parent and parts[0] == temp_name)
             ):
                 raise ValueError(f"diff target {rel_path!r} does not exist in workspace")
             cur = source_root
@@ -219,8 +220,16 @@ def _prepare_workspace(
     if copy_all:
 
         def _ignore(directory: str, names: list[str]) -> set[str]:
-            ignored = {name for name in names if name in _WORKSPACE_IGNORED_NAMES}
-            if Path(directory).resolve() == temp_parent and temp_name in names:
+            dir_path = Path(directory)
+            ignored: set[str] = set()
+            for name in names:
+                if name in _WORKSPACE_IGNORED_NAMES:
+                    ignored.add(name)
+                elif is_live_database_file(name):
+                    entry_path = dir_path / name
+                    if entry_path.is_symlink() or not entry_path.is_dir():
+                        ignored.add(name)
+            if dir_path.resolve() == temp_parent and temp_name in names:
                 ignored.add(temp_name)
             return ignored
 
@@ -241,6 +250,8 @@ def _prepare_workspace(
         for rel_path, new_content in patched.items():
             if new_content != base_files.get(rel_path):
                 target = workspace_root / PurePosixPath(rel_path)
+                if not target.parent.resolve().is_relative_to(workspace_root):
+                    raise ValueError(f"diff target {rel_path!r} escapes copied workspace")
                 if target.is_symlink():
                     target.unlink()
                 target.write_text(new_content, encoding="utf-8")
@@ -331,7 +342,13 @@ class LocalBackend:
             candidate_diff = attempt.trial.candidate.diff
             try:
                 await asyncio.to_thread(
-                    _prepare_workspace, Path(spec.task_dir), workspace, candidate_diff
+                    # Unchanged evaluators/helpers must stay in the trial tree when
+                    # they resolve __file__; overlay symlinks bypass candidate edits.
+                    _prepare_workspace,
+                    Path(spec.task_dir),
+                    workspace,
+                    candidate_diff,
+                    copy_all=True,
                 )
             except (OSError, ValueError, UnicodeDecodeError) as error:
                 prefix = (

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import sqlite3
 import sys
 import threading
 import time
@@ -138,6 +139,76 @@ async def test_apply_diff_patches_multifile_project_in_isolation(tmp_path: Path)
     assert not (project / "dirty_artifact.txt").exists()
 
 
+@pytest.mark.parametrize("enable_via", ["spec", "options", "backend"])
+async def test_unchanged_resolved_evaluator_observes_candidate(
+    tmp_path: Path, enable_via: str
+) -> None:
+    project = tmp_path / "project"
+    (project / "harness").mkdir(parents=True)
+    (project / "pkg").mkdir()
+    original = "VALUE = 1\n"
+    (project / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (project / "pkg" / "target.py").write_text(original, encoding="utf-8")
+    helper = (
+        "from pathlib import Path\n"
+        "def read_target():\n"
+        "    root = Path(__file__).resolve().parent\n"
+        "    return int((root / 'target.py').read_text().split('=')[1])\n"
+    )
+    (project / "pkg" / "helper.py").write_text(helper, encoding="utf-8")
+    evaluator = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        "root = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(root))\n"
+        "from pkg.target import VALUE\n"
+        "from pkg.helper import read_target\n"
+        "print(f'score={VALUE + read_target()}')\n"
+    )
+    (project / "harness" / "eval.py").write_text(evaluator, encoding="utf-8")
+    spec = CampaignSpec(
+        campaign_id="resolved-evaluator",
+        metric="score",
+        direction="maximize",
+        command=(sys.executable, "harness/eval.py"),
+        task_dir=str(project),
+        max_trials=3,
+        max_workers=3,
+        apply_diff=enable_via == "spec",
+        options={"backend": {"apply_diff": True}} if enable_via == "options" else {},
+        metric_regex=r"score=([0-9]+)",
+        trial_timeout_seconds=10,
+    )
+    backend = LocalBackend(3, apply_diff=enable_via == "backend")
+    candidates = [
+        Candidate(candidate_id="baseline"),
+        Candidate(candidate_id="two", diff=_unified_diff("pkg/target.py", original, "VALUE = 2\n")),
+        Candidate(
+            candidate_id="three", diff=_unified_diff("pkg/target.py", original, "VALUE = 3\n")
+        ),
+    ]
+    results = await asyncio.gather(
+        *(
+            backend.execute(
+                spec,
+                _make_attempt(
+                    candidate, campaign_id=spec.campaign_id, trial_id=candidate.candidate_id
+                ),
+            )
+            for candidate in candidates
+        )
+    )
+    assert [result.status for result in results] == ["ok", "ok", "ok"]
+    assert [result.metrics for result in results] == [
+        {"score": 2.0},
+        {"score": 4.0},
+        {"score": 6.0},
+    ]
+    assert (project / "pkg" / "target.py").read_text(encoding="utf-8") == original
+    assert (project / "pkg" / "helper.py").read_text(encoding="utf-8") == helper
+    assert (project / "harness" / "eval.py").read_text(encoding="utf-8") == evaluator
+
+
 async def test_symlink_overlay_workspace_preserves_symlinks_and_isolates_patches(
     tmp_path: Path,
 ) -> None:
@@ -206,21 +277,22 @@ async def test_symlink_overlay_workspace_preserves_symlinks_and_isolates_patches
     assert patched_target.read_text(encoding="utf-8") == new_deep
     assert (project / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == orig_deep
 
-    # 3. End-to-end execution with untouched symlinked entrypoint importing patched nested module.
+    # 3. Execute this explicitly prepared overlay; the diff backend now uses full copies.
     spec = CampaignSpec(
         campaign_id="overlay-e2e",
         metric="score",
         direction="maximize",
-        command=(sys.executable, "train.py"),
-        task_dir=str(project),
+        command=(
+            sys.executable,
+            "-c",
+            "import runpy; runpy.run_path('train.py', run_name='__main__')",
+        ),
+        task_dir=str(ws_patch),
         max_trials=2,
         max_workers=1,
-        apply_diff=True,
         metric_regex=r"score:\s*([0-9.]+)",
     )
-    res = await LocalBackend(1).execute(
-        spec, _make_attempt(Candidate(candidate_id="overlay-c1", diff=deep_diff))
-    )
+    res = await LocalBackend(1).execute(spec, _make_attempt(Candidate(candidate_id="overlay-c1")))
     assert res.status == "ok", res.error
     assert res.metrics == {"score": 50.0}
     assert (project / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == orig_deep
@@ -246,6 +318,108 @@ async def test_symlink_overlay_workspace_preserves_symlinks_and_isolates_patches
     assert not (ws_full / "README.md").is_symlink()
     assert (ws_full / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == new_deep
     assert (project / "pkg" / "sub" / "deep.py").read_text(encoding="utf-8") == orig_deep
+
+
+@pytest.mark.parametrize(
+    "alias_kind", ["absolute-directory", "relative-directory", "absolute-file"]
+)
+async def test_copied_workspace_never_patches_source_through_symlinks(
+    tmp_path: Path, alias_kind: str
+) -> None:
+    project = tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    original = "VALUE = 1\n"
+    source_target = project / "pkg" / "target.py"
+    source_target.write_text(original, encoding="utf-8")
+    if alias_kind == "absolute-file":
+        (project / "alias.py").symlink_to(source_target)
+        relative_target = "alias.py"
+    else:
+        (project / "alias").symlink_to(
+            project / "pkg" if alias_kind == "absolute-directory" else "pkg",
+            target_is_directory=True,
+        )
+        relative_target = "alias/target.py"
+    spec = CampaignSpec(
+        campaign_id="copied-symlinks",
+        metric="score",
+        direction="maximize",
+        command=(
+            sys.executable,
+            "-c",
+            f"exec(open({relative_target!r}).read()); print(f'score={{VALUE}}')",
+        ),
+        task_dir=str(project),
+        max_trials=1,
+        max_workers=1,
+        apply_diff=True,
+        metric_regex=r"score=([0-9]+)",
+    )
+    result = await LocalBackend(1).execute(
+        spec,
+        _make_attempt(
+            Candidate(
+                candidate_id="patched", diff=_unified_diff(relative_target, original, "VALUE = 2\n")
+            )
+        ),
+    )
+    if alias_kind == "absolute-directory":
+        assert result.status == "failed"
+        assert result.failure_class == "backend_setup"
+        assert result.error is not None and "escapes copied workspace" in result.error
+    else:
+        assert result.status == "ok", result.error
+        assert result.metrics == {"score": 2.0}
+    assert source_target.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("copy_all", [False, True])
+def test_workspace_excludes_open_database_and_journals(tmp_path: Path, copy_all: bool) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "target.py").write_text("VALUE = 1\n", encoding="utf-8")
+    for name in ("other.db", "other.db-journal", "state.sqlite3", "state.WAL", "state.SHM"):
+        (project / name).write_bytes(b"database-state")
+    connection = sqlite3.connect(project / "campaign.sqlite")
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE evidence (value INTEGER)")
+        connection.execute("INSERT INTO evidence VALUES (1)")
+        connection.commit()
+        assert (project / "campaign.sqlite-wal").exists()
+        workspace = _prepare_workspace(project, tmp_path / "workspace", None, copy_all=copy_all)
+        assert sorted(path.name for path in workspace.iterdir()) == ["target.py"]
+        assert connection.execute("SELECT value FROM evidence").fetchall() == [(1,)]
+        with pytest.raises(ValueError, match="does not exist in workspace"):
+            _prepare_workspace(
+                project,
+                tmp_path / "rejected",
+                _unified_diff("campaign.sqlite", "old\n", "new\n"),
+                copy_all=copy_all,
+            )
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("copy_all", [False, True])
+def test_workspace_preserves_directories_with_database_suffixes(
+    tmp_path: Path, copy_all: bool
+) -> None:
+    project = tmp_path / "project"
+    fixtures_dir = project / "fixtures.db"
+    fixtures_dir.mkdir(parents=True)
+    original = "VALUE = 1\n"
+    (fixtures_dir / "eval.py").write_text(original, encoding="utf-8")
+    (fixtures_dir / "ignored.db").write_bytes(b"database-state")
+    workspace = _prepare_workspace(
+        project,
+        tmp_path / "workspace",
+        _unified_diff("fixtures.db/eval.py", original, "VALUE = 2\n"),
+        copy_all=copy_all,
+    )
+    assert (workspace / "fixtures.db" / "eval.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert not (workspace / "fixtures.db" / "ignored.db").exists()
+    assert (fixtures_dir / "eval.py").read_text(encoding="utf-8") == original
 
 
 async def test_apply_diff_enabled_via_backend_options(tmp_path: Path) -> None:
