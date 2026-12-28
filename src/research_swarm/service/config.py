@@ -27,6 +27,10 @@ CAMPAIGN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 EvaluationMode = Literal["auto", "direct", "smoke", "calibrated"]
 ResourceKind = Literal["cpu", "gpu", "llm"]
+Execution = Literal["local", "remote"]
+# Reserved CampaignSpec option written by the service for remote runner profiles.
+REMOTE_EXECUTION_OPTION = "remote_execution"
+MAX_WORKER_LABELS = 16
 
 _FORBIDDEN_ENV_KEYS = frozenset(
     {
@@ -58,6 +62,19 @@ def validate_campaign_id(value: str) -> str:
             "without '..' traversal"
         )
     return value
+
+
+def validate_worker_labels(values: Any, label: str = "labels") -> tuple[str, ...]:
+    if isinstance(values, str) or not isinstance(values, (list, tuple)):
+        raise ValueError(f"{label} must be a list of capability labels")
+    if len(values) > MAX_WORKER_LABELS:
+        raise ValueError(f"{label} accepts at most {MAX_WORKER_LABELS} entries")
+    seen: list[str] = []
+    for value in values:
+        validate_identifier(value, "worker label")
+        if value not in seen:
+            seen.append(value)
+    return tuple(seen)
 
 
 def _token_verifier(token: str) -> str:
@@ -115,6 +132,10 @@ class RunnerProfile(BaseModel):
         default=64 * 1024 * 1024, ge=1024, le=2 * 1024 * 1024 * 1024
     )
     max_staging_files: StrictInt = Field(default=2000, ge=1, le=50_000)
+    # remote: the service keeps campaign state and search; enrolled workers pull trials,
+    # generate LLM proposals with their own credentials and evaluate them.
+    execution: Execution = "local"
+    worker_labels: tuple[str, ...] = ()
 
     @field_validator("runner_id")
     @classmethod
@@ -147,6 +168,94 @@ class RunnerProfile(BaseModel):
             re.compile(value, re.MULTILINE)
         return value
 
+    @field_validator("worker_labels", mode="before")
+    @classmethod
+    def _valid_worker_labels(cls, value: Any) -> tuple[str, ...]:
+        return validate_worker_labels(value, "worker_labels")
+
+    def model_post_init(self, __context: Any) -> None:
+        if REMOTE_EXECUTION_OPTION in self.options:
+            raise ValueError(f"Runner options key {REMOTE_EXECUTION_OPTION!r} is reserved")
+        if self.execution == "local":
+            if self.worker_labels:
+                raise ValueError("worker_labels require execution: remote")
+            return
+        if self.backend is not None or self.worker is not None:
+            raise ValueError("Remote runners execute on enrolled workers; remove backend/worker")
+        if self.panel_policy is not None or self.evaluation_mode == "calibrated":
+            raise ValueError("Remote runners do not support calibrated evaluation panels")
+        backend_options = self.options.get("backend", {})
+        if isinstance(backend_options, dict) and backend_options.get("warm"):
+            raise ValueError("Remote runners do not support warm backends")
+        if self.proposer not in (None, "queue"):
+            raise ValueError("Remote runners propose with search settings, not a proposer hook")
+        if any(key.startswith("audit_") for key in self.verify):
+            raise ValueError("Remote runners cannot audit promotions with a service-side model")
+        raw_search = self.options.get("search")
+        for search in (self.search, raw_search if isinstance(raw_search, dict) else {}):
+            _check_remote_search(search)
+
+
+# Search settings that would make the coordinator call a model, or would let the
+# service choose where a worker sends its own credentials.
+_REMOTE_SEARCH_FORBIDDEN = {
+    "scratchpad_interval": "scratchpad distillation calls a model on the service",
+    "evolve_program": "program evolution calls a model on the service",
+    "novelty_threshold": "novelty filtering runs inside service-side operators",
+}
+_REMOTE_PROVIDER_FIELDS = (
+    "host",
+    "port",
+    "base_url",
+    "api_key_env",
+    "agent_command",
+    "binary",
+    "extra_args",
+)
+
+
+def _check_remote_search(search: dict[str, Any]) -> None:
+    for key, reason in _REMOTE_SEARCH_FORBIDDEN.items():
+        if search.get(key) not in (None, False):
+            raise ValueError(f"Remote runners cannot set search.{key}: {reason}")
+    entries: list[tuple[str, Any]] = [("search", search)]
+    models = search.get("models")
+    if isinstance(models, list):
+        entries.extend((f"search.models[{i}]", entry) for i, entry in enumerate(models))
+    for label, entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for field in _REMOTE_PROVIDER_FIELDS:
+            if field in entry:
+                raise ValueError(
+                    f"Remote runners cannot set {label}.{field}; workers resolve provider "
+                    "endpoints and credentials from their own environment"
+                )
+        if entry.get("provider") == "agent":
+            raise ValueError(f"Remote runners cannot use the agent provider ({label})")
+
+
+class WorkerEnrollment(BaseModel):
+    """A pull worker allowed to claim remote trials for one project."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # One identity, or "*" for a pool of workers sharing this bearer.
+    worker_id: str
+    token_file: Path
+    # When set, a worker may only claim with labels drawn from this list.
+    labels: tuple[str, ...] | None = None
+
+    @field_validator("worker_id")
+    @classmethod
+    def _valid_worker_id(cls, value: str) -> str:
+        return value if value == "*" else validate_identifier(value, "worker_id")
+
+    @field_validator("labels", mode="before")
+    @classmethod
+    def _valid_labels(cls, value: Any) -> tuple[str, ...] | None:
+        return None if value is None else validate_worker_labels(value)
+
 
 class ProjectProfile(BaseModel):
     """Server-registered project scope, approved workspace and resource limits."""
@@ -175,6 +284,7 @@ class ProjectProfile(BaseModel):
     max_published_bytes: StrictInt = Field(
         default=256 * 1024 * 1024, ge=64 * 1024, le=4 * 1024 * 1024 * 1024
     )
+    workers: tuple[WorkerEnrollment, ...] = ()
 
     @field_validator("project_id")
     @classmethod
@@ -235,6 +345,8 @@ class ServiceConfig(BaseModel):
     poll_interval_seconds: FiniteFloat = Field(default=0.25, gt=0)
     shutdown_grace_seconds: FiniteFloat = Field(default=5.0, gt=0, le=300.0)
     lease_seconds: FiniteFloat = Field(default=30.0, gt=1.0, le=3600.0)
+    # Remote attempts without a heartbeat for this long are requeued under the same trial ID.
+    worker_lease_seconds: FiniteFloat = Field(default=60.0, gt=1.0, le=3600.0)
     admin_token_file: Path | None = None
     # Opt-out for trusted private networks only: every route acts with admin scope.
     require_auth: StrictBool = True
@@ -287,6 +399,25 @@ class ServiceConfig(BaseModel):
                 raise ValueError(
                     f"Project {project.project_id!r} default_metric is not in allowed_metrics"
                 )
+            remote = [
+                runner_id
+                for runner_id in project.allowed_runners
+                if self.runners[runner_id].execution == "remote"
+            ]
+            if remote and self.require_auth and not project.workers:
+                raise ValueError(
+                    f"Project {project.project_id!r} allows remote runner {remote[0]!r} "
+                    "but enrolls no workers"
+                )
+            if remote and not (project.require_git and project.require_pinned_revision):
+                raise ValueError(
+                    f"Project {project.project_id!r} allows remote runner {remote[0]!r}; "
+                    "workers export a pinned commit, so set require_git and "
+                    "require_pinned_revision"
+                )
+            worker_ids = [enrollment.worker_id for enrollment in project.workers]
+            if len(set(worker_ids)) != len(worker_ids):
+                raise ValueError(f"Project {project.project_id!r} enrolls a worker_id twice")
 
     @property
     def registry_db(self) -> Path:
@@ -302,9 +433,15 @@ class ServiceConfig(BaseModel):
 class TokenVerifier:
     """Compare bearer credentials against hashed secrets without retaining raw tokens."""
 
-    def __init__(self, verifiers: dict[str, str], admin_verifier: str | None = None) -> None:
+    def __init__(
+        self,
+        verifiers: dict[str, str],
+        admin_verifier: str | None = None,
+        worker_verifiers: dict[str, tuple[tuple[str, WorkerEnrollment], ...]] | None = None,
+    ) -> None:
         self._verifiers = dict(verifiers)
         self._admin_verifier = admin_verifier
+        self._worker_verifiers = dict(worker_verifiers or {})
 
     @classmethod
     def from_config(cls, config: ServiceConfig) -> TokenVerifier:
@@ -328,7 +465,33 @@ class TokenVerifier:
                     f"Admin bearer token must be distinct from project {seen[admin_digest]!r} token"
                 )
             admin_verifier = admin_digest
-        return cls(verifiers, admin_verifier=admin_verifier)
+            seen[admin_digest] = "admin"
+        worker_verifiers: dict[str, tuple[tuple[str, WorkerEnrollment], ...]] = {}
+        for project_id, project in config.projects.items():
+            enrolled: list[tuple[str, WorkerEnrollment]] = []
+            for enrollment in project.workers:
+                digest = _token_verifier(_read_token_file(enrollment.token_file))
+                if digest in seen:
+                    raise ValueError(
+                        f"Worker {enrollment.worker_id!r} in project {project_id!r} must use "
+                        "a bearer token distinct from every project, admin and worker token"
+                    )
+                seen[digest] = f"{project_id}:{enrollment.worker_id}"
+                enrolled.append((digest, enrollment))
+            worker_verifiers[project_id] = tuple(enrolled)
+        return cls(verifiers, admin_verifier=admin_verifier, worker_verifiers=worker_verifiers)
+
+    def authenticate_worker(self, project_id: str, presented: str) -> WorkerEnrollment | None:
+        """Return the project's worker enrollment matching this bearer, if any."""
+        try:
+            candidate = _token_verifier(presented.encode("ascii").decode("ascii"))
+        except UnicodeEncodeError:
+            return None
+        matched: WorkerEnrollment | None = None
+        for expected, enrollment in self._worker_verifiers.get(project_id, ()):
+            if hmac.compare_digest(candidate, expected):
+                matched = enrollment
+        return matched
 
     def authenticate_scope(self, presented: str) -> tuple[bool, str | None]:
         """Return (is_admin, project_id) using constant-time digest comparisons."""
@@ -395,6 +558,8 @@ def load_service_config(path: Path) -> ServiceConfig:
             item["command"] = tuple(item["command"])
         if isinstance(item.get("env_allowlist"), list):
             item["env_allowlist"] = tuple(item["env_allowlist"])
+        if isinstance(item.get("worker_labels"), list):
+            item["worker_labels"] = tuple(item["worker_labels"])
         runners[runner_id] = item
     data["runners"] = runners
 
@@ -418,6 +583,24 @@ def load_service_config(path: Path) -> ServiceConfig:
             item["allowed_runners"] = tuple(item["allowed_runners"])
         if isinstance(item.get("allowed_metrics"), list):
             item["allowed_metrics"] = tuple(item["allowed_metrics"])
+        raw_workers = item.get("workers")
+        if raw_workers is not None:
+            if not isinstance(raw_workers, list):
+                raise ValueError(f"projects.{project_id}.workers must be a list")
+            workers: list[dict[str, Any]] = []
+            for index, raw_worker in enumerate(raw_workers):
+                if not isinstance(raw_worker, dict):
+                    raise ValueError(f"projects.{project_id}.workers[{index}] must be a mapping")
+                worker = dict(raw_worker)
+                worker["token_file"] = _resolve_path(
+                    base,
+                    worker.get("token_file"),
+                    f"projects.{project_id}.workers[{index}].token_file",
+                )
+                if isinstance(worker.get("labels"), list):
+                    worker["labels"] = tuple(worker["labels"])
+                workers.append(worker)
+            item["workers"] = tuple(workers)
         projects[project_id] = item
     data["projects"] = projects
 

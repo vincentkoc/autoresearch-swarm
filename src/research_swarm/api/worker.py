@@ -16,8 +16,16 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator
 
 from research_swarm.swarm.backends.local import MAX_FEEDBACK_BYTES, _validate_feedback_dict
 from research_swarm.swarm.files import CampaignFiles
-from research_swarm.swarm.interfaces import Attempt, CampaignSpec, FailureClass, Outcome, Result
-from research_swarm.swarm.resources import CostMeter
+from research_swarm.swarm.interfaces import (
+    Attempt,
+    CampaignSpec,
+    Candidate,
+    FailureClass,
+    Outcome,
+    Result,
+)
+from research_swarm.swarm.remote_proposals import ProposalStore
+from research_swarm.swarm.resources import CostMeter, _price
 
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 
@@ -73,6 +81,11 @@ class AttemptLedger:
         self.meter = CostMeter()
         self._specs: dict[str, CampaignSpec] = {}
 
+    def proposal_store(self) -> ProposalStore:
+        if not isinstance(self.store, ProposalStore):
+            raise HTTPException(501, "This campaign store cannot record remote proposals")
+        return self.store
+
     def spec(self, campaign_id: str) -> CampaignSpec:
         spec = self._specs.get(campaign_id)
         if spec is None:
@@ -110,14 +123,75 @@ class AttemptLedger:
         # The remote worker's lease interval is not negotiated by this protocol.
         return self.store.heartbeat(attempt_id, cost=self._charge(campaign_id, attempt), force=True)
 
-    def report(self, campaign_id: str, worker_id: str, attempt_id: str, body: Observation) -> bool:
-        spec = self.spec(campaign_id)
-        attempt, previous = self.current(campaign_id, worker_id, attempt_id)
-        if body.status == "ok" and spec.metric not in body.metrics:
+    def _observed(self, campaign_id: str, attempt: Attempt, body: Observation) -> Result:
+        if body.status == "ok" and self.spec(campaign_id).metric not in body.metrics:
             raise HTTPException(422, "Successful result requires the campaign metric")
         if body.status == "ok" and body.failure_class is not None:
             raise HTTPException(422, "Successful result cannot have a failure class")
-        result = Result(attempt=attempt, **body.model_dump())
+        return Result(attempt=attempt, **body.model_dump())
+
+    @staticmethod
+    def _expired(previous: Result | None) -> HTTPException:
+        if (
+            previous is not None
+            and previous.status == "lost"
+            and previous.error == "Heartbeat expired"
+        ):
+            return HTTPException(410, "Attempt expired")
+        return HTTPException(409, "Terminal observation differs")
+
+    def report_remote(
+        self,
+        campaign_id: str,
+        worker_id: str,
+        attempt_id: str,
+        body: Observation,
+        *,
+        candidate: Candidate | None = None,
+        proposer_usage: tuple[int, int, int] = (0, 0, 0),
+    ) -> bool:
+        """Record a pull worker's observation with any proposal it produced.
+
+        True records a new result. A replay of the stored observation returns False.
+        """
+        attempt, previous = self.current(campaign_id, worker_id, attempt_id)
+        result = self._observed(campaign_id, attempt, body)
+        if previous is None:
+            spec = self.spec(campaign_id)
+            requests, input_tokens, output_tokens = proposer_usage
+            usage = (
+                requests,
+                input_tokens,
+                output_tokens,
+                _price(spec, 0.0, input_tokens, output_tokens),
+            )
+            cost = self._charge(campaign_id, attempt, body.input_tokens, body.output_tokens)
+            stored = self.proposal_store().report_remote(
+                replace(result, cost=cost), candidate=candidate, proposer_usage=usage
+            )
+            if stored is not None:
+                return True
+            _, previous = self.current(campaign_id, worker_id, attempt_id)
+
+        def fields(item: Result) -> dict[str, Any]:
+            data = asdict(item)
+            del data["attempt"], data["cost"]
+            return data
+
+        if (
+            previous is not None
+            and fields(previous) == fields(result)
+            and (
+                candidate is None
+                or previous.attempt.trial.candidate == replace(candidate, seed=None, fidelity=None)
+            )
+        ):
+            return False
+        raise self._expired(previous)
+
+    def report(self, campaign_id: str, worker_id: str, attempt_id: str, body: Observation) -> bool:
+        attempt, previous = self.current(campaign_id, worker_id, attempt_id)
+        result = self._observed(campaign_id, attempt, body)
         if previous is None:
             cost = self._charge(campaign_id, attempt, body.input_tokens, body.output_tokens)
             if self.store.report(replace(result, cost=cost)):
@@ -125,13 +199,7 @@ class AttemptLedger:
             _, previous = self.current(campaign_id, worker_id, attempt_id)
         if previous is not None and replace(previous, cost=0.0) == result:
             return False
-        if (
-            previous is not None
-            and previous.status == "lost"
-            and previous.error == "Heartbeat expired"
-        ):
-            raise HTTPException(410, "Attempt expired")
-        raise HTTPException(409, "Terminal observation differs")
+        raise self._expired(previous)
 
     async def artifact(
         self,

@@ -340,6 +340,17 @@ class ServiceRegistry:
             raise RegistryNotFound(f"Unknown campaign {campaign_id!r}")
         return dict(row)
 
+    def dispatchable(self, project_id: str, runner_id: str) -> list[dict[str, Any]]:
+        """Running campaigns of one project and runner, oldest start first."""
+        with _connect(self.path) as db:
+            rows = db.execute(
+                "SELECT * FROM service_campaigns WHERE project_id=? AND runner_id=? "
+                "AND desired_state='running' AND runtime_state='running' "
+                "ORDER BY started_at, campaign_id",
+                (project_id, runner_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_project(
         self,
         project_id: str,

@@ -35,6 +35,7 @@ from research_swarm.service.artifacts import (
     stream_artifact,
 )
 from research_swarm.service.config import (
+    REMOTE_EXECUTION_OPTION,
     ProjectProfile,
     ServiceConfig,
     TokenVerifier,
@@ -49,8 +50,15 @@ from research_swarm.service.registry import (
     ServiceRegistry,
     public_campaign_view,
 )
+from research_swarm.service.remote import (
+    DISPATCH_BACKEND,
+    DISPATCH_WORKER,
+    REMOTE_PROPOSER,
+    load_attempt_key,
+)
 from research_swarm.service.staging import stage_campaign_workspace
 from research_swarm.service.supervisor import CampaignSupervisor
+from research_swarm.service.worker_routes import service_worker_router
 from research_swarm.swarm.canonical import canonical_bytes
 from research_swarm.swarm.interfaces import CampaignSpec, Candidate, Direction
 from research_swarm.swarm.private_files import private_state_directory
@@ -284,6 +292,17 @@ def _build_campaign_spec(
         if search_cfg and runner.proposer is None
         else runner.proposer
     )
+    backend, worker = runner.backend, runner.worker
+    if runner.execution == "remote":
+        # The coordinator keeps search and selection but never runs a trial or calls a
+        # model: LLM arms issue tickets that enrolled workers fulfil and evaluate.
+        backend, worker = DISPATCH_BACKEND, DISPATCH_WORKER
+        if search_cfg:
+            proposer = REMOTE_PROPOSER
+        options[REMOTE_EXECUTION_OPTION] = {
+            "lease_seconds": config.worker_lease_seconds,
+            "revision": resolved_revision,
+        }
 
     spec = CampaignSpec(
         campaign_id=body.campaign_id,
@@ -293,8 +312,8 @@ def _build_campaign_spec(
         command=runner.command,
         task_dir=str(workspace_dir),
         resource=runner.resource,
-        backend=runner.backend,
-        worker=runner.worker,
+        backend=backend,
+        worker=worker,
         proposer=proposer,
         selection_policy=runner.selection_policy,
         panel_policy=runner.panel_policy,
@@ -365,6 +384,7 @@ def service_app(
     app.state.service_registry = registry
     app.state.service_supervisor = owned_supervisor
     create_lock = threading.Lock()
+    attempt_key = load_attempt_key(config.state_dir)
 
     def _extract_bearer(authorization: str | None) -> str:
         scheme, _, presented = (authorization or "").partition(" ")
@@ -867,4 +887,5 @@ def service_app(
             },
         )
 
+    app.include_router(service_worker_router(config, registry, verifier, attempt_key))
     return app
