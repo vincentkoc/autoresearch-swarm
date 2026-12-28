@@ -49,3 +49,18 @@ Bind the service to loopback (`127.0.0.1:8765`) under a dedicated service accoun
 - [`examples/service/autoresearch-swarm.service`](../examples/service/autoresearch-swarm.service)
 
 `ResearchClient.connect()` and `research service` enforce HTTPS for all non-loopback controller URLs.
+
+
+### Reviewing saved campaign evidence
+
+The service workbench selects the newest created campaign, not the alphabetically
+first ID. The campaign picker includes lifecycle state and loads additional runs
+on demand. Existing API callers retain ID ordering unless they request
+`order=newest`; newest-first cursors are scoped to the project and ordering.
+
+Use **Evidence** for full stored candidate/trial payloads, paged attempt history,
+full event payloads, run results, budgets, snapshot omission metadata, and artifact
+inventory. Report drawers offer bounded previews; missing producer provenance is
+not reconstructed. Switching project or disconnecting clears the evidence view.
+All reads remain bearer-authenticated in the parent shell; credentials are never
+sent to the report iframe or placed in links, browser storage, or downloaded HTML.

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 
+from research_swarm.api import service_review
 from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.view import _SCRIPT as REPORT_SCRIPT
 
@@ -653,12 +654,13 @@ moreCampaignsBtn.addEventListener('click', async event => {
   event.target.disabled = true;
   const current = generation;
   try {
-    const query = new URLSearchParams({limit: '100', cursor: campaignCursor});
+    const query = new URLSearchParams({limit: '100', order: 'newest', cursor: campaignCursor});
     const page = await read(projectBase() + '/campaigns?' + query);
     if (current !== generation) return;
     for (const item of page.items || []) {
       campaignsById.set(item.campaign_id, item);
-      picker.add(new Option(item.campaign_id, item.campaign_id));
+      picker.add(new Option(item.campaign_id + ' · ' +
+        (item.runtime_state || item.desired_state || 'unknown'), item.campaign_id));
     }
     campaignCursor = page.next_cursor || null;
     event.target.hidden = !campaignCursor;
@@ -1009,12 +1011,13 @@ async function loadProject(nextProject, fromLogin = false) {
   submitStatus.textContent = '';
   status.textContent = 'Loading campaigns…';
   campaignCursor = null;
-  const query = new URLSearchParams({limit: '100'});
+  const query = new URLSearchParams({limit: '100', order: 'newest'});
   const page = await read(projectBase() + '/campaigns?' + query);
   if (current !== generation) return false;
   for (const item of page.items || []) {
     campaignsById.set(item.campaign_id, item);
-    picker.add(new Option(item.campaign_id, item.campaign_id));
+    picker.add(new Option(item.campaign_id + ' · ' +
+        (item.runtime_state || item.desired_state || 'unknown'), item.campaign_id));
   }
   campaignCursor = page.next_cursor || null;
   moreCampaignsBtn.hidden = !campaignCursor;
@@ -1245,6 +1248,7 @@ disconnectBtn.addEventListener('click', () => {
   projectInput.focus();
 });
 """
+    + service_review.SCRIPT
 )
 
 
@@ -1279,7 +1283,10 @@ def service_html() -> str:
     """Render the live Overprint Workbench shell for multi-project shared service mode."""
     csp = service_shell_csp()
     shell_css = (
-        overprint.STYLE + overprint.WORKBENCH_STYLE + "html,body{height:100%;overflow:hidden}"
+        overprint.STYLE
+        + overprint.WORKBENCH_STYLE
+        + service_review.STYLE
+        + "html,body{height:100%;overflow:hidden}"
         "#status,#login-status,#submit-status{font:12px var(--op-mono);color:var(--op-muted);"
         "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
         ".wb-brand select{width:auto;max-width:220px}"
@@ -1348,6 +1355,7 @@ def service_html() -> str:
         "aria-selected=false tabindex=-1>Brain</button>"
         "</div>"
         "<div class=wb-header-actions>"
+        "<button type=button id=evidence-open class=op-button>Evidence</button>"
         "<div id=campaign-controls hidden>"
         "<button type=button id=ctrl-start class=op-button hidden>Start</button>"
         "<button type=button id=ctrl-pause class=op-button hidden>Pause</button>"
@@ -1388,7 +1396,8 @@ def service_html() -> str:
         "<div class=op-row><button type=submit id=cand-submit class=op-button data-tone=primary>"
         "Submit candidate</button><span id=submit-status role=status></span></div>"
         "</form></div></dialog>"
-        f"<script>{_SERVICE_SCRIPT}</script></body></html>"
+        + service_review.HTML
+        + f"<script>{_SERVICE_SCRIPT}</script></body></html>"
     )
 
 
