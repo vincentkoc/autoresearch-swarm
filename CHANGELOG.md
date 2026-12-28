@@ -17,6 +17,20 @@
   to 60s, and `Reconnected` appears on recovery. A 401 or 403 response stops polling
   and shows an access problem. Manual refresh no longer blanks a visible report.
 
+- Tick the Overview Elapsed value every second while the campaign runs, counted from
+  the campaign start on the capture's clock with tabular numerals; it freezes once the
+  campaign completes, pauses, fails or is cancelled, and is marked stale while offline.
+
+- Show operators as `provider:model` in legends, trial operator cells, the lineage rail
+  and the hero, so operators sharing a model share one ink and one legend entry. The full
+  operator name stays in tooltips, drawers and evidence.
+
+- Add shareable deep links: `#/p/<project>/c/<campaign>/<tab>?candidate=<id>` opens that
+  place after sign-in (or straight away with open access), survives reloads, and Back
+  returns to the previous campaign or project. Unknown projects or campaigns say so and
+  fall back to the newest. **Copy link** sits in the header. Exported reports support
+  `#<tab>` and `#<tab>/candidate/<id>`. Credentials never enter the URL.
+
 ## 0.2.0 - 2026-12-28
 
 - Accept the bundled `skills/` agent skills in release sdist validation, matching the

@@ -1564,6 +1564,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
 }
 .wb-conn[data-state=offline]::before { background: var(--op-orange); }
 .wb-conn[data-state=auth]::before { background: var(--op-danger); }
+.wb-conn[data-state=notice]::before { background: var(--op-action); }
+.op .wb-icon-btn[data-copied=true] { border-color: var(--op-good); color: var(--op-good); }
 
 /* Live Elapsed keeps its width while it ticks and says when the shell is offline. */
 [data-elapsed-origin] { font-variant-numeric: tabular-nums; }

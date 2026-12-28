@@ -639,3 +639,147 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
     await new Promise(resolve => server.close(resolve));
   }
 }
+
+// Deep links: a shared URL opens its project, campaign, tab and candidate after sign-in,
+// survives a reload, and Back returns to the previous campaign. No credential is in the URL.
+export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
+  const now = Date.now() / 1000;
+  const projects = {
+    alpha: [{campaign_id: 'new-run', runtime_state: 'completed', desired_state: 'completed',
+      summary: {trials: 48}, updated_at: now - 60},
+    {campaign_id: 'old-run', runtime_state: 'completed', desired_state: 'completed',
+      summary: {trials: 48}, updated_at: now - 600}],
+    beta: [{campaign_id: 'beta-run', runtime_state: 'completed', desired_state: 'completed',
+      summary: {trials: 48}, updated_at: now - 60}],
+  };
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname === '/') return res.end(shell);
+    if (req.headers.authorization !== 'Bearer synthetic-link-token') {
+      res.writeHead(401); return res.end();
+    }
+    res.setHeader('Content-Type', 'application/json');
+    const send = data => res.end(JSON.stringify(data));
+    if (u.pathname === '/v1/projects') {
+      return send({projects: Object.keys(projects).map(project_id => ({project_id}))});
+    }
+    const match = /^\/v1\/projects\/([^/]+)\/campaigns(?:\/([^/]+))?(\/.*)?$/.exec(u.pathname);
+    const items = match ? projects[decodeURIComponent(match[1])] || [] : [];
+    if (match && !match[2]) return send({items, next_cursor: null});
+    const campaign = match && items.find(item => item.campaign_id === decodeURIComponent(match[2]));
+    if (!campaign) { res.writeHead(404); return send({detail: 'Campaign not found'}); }
+    if (!match[3]) return send(campaign);
+    if (match[3] === '/snapshot') {
+      return send({campaign_revision: 'r', meter: {trials: 48}, observed_cohorts: []});
+    }
+    if (match[3] === '/report') {
+      res.setHeader('Content-Type', 'text/html'); return res.end(report);
+    }
+    if (match[3] === '/events') return send({lifecycle: {items: [], next_cursor: null},
+      campaign: {items: [], next_cursor: null}});
+    return send({trials: [], total: 0, next_cursor: null});
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port + '/';
+  const cid = 'synthetic-run-A-candidate-3';
+  const linked = '#/p/alpha/c/old-run/lineage?candidate=' + encodeURIComponent(cid);
+  async function load(url) {
+    const nav = await cdp.send('Page.navigate', {url});
+    await waitUntil(() => cdp.loaded.has(nav.loaderId), 'Deep link load');
+  }
+  async function signIn() {
+    await cdp.evaluate(`document.querySelector('#token').value='synthetic-link-token';
+      document.querySelector('form').requestSubmit()`);
+    await waitUntil(() => cdp.evaluate(`(() => {
+      const frame = document.querySelector('iframe.wb-shell-frame');
+      return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
+    })()`), 'Linked report shown');
+  }
+  const place = () => cdp.evaluate(`({camp: document.querySelector('#workspace-camp').textContent,
+    proj: document.querySelector('#workspace-proj').textContent,
+    tab: document.querySelector('[data-shell-tab][aria-selected=true]').dataset.shellTab,
+    hash: location.hash, leaked: location.href.includes('synthetic-link-token')})`);
+  async function drawer(exclude = []) {
+    const target = await waitUntil(async () => {
+      const {targetInfos} = await cdp.send('Target.getTargets');
+      return targetInfos.find(info => info.type === 'iframe' && !exclude.includes(info.targetId));
+    }, 'Linked report frame');
+    const {sessionId} = await cdp.send('Target.attachToTarget', {targetId: target.targetId, flatten: true});
+    await cdp.send('Runtime.enable', {}, sessionId);
+    const read = async () => (await cdp.send('Runtime.evaluate', {returnByValue: true, expression: `({
+      lineage: !document.querySelector('[data-panel=lineage]').hidden,
+      open: document.querySelector('#candidate-drawer').open,
+      id: document.querySelector('#candidate-drawer [data-drawer-id]').textContent})`},
+    sessionId)).result.value;
+    return {targetId: target.targetId, state: await waitUntil(async () => {
+      const state = await read();
+      return state.open ? state : false;
+    }, 'Linked candidate drawer')};
+  }
+  const iframeIds = async () => (await cdp.send('Target.getTargets')).targetInfos
+    .filter(info => info.type === 'iframe').map(info => info.targetId);
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride',
+      {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
+    let stale = await iframeIds();
+    await load(base + linked);
+    assert.equal(await cdp.evaluate('location.hash'), linked, 'The link waits for sign-in');
+    await signIn();
+    const expected = {camp: 'old-run', proj: 'alpha / ', tab: 'lineage', hash: linked, leaked: false};
+    assert.deepEqual(await place(), expected, 'Deep link opens project, campaign and tab');
+    let opened = await drawer(stale);
+    assert.deepEqual(opened.state, {lineage: true, open: true, id: cid}, 'And the candidate drawer');
+    await cdp.send('Page.captureScreenshot', {format: 'png'}).then(({data}) =>
+      writeFileSync('artifacts/report-view/service-deep-link.png', Buffer.from(data, 'base64')));
+
+    // Reload keeps the place; the credential is asked for again and never stored in the URL.
+    stale = await iframeIds();
+    const loads = cdp.loaded.size;
+    await cdp.send('Page.reload', {});
+    await waitUntil(() => cdp.loaded.size > loads, 'Deep link reload');
+    assert.equal(await cdp.evaluate("document.querySelector('#token').value"), '');
+    await signIn();
+    assert.deepEqual(await place(), expected, 'Reload returns to the same place');
+    opened = await drawer(stale);
+    assert.equal(opened.state.id, cid, 'Reload reopens the candidate');
+
+    // Switching campaign pushes history; Back restores the previous campaign and candidate.
+    stale = await iframeIds();
+    await cdp.evaluate(`document.querySelector('#workspace-open').click();
+      document.querySelector('[data-campaign-id="new-run"]').click();`);
+    await waitUntil(async () => (await place()).camp === 'new-run', 'Campaign switch');
+    await waitUntil(async () => (await place()).hash === '#/p/alpha/c/new-run/lineage',
+      'Campaign switch updates the link');
+    await waitUntil(() => cdp.evaluate(`(() => {
+      const frame = document.querySelector('iframe.wb-shell-frame');
+      return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
+    })()`), 'Switched report shown');
+    stale = await iframeIds();
+    await cdp.evaluate('history.back()');
+    await waitUntil(async () => (await place()).camp === 'old-run', 'Back restores the campaign');
+    await waitUntil(async () => (await place()).hash === linked, 'Back keeps the full link');
+    assert.deepEqual(await place(), expected, 'Back restores the full link');
+    opened = await drawer(stale);
+    assert.equal(opened.state.id, cid, 'Back reopens the candidate');
+
+    // Tab changes replace the entry rather than adding history.
+    const depth = await cdp.evaluate('history.length');
+    await cdp.evaluate("document.querySelector('[data-shell-tab=brain]').click()");
+    await waitUntil(async () => (await place()).hash.startsWith('#/p/alpha/c/old-run/brain'),
+      'Tab change updates the link');
+    assert.equal(await cdp.evaluate('history.length'), depth, 'Tab changes do not add history');
+
+    // An unknown campaign says so and falls back to the newest one.
+    await load(base + '?fresh=1#/p/alpha/c/missing-run/overview');
+    await signIn();
+    const missing = await cdp.evaluate(`({camp: document.querySelector('#workspace-camp').textContent,
+      note: document.querySelector('#route-note').textContent,
+      shown: !document.querySelector('#route-note').hidden, hash: location.hash})`);
+    assert.deepEqual(missing, {camp: 'new-run', note: 'Campaign missing-run not found · showing newest',
+      shown: true, hash: '#/p/alpha/c/new-run/overview'}, 'Unknown campaign falls back clearly');
+    assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}

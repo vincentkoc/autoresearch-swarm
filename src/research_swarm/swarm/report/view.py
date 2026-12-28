@@ -308,6 +308,8 @@ _SCRIPT = (
     if (tabName === 'lineage') centerLineage();
     if (parent !== window) {
       parent.postMessage({type: 'swarm-tab-active', tab: tabName}, '*');
+    } else {
+      writeReportHash();
     }
   }
 
@@ -426,6 +428,23 @@ _SCRIPT = (
   }
   // The reader's own inspection, kept across live refreshes; the server default is not.
   let traced = null;
+  // An exported report keeps its tab and open candidate in `#tab/candidate/id`; a live
+  // shell owns the URL, so an embedded report reports changes to it instead.
+  let hashArmed = false;
+  function writeReportHash() {
+    if (!hashArmed || parent !== window) return;
+    const tab = navTabs.find(btn => btn.getAttribute('aria-selected') === 'true');
+    if (!tab) return;
+    const open = candDrawer && candDrawer.open && drawer.cid;
+    const hash = '#' + tab.dataset.tab +
+      (open ? '/candidate/' + encodeURIComponent(drawer.cid) : '');
+    if (hash === location.hash) return;
+    try { history.replaceState(null, '', hash); } catch {}
+  }
+  function noteCandidate(cid) {
+    if (parent !== window) parent.postMessage({type: 'swarm-candidate', id: cid || null}, '*');
+    else writeReportHash();
+  }
   function traceLineage(run, cid) {
     const view = runView('lineage', run);
     const graph = view ? view.querySelector('.lineage') : null;
@@ -720,7 +739,16 @@ _SCRIPT = (
     if (registry.order.indexOf(drawer.cid) < 0 || next === undefined) return;
     traceLineage(drawer.run, next);
     showCandidate(drawer.run, next);
+    noteCandidate(next);
   }
+  function openCandidate(run, cid) {
+    traceLineage(run, cid);
+    if (!showCandidate(run, cid)) return false;
+    openDialog(candDrawer);
+    noteCandidate(cid);
+    return true;
+  }
+  if (candDrawer) candDrawer.addEventListener('close', () => noteCandidate(''));
   document.querySelectorAll('[data-full-evidence]').forEach(button =>
     button.addEventListener('click', () => {
       if (live && drawer.cid) parent.postMessage(
@@ -767,9 +795,9 @@ _SCRIPT = (
       || node.dataset.detailCandidate || '';
     if (!cid) return;
     const run = node.closest('#candidate-drawer') ? drawer.run : runOf(node);
-    traceLineage(run, cid);
-    if (showCandidate(run, cid)) openDialog(candDrawer);
-    else if (selHeadline) selHeadline.textContent = node.getAttribute('aria-label') || cid;
+    if (!openCandidate(run, cid) && selHeadline) {
+      selHeadline.textContent = node.getAttribute('aria-label') || cid;
+    }
   }
   // Capture phase: synthetic clicks that do not bubble still reach the workbench.
   document.addEventListener('click', event => {
@@ -1333,12 +1361,31 @@ _SCRIPT = (
       if (typeof data.tab === 'string') activateTab(data.tab);
       restoreState(data.state);
       const count = markArrivals(data.known);
-      parent.postMessage({type: 'swarm-restored', id: data.id, arrivals: count}, '*');
+      parent.postMessage({type: 'swarm-restored', id: data.id, arrivals: count,
+        candidate: candDrawer && candDrawer.open ? drawer.cid : ''}, '*');
     } else if (data?.type === 'swarm-reveal') {
       revealed = true;
       arrivals.splice(0).forEach(animateArrival);
+    } else if (data?.type === 'swarm-show-candidate') {
+      // The shell followed a link or Back to this candidate, or away from any.
+      if (typeof data.id === 'string' && data.id) openCandidate(activeRun(), data.id.slice(0, 200));
+      else closeDialog(candDrawer);
     }
   });
+  if (parent === window) {
+    const followHash = () => {
+      const match = /^#(overview|trials|lineage|brain)(?:\/candidate\/(.+))?$/.exec(location.hash);
+      if (!match) return;
+      let cid = '';
+      try { cid = match[2] ? decodeURIComponent(match[2]) : ''; } catch {}
+      activateTab(match[1]);
+      if (cid) openCandidate(activeRun(), cid);
+      else closeDialog(candDrawer);
+    };
+    followHash();
+    hashArmed = true;
+    addEventListener('hashchange', followHash);
+  }
 })();
 """
 )

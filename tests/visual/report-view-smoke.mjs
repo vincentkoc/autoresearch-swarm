@@ -1,6 +1,8 @@
 // Real-browser qualification of the synthetic report only. Node 22+, no npm packages.
 import assert from 'node:assert/strict';
-import {serviceLiveSmoke, serviceOpenAccessSmoke, serviceReviewSmoke} from './service-review-smoke.mjs';
+import {
+  serviceDeepLinkSmoke, serviceLiveSmoke, serviceOpenAccessSmoke, serviceReviewSmoke,
+} from './service-review-smoke.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -801,6 +803,23 @@ async function main() {
     assert.equal(await cdp.evaluate(`document.querySelector('[data-panel=overview] [data-run="1"] [data-campaign]').dataset.campaign`),
       'synthetic-run-B', 'Hill climb uses selected run, not pooled running best');
 
+    // An exported report opens `#tab/candidate/id` and keeps its hash in step with the reader.
+    const reportLink = demo.href + '#lineage/candidate/' +
+      encodeURIComponent('synthetic-run-A-candidate-3');
+    const linkedReport = await cdp.send('Page.navigate', {url: reportLink});
+    await waitUntil(() => cdp.loaded.has(linkedReport.loaderId), 'Linked report load');
+    assert.deepEqual(await cdp.evaluate(`({
+      lineage: !document.querySelector('[data-panel=lineage]').hidden,
+      open: document.querySelector('#candidate-drawer').open,
+      id: document.querySelector('#candidate-drawer [data-drawer-id]').textContent,
+    })`), {lineage: true, open: true, id: 'synthetic-run-A-candidate-3'}, 'Report deep link');
+    await cdp.evaluate("document.querySelector('#candidate-drawer [data-close-dialog]').click()");
+    assert.equal(await cdp.evaluate('location.hash'), '#lineage', 'Closing the drawer updates the hash');
+    await cdp.evaluate("document.querySelector('[data-tab=brain]').click()");
+    assert.equal(await cdp.evaluate('location.hash'), '#brain', 'Tab changes update the hash');
+    await cdp.evaluate("document.querySelector('.chart-node, .wb-rank-row').click()");
+    assert.match(await cdp.evaluate('location.hash'), /^#\w+\/candidate\/synthetic-run-A-candidate-/);
+
     // Serve the actual shell against synthetic paginated API responses.
     const shell = await readFile(new URL('synthetic-server-shell.html', demo), 'utf8');
     const report = await readFile(demo, 'utf8');
@@ -939,6 +958,8 @@ async function main() {
     await serviceLiveSmoke(cdp,
       await readFile(new URL('synthetic-service-shell.html', demo), 'utf8'), report,
       await readFile(new URL('synthetic-demo-earlier.html', demo), 'utf8'), waitUntil);
+    await serviceDeepLinkSmoke(cdp,
+      await readFile(new URL('synthetic-service-shell.html', demo), 'utf8'), report, waitUntil);
     console.log(`PASS: synthetic report, desktop/mobile layout, dual campaign views, generation decay, selection, no exceptions; PNGs: ${fileURLToPath(output)}`);
   } finally {
     cdp?.socket.close();

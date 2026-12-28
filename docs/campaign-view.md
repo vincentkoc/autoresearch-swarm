@@ -76,6 +76,26 @@ Retries back off from 3 seconds, doubling to at most 60, and the header shows
 `Reconnected` on recovery. A 401 or 403 response stops polling and reports an
 access problem in the header; reconnect from Settings.
 
+While the shell reports a running campaign, the Overview Elapsed value counts up
+every second from the campaign start, measured on the capture's own clock. It
+freezes at the captured value once the campaign completes, pauses, fails or is
+cancelled, and is marked stale while the header shows Offline.
+
+Legends, trial operator cells, the lineage rail and the hero show operators as
+`provider:model`. Operators that share a model share one ink and one legend entry.
+Tooltips, candidate drawers and evidence keep the full operator name.
+
+The URL hash is a shareable link to the current place:
+`#/p/<project>/c/<campaign>/<tab>?candidate=<id>` in shared-service mode and
+`#/c/<campaign>/<tab>?candidate=<id>` for a single store. Every segment is
+URL-encoded. Opening a link signs in first when authentication is on, then shows
+that project, campaign, tab and candidate drawer. An unknown project or campaign
+shows a note and falls back to the newest. Tab and drawer changes replace the
+current history entry; campaign and project changes add one, so Back returns to
+the previous campaign. **Copy link** in the header copies the current URL. The
+hash holds only these identifiers, never a credential. An exported report
+supports `#<tab>` and `#<tab>/candidate/<id>` on its own.
+
 The picker loads up to 100 campaigns at a time. Choose **More campaigns**
 to load the next page when available.
 An empty store shows an empty state. Select a campaign to update the entire

@@ -5,6 +5,7 @@ import hashlib
 
 from research_swarm.api import service_review
 from research_swarm.swarm.report import overprint
+from research_swarm.swarm.report.view import _COPY_SVG
 from research_swarm.swarm.report.view import _SCRIPT as REPORT_SCRIPT
 
 _SLIDERS_ICON = (
@@ -32,6 +33,9 @@ _SIDEBAR_ICON = (
 _LIVE_INDICATORS = (
     "<span id=live-pill class=wb-live-pill title='Last live update' hidden></span>"
     "<span id=conn-state class=wb-conn role=status aria-live=polite hidden></span>"
+    "<span id=route-note class=wb-conn data-state=notice role=status hidden></span>"
+    "<button type=button id=copy-link class=wb-icon-btn aria-label='Copy link' "
+    f"title='Copy link to this view'>{_COPY_SVG}</button>"
 )
 
 _COPY_HELPER_JS = r"""
@@ -185,11 +189,15 @@ async function swapFrame(html, current, live) {
   if (themePicker) {
     next.contentWindow.postMessage({type: 'swarm-theme', theme: themePicker.value}, '*');
   }
+  const deep = live ? '' : deepCandidate;
+  deepCandidate = '';
+  const linked = deep ? {drawer: {run: '0', cid: deep}, traced: {run: '0', cid: deep}} : null;
   const restored = await askFrame(next, {
     type: 'swarm-restore', tab: activeTab,
-    state: reader ? reader.state : null, known: reader ? reader.inventory : null,
+    state: reader ? reader.state : linked, known: reader ? reader.inventory : null,
   }, 'swarm-restored', 1500);
   if (stale()) return abandon();
+  if (restored && typeof restored.candidate === 'string') routeCandidate = restored.candidate;
   next.contentWindow.postMessage({type: 'swarm-live'}, '*');
   postRunState(next);
   next.removeAttribute('style');
@@ -203,6 +211,7 @@ async function swapFrame(html, current, live) {
   pendingFrame = null;
   syncFrameNote();
   setActiveTab(activeTab, false);
+  syncRoute(false);
   next.contentWindow.postMessage({type: 'swarm-reveal'}, '*');
   return {arrivals: restored && Number.isInteger(restored.arrivals) ? restored.arrivals : 0};
 }
@@ -234,15 +243,20 @@ function setConn(state, text) {
   clearTimeout(connClear);
   connState.dataset.state = state;
   connState.textContent = text;
+  connState.title = text;
   connState.hidden = !state;
 }
 function stopConnTicker() {
   clearInterval(connTicker);
   connTicker = null;
 }
+// Phones get the short form so the countdown is never cut off.
+const narrowHeader = matchMedia('(max-width: 760px)');
 function showRetry() {
   const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
-  setConn('offline', 'Offline — retrying in ' + seconds + 's');
+  setConn('offline', narrowHeader.matches ? 'Offline · ' + seconds + 's'
+    : 'Offline — retrying in ' + seconds + 's');
+  connState.title = 'Offline — retrying in ' + seconds + 's';
 }
 function markOffline() {
   failures++;
@@ -284,6 +298,103 @@ function showFreshness(added) {
     (added > 0 ? ' · +' + added + (added === 1 ? ' trial' : ' trials') : '');
   livePill.hidden = false;
 }
+"""
+
+# Shareable deep links. The hash names only the project, campaign, tab and open candidate,
+# e.g. #/p/<project>/c/<campaign>/<tab>?candidate=<id>; credentials never enter the URL.
+_ROUTE_JS = r"""
+const ROUTE_TABS = ['overview', 'trials', 'lineage', 'brain'];
+const routeNoteEl = document.querySelector('#route-note');
+let routeReady = false;
+let pendingRoute = parseRoute(location.hash);
+let routeCandidate = '';
+let deepCandidate = '';
+let lastFollowed = location.hash;
+let routeNoteTimer = null;
+function parseRoute(hash) {
+  const route = {project: '', campaign: '', tab: '', candidate: ''};
+  const raw = String(hash || '').replace(/^#/, '');
+  if (!raw.startsWith('/')) return route;
+  const cut = raw.indexOf('?');
+  const parts = (cut < 0 ? raw : raw.slice(0, cut)).split('/').slice(1);
+  const decode = value => {
+    try { return decodeURIComponent(value).slice(0, 200); } catch { return ''; }
+  };
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === 'p' && i + 1 < parts.length) route.project = decode(parts[++i]);
+    else if (parts[i] === 'c' && i + 1 < parts.length) route.campaign = decode(parts[++i]);
+    else if (ROUTE_TABS.includes(parts[i])) route.tab = parts[i];
+  }
+  const query = new URLSearchParams(cut < 0 ? '' : raw.slice(cut + 1));
+  route.candidate = (query.get('candidate') || '').slice(0, 200);
+  return route;
+}
+function routeHash(route) {
+  let hash = '';
+  if (route.project) hash += '/p/' + encodeURIComponent(route.project);
+  if (route.campaign) hash += '/c/' + encodeURIComponent(route.campaign);
+  if (ROUTE_TABS.includes(route.tab)) hash += '/' + route.tab;
+  if (route.candidate) hash += '?candidate=' + encodeURIComponent(route.candidate);
+  return hash ? '#' + hash : '';
+}
+// Tab and drawer changes replace the entry; campaign and project changes push one for Back.
+function writeHash(hash, push) {
+  if (!routeReady || hash === location.hash) return;
+  lastFollowed = hash;
+  try {
+    history[push ? 'pushState' : 'replaceState'](null, '',
+      location.pathname + location.search + hash);
+  } catch {}
+}
+function syncRoute(push = false) {
+  writeHash(routeHash(currentRoute()), push);
+}
+// Push the destination first, so later in-place replacements never overwrite the origin.
+function pushRoute(route) {
+  writeHash(routeHash(route), true);
+}
+function routeNote(text) {
+  clearTimeout(routeNoteTimer);
+  routeNoteEl.textContent = text;
+  routeNoteEl.hidden = false;
+  routeNoteTimer = setTimeout(() => { routeNoteEl.hidden = true; }, 8000);
+}
+function showRouteCandidate(id) {
+  routeCandidate = id;
+  if (frame && frame.contentWindow) {
+    frame.contentWindow.postMessage({type: 'swarm-show-candidate', id: id || null}, '*');
+  }
+}
+window.addEventListener('message', event => {
+  if (frame && event.source === frame.contentWindow && !frame.dataset.preload &&
+      event.data?.type === 'swarm-candidate') {
+    const id = event.data.id;
+    routeCandidate = typeof id === 'string' && id.length <= 200 ? id : '';
+    syncRoute(false);
+  }
+});
+function onRouteChange() {
+  if (location.hash === lastFollowed) return;
+  lastFollowed = location.hash;
+  const route = parseRoute(location.hash);
+  if (!routeReady || !token) {
+    pendingRoute = route;
+    return;
+  }
+  followRoute(route);
+}
+window.addEventListener('popstate', onRouteChange);
+window.addEventListener('hashchange', onRouteChange);
+const copyLink = document.querySelector('#copy-link');
+copyLink.addEventListener('click', async () => {
+  const ok = await shellCopyText(location.href);
+  copyLink.dataset.copied = String(ok);
+  copyLink.title = ok ? 'Link copied' : 'Copy failed';
+  setTimeout(() => {
+    delete copyLink.dataset.copied;
+    copyLink.title = 'Copy link to this view';
+  }, 1400);
+});
 """
 
 _SCRIPT = (
@@ -334,9 +445,31 @@ const base = new URL('./', location.href);
 if (typeof storedPrefs.autoRefresh === 'boolean') autoRefresh.checked = storedPrefs.autoRefresh;
 // The read-only API has no runtime state; the report falls back to its captured state.
 function liveRunState() { return ''; }
+function currentRoute() {
+  // A linked candidate counts until its report opens it (or shows it is absent).
+  return {project: '', campaign: picker.value, tab: activeTab,
+    candidate: routeCandidate || deepCandidate};
+}
+function followRoute(route) {
+  if (route.campaign && route.campaign !== picker.value) {
+    if (![...picker.options].some(option => option.value === route.campaign)) {
+      routeNote('Campaign ' + route.campaign + ' not found');
+      syncRoute(false);
+      return;
+    }
+    // Switch first, so the entry being restored is never rewritten with the old campaign.
+    picker.value = route.campaign;
+    showCampaign(route.candidate);
+    if (route.tab) setActiveTab(route.tab, false);
+    return;
+  }
+  if (route.tab && route.tab !== activeTab) setActiveTab(route.tab);
+  if (route.candidate !== routeCandidate) showRouteCandidate(route.candidate);
+}
 """
     + _LIVE_FRAME_JS
     + _CONNECTION_JS
+    + _ROUTE_JS
     + """
 function openDialog(dlg) {
   if (!dlg) return;
@@ -428,6 +561,7 @@ function statusText() {
 function setActiveTab(tab, notifyFrame = true) {
   activeTab = tab;
   savePrefs({tab});
+  syncRoute(false);
   shellTabs.forEach(btn => {
     const on = btn.dataset.shellTab === tab;
     btn.setAttribute('aria-selected', String(on));
@@ -554,7 +688,7 @@ function syncCohorts(snapshot) {
   cohorts.hidden = hide;
   if (cohortWrap) cohortWrap.hidden = hide;
 }
-async function showCampaign() {
+async function showCampaign(candidate = '') {
   const current = ++generation;
   stopPolling();
   clearView();
@@ -565,6 +699,10 @@ async function showCampaign() {
   lastRevision = null;
   lastTrialCount = null;
   livePill.hidden = true;
+  // A linked candidate is focused in the capture and opened once the report is shown.
+  routeCandidate = '';
+  deepCandidate = candidate;
+  if (candidate) focusCandidate = candidate;
   if (!picker.value) return;
   if (titleEl) titleEl.textContent = picker.value;
   status.textContent = 'Loading campaign…';
@@ -693,7 +831,23 @@ login.addEventListener('submit', async event => {
     autoWrap.hidden = false;
     submitOpen.hidden = false;
     document.querySelector('#disconnect').hidden = false;
-    await showCampaign();
+    const wanted = pendingRoute || parseRoute('');
+    pendingRoute = null;
+    let linked = '';
+    if (wanted.campaign) {
+      if ([...picker.options].some(option => option.value === wanted.campaign)) {
+        picker.value = wanted.campaign;
+        linked = wanted.candidate;
+      } else {
+        routeNote('Campaign ' + wanted.campaign + ' not found · showing newest');
+      }
+    }
+    if (wanted.tab) setActiveTab(wanted.tab, false);
+    await showCampaign(linked);
+    if (token) {
+      routeReady = true;
+      syncRoute(false);
+    }
   } catch (error) {
     if (current === generation) {
       token = '';
@@ -755,6 +909,7 @@ submitForm.addEventListener('submit', async event => {
 picker.addEventListener('change', () => {
   submitStatus.textContent = '';
   showCampaign();
+  syncRoute(true);
 });
 cohorts.addEventListener('change', () => { closeSettings(); showView(); });
 document.querySelector('#refresh').addEventListener('click', () => {
@@ -790,6 +945,9 @@ document.querySelector('#disconnect').addEventListener('click', () => {
   stopPolling();
   closeSubmit();
   closeSettings();
+  // Signing in again returns to the linked place; the URL never held the credential.
+  routeReady = false;
+  pendingRoute = parseRoute(location.hash);
   token = '';
   lastRevision = null;
   lastTrialCount = null;
@@ -1022,9 +1180,45 @@ const liveTrialsById = new Map();
 const base = new URL('./', location.href);
 if (typeof storedPrefs.autoRefresh === 'boolean') autoRefresh.checked = storedPrefs.autoRefresh;
 function liveRunState() { return lastRuntimeState || lastDesiredState; }
+function currentRoute() {
+  // A linked candidate counts until its report opens it (or shows it is absent).
+  return {project: projectId, campaign: activeCampaignId, tab: activeTab,
+    candidate: routeCandidate || deepCandidate};
+}
+async function followRoute(route) {
+  if (route.project && route.project !== projectId) {
+    if (!adminMode || !projectsList.some(item => item.project_id === route.project)) {
+      routeNote('Project ' + route.project + ' not found');
+      syncRoute(false);
+      return;
+    }
+    pendingRoute = route;
+    try {
+      await loadProject(route.project, false);
+    } catch (error) {
+      status.textContent = error.message;
+    }
+    syncRoute(false);
+    return;
+  }
+  if (route.campaign && route.campaign !== activeCampaignId) {
+    if (!campaignsById.has(route.campaign)) {
+      routeNote('Campaign ' + route.campaign + ' not found');
+      syncRoute(false);
+      return;
+    }
+    // Switch first, so the entry being restored is never rewritten with the old campaign.
+    selectCampaign(route.campaign, false, route.candidate);
+    if (route.tab) setActiveTab(route.tab, false);
+    return;
+  }
+  if (route.tab && route.tab !== activeTab) setActiveTab(route.tab);
+  if (route.candidate !== routeCandidate) showRouteCandidate(route.candidate);
+}
 """
     + _LIVE_FRAME_JS
     + _CONNECTION_JS
+    + _ROUTE_JS
     + """
 
 function projectBase() {
@@ -1137,6 +1331,8 @@ function relativeAge(ts) {
 }
 function switchProject(id) {
   if (!token || !adminMode || !id || id === projectId) return;
+  pendingRoute = null;
+  pushRoute({project: id, campaign: '', tab: activeTab, candidate: ''});
   loadProject(id, false).catch(error => { status.textContent = error.message; });
 }
 if (projectPicker) {
@@ -1266,13 +1462,14 @@ if (workspaceFilter) workspaceFilter.addEventListener('input', renderWorkspaceLi
 // Keep relative "updated" labels current while the sidebar is open.
 setInterval(() => { if (workspaceDrawer && workspaceDrawer.open) renderWorkspaceLists(); }, 60000);
 
-function selectCampaign(cid) {
+function selectCampaign(cid, push = true, candidate = '') {
   activeCampaignId = cid || '';
   submitStatus.textContent = '';
   window.dispatchEvent(new Event('swarm-context-change'));
   syncWorkspaceTrigger();
   renderWorkspaceLists();
-  if (activeCampaignId) showCampaign();
+  if (activeCampaignId) showCampaign(candidate);
+  if (push) syncRoute(true);
 }
 
 window.addEventListener('message', async event => {
@@ -1350,6 +1547,7 @@ function statusText() {
 function setActiveTab(tab, notifyFrame = true) {
   activeTab = tab;
   savePrefs({tab});
+  syncRoute(false);
   shellTabs.forEach(btn => {
     const on = btn.dataset.shellTab === tab;
     btn.setAttribute('aria-selected', String(on));
@@ -1529,7 +1727,7 @@ function absorbEvents(events) {
   }
   return changed;
 }
-async function showCampaign() {
+async function showCampaign(candidate = '') {
   const current = ++generation;
   stopPolling();
   clearView();
@@ -1537,6 +1735,10 @@ async function showCampaign() {
   cohorts.hidden = true;
   if (cohortWrap) cohortWrap.hidden = true;
   focusCandidate = null;
+  // A linked candidate is focused in the capture and opened once the report is shown.
+  routeCandidate = '';
+  deepCandidate = candidate;
+  if (candidate) focusCandidate = candidate;
   lastRevision = null;
   lastTrialCount = null;
   lastLifecycleEventId = 0;
@@ -1690,6 +1892,9 @@ if (cancelBtn) cancelBtn.addEventListener('click', () => runLifecycleAction('can
 
 async function loadProject(nextProject, fromLogin = false) {
   const current = ++generation;
+  // A pending link chooses the campaign, tab and candidate; otherwise the newest opens.
+  const wanted = pendingRoute || parseRoute('');
+  pendingRoute = null;
   stopPolling();
   closeSubmit();
   projectId = nextProject;
@@ -1726,6 +1931,17 @@ async function loadProject(nextProject, fromLogin = false) {
   }
   campaignCursor = page.next_cursor || null;
   moreCampaignsBtn.hidden = !campaignCursor;
+  if (wanted.campaign && !campaignsById.has(wanted.campaign)) {
+    try {
+      const meta = await read(campaignBase(wanted.campaign));
+      if (current !== generation) return false;
+      campaignsById.set(wanted.campaign, meta);
+      campaignOrder.push(wanted.campaign);
+    } catch {
+      if (current !== generation) return false;
+      routeNote('Campaign ' + wanted.campaign + ' not found · showing newest');
+    }
+  }
   if (!campaignOrder.length) {
     if (!adminMode && fromLogin) {
       token = '';
@@ -1745,7 +1961,9 @@ async function loadProject(nextProject, fromLogin = false) {
     status.textContent = 'No campaigns in project ' + nextProject + '.';
     return true;
   }
-  activeCampaignId = campaignOrder[0];
+  const linked = campaignsById.has(wanted.campaign);
+  activeCampaignId = linked ? wanted.campaign : campaignOrder[0];
+  if (wanted.tab) setActiveTab(wanted.tab, false);
   loginWrap.hidden = true;
   headerBar.hidden = false;
   mobileDock.hidden = false;
@@ -1754,7 +1972,7 @@ async function loadProject(nextProject, fromLogin = false) {
   disconnectBtn.hidden = openAccess;
   syncWorkspaceTrigger();
   renderWorkspaceLists();
-  await showCampaign();
+  await showCampaign(linked ? wanted.candidate : '');
   return true;
 }
 
@@ -1784,9 +2002,17 @@ login.addEventListener('submit', async event => {
         loginStatus.textContent = 'No projects configured on this service.';
         return;
       }
-      await loadProject(projectsList[0].project_id, true);
+      await loadProject(linkedProject(), true);
     } else {
+      const wanted = pendingRoute || parseRoute('');
+      if (wanted.project && wanted.project !== nextProject) {
+        pendingRoute = {...wanted, project: '', campaign: '', candidate: ''};
+      }
       await loadProject(nextProject, true);
+    }
+    if (token && !headerBar.hidden) {
+      routeReady = true;
+      syncRoute(false);
     }
   } catch (error) {
     if (current === generation || !headerBar || headerBar.hidden) {
@@ -1883,6 +2109,9 @@ disconnectBtn.addEventListener('click', () => {
   closeSubmit();
   closeWorkspace();
   closeSettings();
+  // Signing in again returns to the linked place; the URL never held the credential.
+  routeReady = false;
+  pendingRoute = parseRoute(location.hash);
   token = '';
   projectId = '';
   activeCampaignId = '';
@@ -1928,6 +2157,16 @@ disconnectBtn.addEventListener('click', () => {
   status.textContent = 'Disconnected';
   projectInput.focus();
 });
+// The linked project when it exists, else the first; a missing one says so.
+function linkedProject() {
+  const wanted = pendingRoute || parseRoute('');
+  if (projectsList.some(item => item.project_id === wanted.project)) return wanted.project;
+  if (wanted.project) {
+    routeNote('Project ' + wanted.project + ' not found · showing ' + projectsList[0].project_id);
+    pendingRoute = {...wanted, project: '', campaign: '', candidate: ''};
+  }
+  return projectsList[0].project_id;
+}
 // Open access: skip the form and load every project as the admin view would.
 async function connectOpen() {
   const current = ++generation;
@@ -1944,7 +2183,11 @@ async function connectOpen() {
       loginStatus.textContent = 'No projects configured on this service.';
       return;
     }
-    await loadProject(projectsList[0].project_id, false);
+    await loadProject(linkedProject(), false);
+    if (current === generation || !headerBar.hidden) {
+      routeReady = true;
+      syncRoute(false);
+    }
   } catch (error) {
     if (current !== generation) return;
     loginWrap.hidden = false;
@@ -2017,6 +2260,8 @@ def service_html(*, open_access: bool = False) -> str:
         "#shell-bar{padding:0 10px;gap:8px}"
         "#shell-bar .wb-brand{flex:1 1 auto;min-width:0;gap:6px}"
         "#shell-bar .wb-header-actions{flex:0 1 auto;min-width:0;gap:6px}"
+        # Room for Copy link and Settings beside the workspace trigger on phones.
+        "#shell-bar .wb-ws-trigger{max-width:calc(100vw - 124px)}"
         "#shell-bar #settings-open{flex:none}"
         "}"
     )
