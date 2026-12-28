@@ -830,8 +830,14 @@ _SCRIPT = (
     }
     return {text, tone: (change > 0) === t.maximize ? 'good' : 'danger', v: change};
   }
+  // A trial page names its candidate at the top level and inside the candidate payload.
+  function trialCandidate(trial) {
+    const payload = trial && trial.candidate && typeof trial.candidate === 'object'
+      ? trial.candidate : {};
+    return String(trial.candidate_id || payload.candidate_id || '').slice(0, 200);
+  }
   function makeRow(t, rec, trial, order) {
-    const cid = rec ? rec.id : String(trial.candidate_id || '').slice(0, 200);
+    const cid = rec ? rec.id : trialCandidate(trial);
     const captured = rec && rec.receipt && typeof rec.receipt.trial_id === 'string'
       ? rec.receipt.trial_id : '';
     const trialId = trial ? String(trial.trial_id || '').slice(0, 200) : captured;
@@ -1188,7 +1194,7 @@ _SCRIPT = (
     const start = t.live.rows.length;
     trials.forEach((trial, i) => {
       if (!trial || typeof trial !== 'object') return;
-      const rec = record(t.run, String(trial.candidate_id || ''));
+      const rec = record(t.run, trialCandidate(trial));
       const r = makeRow(t, rec, trial, start + i);
       // New since the previous capture: unknown to it and past everything it counted.
       if (knownTrials && !knownTrials.has(r.key) &&
