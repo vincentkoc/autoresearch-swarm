@@ -1019,3 +1019,114 @@ def test_staging_preserves_distinct_commit_revision_on_identical_tree(tmp_path: 
     assert prov1["resolved_revision"] == rev1
     assert prov2["resolved_revision"] == rev2
     assert prov1["manifest_digest"] == prov2["manifest_digest"]
+
+
+def test_admin_token_lists_and_accesses_all_projects_while_preserving_isolation(
+    tmp_path: Path,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    config, alpha_rev, beta_rev, _, _, _, _ = _build_two_project_config(tmp_path)
+    admin_token = "tok-admin-synthetic-99999"
+    admin_token_file = _write_token(tmp_path / "tokens" / "admin.token", admin_token)
+    admin_cfg = config.model_copy(update={"admin_token_file": admin_token_file})
+    app = service_app(admin_cfg, manage_supervisor=False)
+
+    with TestClient(app) as http:
+        assert http.get("/v1/projects").status_code == 401
+        assert (
+            http.get(
+                "/v1/projects", headers={"Authorization": "Bearer tok-alpha-synthetic-12345"}
+            ).status_code
+            == 403
+        )
+
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        listed = http.get("/v1/projects", headers=admin_headers)
+        assert listed.status_code == 200
+        assert listed.headers["cache-control"] == "no-store"
+        projects = listed.json()["projects"]
+        assert [item["project_id"] for item in projects] == ["alpha", "beta"]
+        assert str(tmp_path) not in listed.text
+        assert admin_token not in listed.text
+
+        assert (
+            http.post(
+                "/v1/projects/alpha/campaigns",
+                headers={"Authorization": "Bearer tok-alpha-synthetic-12345"},
+                json={
+                    "campaign_id": "a-camp",
+                    "revision": alpha_rev,
+                    "candidates": [{"candidate_id": "seed-a", "params": {"x": 1.0}}],
+                    "start": False,
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            http.post(
+                "/v1/projects/beta/campaigns",
+                headers={"Authorization": "Bearer tok-beta-synthetic-67890"},
+                json={
+                    "campaign_id": "b-camp",
+                    "revision": beta_rev,
+                    "candidates": [{"candidate_id": "seed-b", "params": {"x": 2.0}}],
+                    "start": False,
+                },
+            ).status_code
+            == 201
+        )
+
+        a_list = http.get("/v1/projects/alpha/campaigns", headers=admin_headers)
+        b_list = http.get("/v1/projects/beta/campaigns", headers=admin_headers)
+        assert a_list.status_code == 200
+        assert [c["campaign_id"] for c in a_list.json()["items"]] == ["a-camp"]
+        assert b_list.status_code == 200
+        assert [c["campaign_id"] for c in b_list.json()["items"]] == ["b-camp"]
+        assert http.get("/v1/projects/missing", headers=admin_headers).status_code == 404
+
+        assert (
+            http.get(
+                "/v1/projects/beta/campaigns",
+                headers={"Authorization": "Bearer tok-alpha-synthetic-12345"},
+            ).status_code
+            == 403
+        )
+
+
+def test_admin_token_must_be_distinct_and_optional(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    config, _, _, _, _, _, _ = _build_two_project_config(tmp_path)
+    with TestClient(service_app(config, manage_supervisor=False)) as http:
+        assert http.get("/v1/projects").status_code == 401
+        assert (
+            http.get(
+                "/v1/projects", headers={"Authorization": "Bearer tok-alpha-synthetic-12345"}
+            ).status_code
+            == 403
+        )
+
+    dup_file = _write_token(tmp_path / "tokens" / "dup-admin.token", "tok-alpha-synthetic-12345")
+    dup_cfg = config.model_copy(update={"admin_token_file": dup_file})
+    with pytest.raises(ValueError, match="Admin bearer token must be distinct"):
+        service_app(dup_cfg, manage_supervisor=False)
+
+    # load_service_config resolves relative admin_token_file paths cleanly.
+    admin_file = _write_token(tmp_path / "tokens" / "admin.token", "tok-admin-yaml-77777")
+    cfg_yaml = tmp_path / "service.yaml"
+    cfg_yaml.write_text(
+        "state_dir: ./state\n"
+        "admin_token_file: ./tokens/admin.token\n"
+        "runners:\n"
+        "  py-cpu:\n"
+        "    command: ['python3', 'eval.py']\n"
+        "projects:\n"
+        "  alpha:\n"
+        f"    workspace: {config.projects['alpha'].workspace}\n"
+        f"    token_file: {config.projects['alpha'].token_file}\n"
+        "    allowed_runners: ['py-cpu']\n",
+        encoding="utf-8",
+    )
+    loaded = load_service_config(cfg_yaml)
+    assert loaded.admin_token_file == admin_file.resolve()

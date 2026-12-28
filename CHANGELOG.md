@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in shared-service `admin_token_file` support with `GET /v1/projects` and a live
+  project switcher in the Overprint web workbench (leave Project ID blank when connecting with
+  an admin key), preserving strict per-project isolation for project tokens.
+
 - Copy local diff-evaluation workspaces so unchanged evaluators and helper modules
   resolving `__file__` read candidate files rather than silently evaluating the
   original baseline. Covers all `apply_diff` entry points and baseline attempts;

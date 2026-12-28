@@ -359,23 +359,41 @@ def service_app(
     app.state.service_supervisor = owned_supervisor
     create_lock = threading.Lock()
 
+    def _extract_bearer(authorization: str | None) -> str:
+        scheme, _, presented = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not presented:
+            raise HTTPException(
+                401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"}
+            )
+        return presented
+
+    def authorize_admin(
+        response: Response,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> None:
+        presented = _extract_bearer(authorization)
+        is_admin, authenticated_project = verifier.authenticate_scope(presented)
+        if not is_admin and authenticated_project is None:
+            raise HTTPException(
+                401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"}
+            )
+        if not is_admin:
+            raise HTTPException(403, "Admin bearer token required")
+        response.headers["Cache-Control"] = "no-store"
+
     def authorize_project(
         request: Request,
         project_id: str,
         response: Response,
         authorization: Annotated[str | None, Header()] = None,
     ) -> None:
-        scheme, _, presented = (authorization or "").partition(" ")
-        if scheme.lower() != "bearer" or not presented:
+        presented = _extract_bearer(authorization)
+        is_admin, authenticated_project = verifier.authenticate_scope(presented)
+        if not is_admin and authenticated_project is None:
             raise HTTPException(
                 401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"}
             )
-        authenticated_project = verifier.authenticate(presented)
-        if authenticated_project is None:
-            raise HTTPException(
-                401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"}
-            )
-        if authenticated_project != project_id:
+        if not is_admin and authenticated_project != project_id:
             raise HTTPException(403, "Bearer token does not authorize this project")
         project = config.projects.get(project_id)
         if project is None:
@@ -383,6 +401,7 @@ def service_app(
         request.state.project = project
         response.headers["Cache-Control"] = "no-store"
 
+    admin_protected = [Depends(authorize_admin)]
     protected = [Depends(authorize_project)]
 
     def project_for(request: Request) -> ProjectProfile:
@@ -435,6 +454,10 @@ def service_app(
                 "Referrer-Policy": "no-referrer",
             },
         )
+
+    @app.get("/v1/projects", dependencies=admin_protected)
+    def list_projects() -> dict[str, Any]:
+        return {"projects": [config.projects[pid].public_view() for pid in sorted(config.projects)]}
 
     @app.get("/v1/projects/{project_id}", dependencies=protected)
     def project_info(request: Request) -> dict[str, Any]:

@@ -559,6 +559,7 @@ const tokenInput = document.querySelector('#token');
 const headerBar = document.querySelector('#shell-bar');
 const mobileDock = document.querySelector('#shell-dock');
 const projectBadge = document.querySelector('#project-badge');
+const projectSelect = document.querySelector('#project-select');
 const titleEl = document.querySelector('#active-title');
 const picker = document.querySelector('#campaign');
 const moreCampaignsBtn = document.querySelector('#more-campaigns');
@@ -589,6 +590,7 @@ const status = document.querySelector('#status');
 const loginStatus = document.querySelector('#login-status');
 let projectId = '';
 let token = '';
+let adminMode = false;
 let campaignCursor = null;
 let generation = 0;
 let pollTimer = null;
@@ -982,62 +984,135 @@ if (pauseBtn) pauseBtn.addEventListener('click', () => runLifecycleAction('pause
 if (resumeBtn) resumeBtn.addEventListener('click', () => runLifecycleAction('resume'));
 if (cancelBtn) cancelBtn.addEventListener('click', () => runLifecycleAction('cancel'));
 
+async function loadProject(nextProject, fromLogin = false) {
+  const current = ++generation;
+  stopPolling();
+  closeSubmit();
+  projectId = nextProject;
+  clearView();
+  campaignsById.clear();
+  picker.replaceChildren();
+  cohorts.replaceChildren();
+  picker.hidden = true;
+  cohorts.hidden = true;
+  moreCampaignsBtn.hidden = true;
+  lastRevision = null;
+  lastTrialCount = null;
+  lastRuntimeState = '';
+  lastDesiredState = '';
+  lastLifecycleEventId = 0;
+  lastCampaignEventId = 0;
+  lastEventKind = '';
+  lastUpdated = '';
+  focusCandidate = null;
+  syncCampaignMeta(null);
+  submitStatus.textContent = '';
+  status.textContent = 'Loading campaigns…';
+  campaignCursor = null;
+  const query = new URLSearchParams({limit: '100'});
+  const page = await read(projectBase() + '/campaigns?' + query);
+  if (current !== generation) return false;
+  for (const item of page.items || []) {
+    campaignsById.set(item.campaign_id, item);
+    picker.add(new Option(item.campaign_id, item.campaign_id));
+  }
+  campaignCursor = page.next_cursor || null;
+  moreCampaignsBtn.hidden = !campaignCursor;
+  if (!picker.options.length) {
+    if (!adminMode && fromLogin) {
+      token = '';
+      projectId = '';
+      loginStatus.textContent = 'No campaigns in project ' + nextProject + '.';
+      status.textContent = 'No campaigns in project.';
+      return false;
+    }
+    if (projectSelect && adminMode) projectSelect.value = projectId;
+    if (titleEl) {
+      titleEl.textContent = 'No campaigns';
+      titleEl.hidden = false;
+    }
+    loginWrap.hidden = true;
+    headerBar.hidden = false;
+    mobileDock.hidden = false;
+    autoWrap.hidden = true;
+    submitOpen.hidden = true;
+    disconnectBtn.hidden = false;
+    status.textContent = 'No campaigns in project ' + nextProject + '.';
+    return true;
+  }
+  if (projectBadge) {
+    projectBadge.textContent = projectId;
+    projectBadge.hidden = adminMode;
+  }
+  if (projectSelect && adminMode) {
+    projectSelect.value = projectId;
+    projectSelect.hidden = false;
+  }
+  picker.hidden = picker.options.length < 2;
+  if (titleEl) titleEl.hidden = picker.options.length >= 2;
+  loginWrap.hidden = true;
+  headerBar.hidden = false;
+  mobileDock.hidden = false;
+  autoWrap.hidden = false;
+  submitOpen.hidden = false;
+  disconnectBtn.hidden = false;
+  await showCampaign();
+  return true;
+}
+
 login.addEventListener('submit', async event => {
   event.preventDefault();
   const current = ++generation;
   stopPolling();
   const nextProject = projectInput.value.trim();
-  const nextToken = tokenInput.value;
+  const nextToken = tokenInput.value.trim();
   tokenInput.value = '';
-  if (!nextProject || !nextToken) {
-    loginStatus.textContent = 'Project ID and bearer token are required.';
+  if (!nextToken) {
+    loginStatus.textContent = 'Bearer token is required.';
     return;
   }
-  projectId = nextProject;
   token = nextToken;
-  clearView();
-  campaignsById.clear();
-  picker.replaceChildren();
-  picker.hidden = true;
-  cohorts.hidden = true;
-  syncCampaignMeta(null);
-  submitStatus.textContent = '';
+  adminMode = !nextProject;
+  if (projectSelect) {
+    projectSelect.replaceChildren();
+    projectSelect.hidden = true;
+  }
+  if (projectBadge) projectBadge.hidden = false;
   loginStatus.textContent = 'Connecting…';
-  status.textContent = 'Loading campaigns…';
   try {
-    campaignCursor = null;
-    const query = new URLSearchParams({limit: '100'});
-    const page = await read(projectBase() + '/campaigns?' + query);
-    if (current !== generation) return;
-    for (const item of page.items || []) {
-      campaignsById.set(item.campaign_id, item);
-      picker.add(new Option(item.campaign_id, item.campaign_id));
+    if (adminMode) {
+      const payload = await read('v1/projects');
+      if (current !== generation) return;
+      const projects = payload.projects || [];
+      if (!projects.length) {
+        token = '';
+        adminMode = false;
+        loginStatus.textContent = 'No projects configured on this service.';
+        return;
+      }
+      if (projectSelect) {
+        for (const item of projects) {
+          projectSelect.add(new Option(item.project_id, item.project_id));
+        }
+        projectSelect.hidden = false;
+      }
+      if (projectBadge) projectBadge.hidden = true;
+      await loadProject(projects[0].project_id, true);
+    } else {
+      await loadProject(nextProject, true);
     }
-    campaignCursor = page.next_cursor || null;
-    moreCampaignsBtn.hidden = !campaignCursor;
-    if (!picker.options.length) {
-      token = '';
-      projectId = '';
-      loginStatus.textContent = 'No campaigns in project ' + nextProject + '.';
-      status.textContent = 'No campaigns in project.';
-      return;
-    }
-    if (projectBadge) projectBadge.textContent = projectId;
-    picker.hidden = picker.options.length < 2;
-    if (titleEl) titleEl.hidden = picker.options.length >= 2;
-    loginWrap.hidden = true;
-    headerBar.hidden = false;
-    mobileDock.hidden = false;
-    autoWrap.hidden = false;
-    submitOpen.hidden = false;
-    disconnectBtn.hidden = false;
-    await showCampaign();
   } catch (error) {
-    if (current === generation) {
+    if (current === generation || !headerBar || headerBar.hidden) {
       token = '';
       projectId = '';
+      adminMode = false;
       campaignsById.clear();
       picker.replaceChildren();
+      if (projectSelect) {
+        projectSelect.replaceChildren();
+        projectSelect.hidden = true;
+      }
+      if (projectBadge) projectBadge.hidden = false;
       loginStatus.textContent = error.message;
       status.textContent = error.message;
     }
@@ -1089,6 +1164,14 @@ submitForm.addEventListener('submit', async event => {
     candSubmit.disabled = false;
   }
 });
+if (projectSelect) {
+  projectSelect.addEventListener('change', () => {
+    if (!token || !projectSelect.value) return;
+    loadProject(projectSelect.value, false).catch(error => {
+      status.textContent = error.message;
+    });
+  });
+}
 picker.addEventListener('change', () => {
   submitStatus.textContent = '';
   showCampaign();
@@ -1118,6 +1201,7 @@ disconnectBtn.addEventListener('click', () => {
   closeSubmit();
   token = '';
   projectId = '';
+  adminMode = false;
   projectInput.value = '';
   tokenInput.value = '';
   campaignsById.clear();
@@ -1144,7 +1228,14 @@ disconnectBtn.addEventListener('click', () => {
   cohorts.replaceChildren();
   picker.hidden = cohorts.hidden = true;
   moreCampaignsBtn.hidden = true;
-  if (projectBadge) projectBadge.textContent = '';
+  if (projectBadge) {
+    projectBadge.textContent = '';
+    projectBadge.hidden = false;
+  }
+  if (projectSelect) {
+    projectSelect.replaceChildren();
+    projectSelect.hidden = true;
+  }
   headerBar.hidden = true;
   mobileDock.hidden = true;
   loginWrap.hidden = false;
@@ -1227,17 +1318,18 @@ def service_html() -> str:
         "<h2>Connect to project workspace</h2>"
         "<form><div class=op-stack>"
         "<label class=op-field>Project ID"
-        "<input id=project class=op-input type=text autocomplete=off spellcheck=false required "
-        "placeholder='e.g. demo-project'></label>"
+        "<input id=project class=op-input type=text autocomplete=off spellcheck=false "
+        "placeholder='e.g. demo-project (blank for admin key)'></label>"
         "<label class=op-field>Bearer token"
         "<input id=token class=op-input type=password autocomplete=off required "
-        "placeholder='Paste project bearer token'></label>"
+        "placeholder='Paste project or admin bearer token'></label>"
         "<div class=op-row><button class=op-button data-tone=primary>Connect</button>"
         "<span id=login-status role=status>Credentials stay in memory only.</span></div>"
         "</div></form></div></div>"
         "<header class='op-shell-bar wb-header' id=shell-bar hidden>"
         "<div class=wb-brand>"
         "<span id=project-badge></span>"
+        "<select id=project-select class=op-input aria-label=Project hidden></select>"
         "<h1 id=active-title>Campaigns</h1>"
         "<select id=campaign class=op-input aria-label=Campaign hidden></select>"
         "<button type=button id=more-campaigns class=op-button hidden>More campaigns</button>"
