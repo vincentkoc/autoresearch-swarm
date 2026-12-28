@@ -390,6 +390,13 @@ async function testDrawers(cdp) {
     'Audit slide-over closes cleanly');
 }
 
+// What a reader sees on screen, for reviewing layout at a glance.
+async function viewShot(cdp, name) {
+  const {data} = await cdp.send('Page.captureScreenshot', {format: 'png'});
+  await mkdir(output, {recursive: true});
+  await writeFile(new URL(name, output), Buffer.from(data, 'base64'));
+}
+
 async function screenshot(cdp, name) {
   const { cssContentSize } = await cdp.send('Page.getLayoutMetrics');
   assert.ok(cssContentSize.height > 0 && cssContentSize.height <= 20_000, 'Bounded screenshot height');
@@ -563,7 +570,10 @@ async function testPlayback(cdp, width) {
   assert.ok(state.shown > 0 && state.shown < state.total, 'Scrubbing hides later observations');
   assert.ok(state.replaying && state.clipped && state.head === '', 'Best line clipped at the playhead');
   assert.match(state.readout, /^t\+\d+:\d\d(:\d\d)? · \d+\/48 observations · best [\d.]+$/);
-  if (width === 1440 || width === 390) await screenshot(cdp, `overview-playback-${width}.png`);
+  if (width === 1440 || width === 390) {
+    await cdp.evaluate("document.querySelector('[data-panel=overview] [data-playback]').scrollIntoView({block: 'center'})");
+    await viewShot(cdp, `overview-playback-${width}.png`);
+  }
   await cdp.evaluate("document.querySelector('[data-panel=overview] [data-playback-play]').click()");
   state = await read();
   assert.equal(state.pressed, 'true', 'Play toggles to Pause');
@@ -597,7 +607,10 @@ async function testLineageZoom(cdp, width) {
   state = await read();
   assert.ok(state.zoom < 1 && state.fits, 'Fit shows the whole graph: ' + JSON.stringify(state));
   assert.equal(state.level, Math.round(state.zoom * 100) + '%');
-  if (width === 1440 || width === 390) await screenshot(cdp, `lineage-fit-${width}.png`);
+  if (width === 1440 || width === 390) {
+    await cdp.evaluate("document.querySelector('[data-panel=lineage] .wb-lineage').scrollIntoView({block: 'start'})");
+    await viewShot(cdp, `lineage-fit-${width}.png`);
+  }
   const before = state.zoom;
   await cdp.send('Input.dispatchMouseEvent', {type: 'mouseWheel', x: state.cx, y: state.cy,
     deltaX: 0, deltaY: -40, modifiers: 2});
