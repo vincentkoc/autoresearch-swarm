@@ -1,9 +1,13 @@
 // Shared-service browser contract; synthetic data only, no live credentials.
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
+import {writeFileSync} from 'node:fs';
 
 export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
   const requests = [];
+  let pageTwoFailures = 1;
+  let holdEvidence = false;
+  let pendingEvidence = null;
   const fullDiff = '--- a/target.py\n+++ b/target.py\n' + '+full diff line\n'.repeat(1000);
   const server = createServer((req, res) => {
     const u = new URL(req.url, 'http://localhost');
@@ -34,21 +38,30 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
           payload:'<img src=x onerror=alert(1)>'}],next_cursor:page ? null:1}});
     }
     if (u.pathname.endsWith('/candidate')) return send({
-      candidate_id:'candidate-1',diff:fullDiff,source_revision:'synthetic-revision',
+      campaign_id:'new-replay',candidate_id:'candidate-1',candidate_alias:'clear-test-candidate',
+      candidate:{candidate_id:'candidate-1',diff:fullDiff,source_revision:'synthetic-revision'},
     });
-    if (u.pathname.endsWith('/trials')) return send({
-      trials:[{trial_id:'trial-1',candidate_alias:'clear-test-candidate',
-        status:'completed',candidate:{candidate_id:'candidate-1',diff:fullDiff}}],
-      total:1,next_cursor:null,
-    });
-    if (u.pathname.endsWith('/evidence')) return send({
+    if (u.pathname.endsWith('/trials')) {
+      const second = u.searchParams.has('cursor');
+      if (second && pageTwoFailures-- > 0) { res.writeHead(503); return send({detail:'Retry page'}); }
+      return send({
+        trials:[{trial_id:second ? 'trial-2':'trial-1',candidate_alias:second ? 'second-candidate':'clear-test-candidate',
+          status:'completed',candidate:{candidate_id:second ? 'candidate-2':'candidate-1',diff:fullDiff}}],
+        total:2,next_cursor:second ? null:'trial-page-2',
+      });
+    }
+    if (u.pathname.endsWith('/evidence')) {
+      const respond = () => send({
       campaign_id:'new-replay',trial_id:'trial-1',
       candidate:{candidate_id:'candidate-1',diff:fullDiff},
       trial:{trial_id:'trial-1'},
-      attempts:[{attempt_id:'attempt-1',status:'failed',
-        error:'complete diagnostic sentinel',feedback:{metric_13:13}}],
+      attempts:[{attempt_id:'attempt-1',number:1,observation:{status:'failed',
+        error:'complete diagnostic sentinel',feedback:{metric_13:13}}}],
       total:1,next_cursor:null,
-    });
+      });
+      if (holdEvidence) { pendingEvidence = respond; return; }
+      return respond();
+    }
     if (u.pathname.endsWith('/artifacts')) return send({items:[]});
     return send({runtime_state:'completed',desired_state:'completed'});
   });
@@ -94,13 +107,38 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
           },sessionId);
           return r.result.value;
         },'Service '+tab+' at '+width);
+        if (tab === 'lineage' && width === 320) {
+          const shot=await cdp.send('Page.captureScreenshot',{format:'png'});
+          writeFileSync('artifacts/report-view/service-lineage-mobile.png',Buffer.from(shot.data,'base64'));
+        }
       }
     }
-    await cdp.evaluate("document.querySelector('#evidence-open').click()");
+    async function clickVisible(selector) {
+      assert.ok(await cdp.evaluate(`(() => {
+        const node=document.querySelector(${JSON.stringify(selector)});
+        node.scrollIntoView({block:'center'});
+        const r=node.getBoundingClientRect();
+        const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+        return r.width>0 && r.height>0 && r.left>=0 && r.right<=innerWidth &&
+          r.top>=0 && r.bottom<=innerHeight && (hit===node || node.contains(hit));
+      })()`),'Visible and hittable '+selector);
+      await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+    }
+    await clickVisible('#evidence-open');
     await waitUntil(() => cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.includes('clear-test-candidate')"),
       'Evidence trial list');
-    await cdp.evaluate("document.querySelector('#evidence-content button').click()");
+    await cdp.evaluate("document.querySelector('#evidence-query').value='A'; document.querySelector('#evidence-search').click()");
+    await waitUntil(() => requests.some(p=>p.includes('q=A')),'Search A');
+    await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('clear-test-candidate')"),'Search results');
+    await cdp.evaluate("document.querySelector('#evidence-query').value='B'");
+    await clickVisible('#evidence-more');
+    await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-status').textContent.includes('Retry page') && !document.querySelector('#evidence-more').disabled"),'Retry enabled');
+    await clickVisible('#evidence-more');
+    await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('second-candidate')"),'Retry page success');
+    assert.equal(await cdp.evaluate("document.querySelectorAll('#evidence-content section').length"),2);
+    assert.ok(requests.filter(p=>p.includes('cursor=trial-page-2')).every(p=>p.includes('q=A')));
+    await clickVisible('#evidence-content button');
     await waitUntil(() => cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.includes('complete diagnostic sentinel')"),
       'Full attempt diagnostics');
@@ -108,21 +146,51 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
       "document.querySelector('#evidence-content').textContent.includes('metric_13')"));
     assert.ok(await cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.length > 12000"));
+    const evidenceShot=await cdp.send('Page.captureScreenshot',{format:'png'});
+    writeFileSync('artifacts/report-view/service-full-evidence.png',Buffer.from(evidenceShot.data,'base64'));
     await cdp.evaluate("document.querySelector('#evidence-events').click()");
     await waitUntil(() => cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.includes('recorded-result')"),
       'Recorded events');
     assert.equal(await cdp.evaluate("document.querySelector('#evidence-content img') === null"),true);
-    await cdp.evaluate("document.querySelector('#evidence-more').click()");
+    await clickVisible('#evidence-more');
     await waitUntil(() => cdp.evaluate(
       "document.querySelector('#evidence-content').textContent.includes('second-page-event')"),
       'Event pagination');
-    await cdp.evaluate(`document.querySelector('#evidence-close').click();
-      document.querySelector('#project-select').value='beta';
+    await clickVisible('#evidence-close');
+    // Exercise the real credential-free iframe bridge and nested candidate envelope.
+    await cdp.send('Runtime.evaluate',{expression:
+      "parent.postMessage({type:'swarm-evidence',candidate_id:'candidate-1'},'*')"},sessionId);
+    await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('synthetic-revision')"),'Full candidate bridge');
+    assert.ok(requests.some(p=>p.includes('/candidate?identifier=candidate-1')));
+    await clickVisible('#evidence-close');
+    async function holdAttempt() {
+      holdEvidence=true; pendingEvidence=null;
+      await clickVisible('#evidence-open');
+      await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content button') !== null"),'Trial list for delayed receipt');
+      await clickVisible('#evidence-content button');
+      await waitUntil(() => pendingEvidence,'Pending evidence response');
+    }
+    async function releaseAndCheck() {
+      const respond=pendingEvidence; pendingEvidence=null; holdEvidence=false; respond();
+      await waitUntil(() => cdp.evaluate("!document.querySelector('#evidence-dialog').open && document.querySelector('#evidence-content').textContent === ''"),'Stale evidence cleared');
+      // Allow all pending response callbacks to run before asserting absence.
+      await cdp.evaluate("new Promise(resolve=>setTimeout(resolve,150))");
+      assert.equal(await cdp.evaluate("document.querySelector('#evidence-content').textContent"),'');
+    }
+    await holdAttempt();
+    await cdp.evaluate(`document.querySelector('#campaign').value='old-baseline';
+      document.querySelector('#campaign').dispatchEvent(new Event('change'));`);
+    await releaseAndCheck();
+    await waitUntil(() => cdp.evaluate("document.querySelector('#status').textContent.includes('2 trials')"),'Changed campaign');
+    await holdAttempt();
+    await cdp.evaluate(`document.querySelector('#project-select').value='beta';
       document.querySelector('#project-select').dispatchEvent(new Event('change'));`);
-    await waitUntil(() => cdp.evaluate(
-      "document.querySelector('#evidence-content').textContent === ''"),
-      'Old project evidence cleared');
+    await releaseAndCheck();
+    await waitUntil(() => cdp.evaluate("document.querySelector('#status').textContent.includes('2 trials')"),'Changed project');
+    await holdAttempt();
+    await cdp.evaluate("document.querySelector('#disconnect').click()");
+    await releaseAndCheck();
     assert.deepEqual(await cdp.evaluate('window.__smokeErrors'),[]);
   } finally {
     server.closeAllConnections();

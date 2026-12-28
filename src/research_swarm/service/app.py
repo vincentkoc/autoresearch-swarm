@@ -642,7 +642,12 @@ def service_app(
             raise ValueError(f"Unknown report tab {tab!r}")
         _, db_path = _campaign_db(project_for(request), campaign_id)
         reader = CampaignReader(db_path)
-        result = capture(reader.database, campaign_id, focus_candidate=focus or None)
+        result = capture(
+            reader.database,
+            campaign_id,
+            focus_candidate=focus or None,
+            comparison_digest=cohort,
+        )
         if cohort is None and len(result["observed_cohorts"]) > 1:
             raise ValueError("Select a cohort from the campaign snapshot")
         selected_cohort = result["comparison_digest"] if cohort is None else cohort
@@ -658,6 +663,7 @@ def service_app(
                 metric=metric,
                 title=campaign_id,
                 embedded=embed,
+                initial_tab=tab or "overview",
             ),
             headers={
                 "Content-Security-Policy": campaign_ui.report_csp(),

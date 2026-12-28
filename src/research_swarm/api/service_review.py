@@ -57,7 +57,7 @@ SCRIPT = r"""
   }
   function start(clear = true) {
     const n = ++epoch;
-    owner = {project: projectId, campaign: picker.value, generation};
+    owner = {project: projectId, campaign: picker.value};
     continuation = null;
     more.hidden = true;
     if (clear) content.replaceChildren();
@@ -68,7 +68,7 @@ SCRIPT = r"""
   }
   function current(n) {
     return epoch === n && owner && owner.project === projectId &&
-      owner.campaign === picker.value && owner.generation === generation && dialog.open;
+      owner.campaign === picker.value && dialog.open;
   }
   function path() { return campaignBase(owner.campaign); }
   async function guarded(n, fn) {

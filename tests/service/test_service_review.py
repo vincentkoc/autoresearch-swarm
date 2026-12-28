@@ -1,5 +1,8 @@
 """Bounded campaign selection and generated evidence-shell regressions."""
 
+import base64
+import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -28,7 +31,11 @@ def test_newest_campaign_pages_are_scoped_and_stable(tmp_path: Path) -> None:
                 },
             )
             assert response.status_code == 201, response.text
-        page = registry.list_project("alpha", order="newest", limit=1)
+        url = "/v1/projects/alpha/campaigns"
+        response = client.get(url, headers=headers, params={"order": "newest", "limit": 1})
+        assert response.status_code == 200
+        page = response.json()
+        assert client.get(url, headers=headers, params={"order": "invalid"}).status_code == 422
         assert [x["campaign_id"] for x in page["items"]] == ["m-new"]
         cursor = page["next_cursor"]
         assert cursor
@@ -48,9 +55,35 @@ def test_newest_campaign_pages_are_scoped_and_stable(tmp_path: Path) -> None:
             "m-new",
             "z-old",
         ]
-        for invalid in ["garbage", "newest:not-json", "newest:" + "x" * 3000]:
+        invalid_timestamps = [10**400, 10**100, 2**64, float("inf"), float("nan"), -1, True]
+        malformed = [
+            "newest:"
+            + base64.urlsafe_b64encode(
+                json.dumps(
+                    {"project": "alpha", "order": "newest", "at": at, "id": "m-new"}
+                ).encode()
+            ).decode()
+            for at in invalid_timestamps
+        ]
+        for invalid in ["garbage", "newest:not-json", "newest:" + "x" * 3000, *malformed]:
             with pytest.raises(ValueError):
                 registry.list_project("alpha", order="newest", cursor=invalid)
+            response = client.get(
+                url, headers=headers, params={"order": "newest", "cursor": invalid}
+            )
+            assert response.status_code == 400
+        # Equal timestamps use the campaign ID as the deterministic tie breaker.
+        with sqlite3.connect(config.state_dir / "service.sqlite") as db:
+            db.execute("UPDATE service_campaigns SET created_at=100 WHERE project_id='alpha'")
+        ids = []
+        cursor = None
+        while True:
+            page = registry.list_project("alpha", order="newest", limit=1, cursor=cursor)
+            ids.extend(x["campaign_id"] for x in page["items"])
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        assert ids == ["z-old", "m-new", "a-middle"]
 
 
 def test_service_review_is_visible_private_and_scoped() -> None:
@@ -66,7 +99,7 @@ def test_service_review_is_visible_private_and_scoped() -> None:
     assert "order: 'newest'" in _SERVICE_SCRIPT
     assert "owner.project === projectId" in _SERVICE_SCRIPT
     assert "owner.campaign === picker.value" in _SERVICE_SCRIPT
-    assert "owner.generation === generation" in _SERVICE_SCRIPT
+    assert "owner.generation" not in _SERVICE_SCRIPT
     assert "event.source !== frame?.contentWindow" in _SERVICE_SCRIPT
     assert "node.textContent = text" in _SERVICE_SCRIPT
     assert "localStorage" not in _SERVICE_SCRIPT
