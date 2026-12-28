@@ -737,7 +737,10 @@ export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
     const loads = cdp.loaded.size;
     await cdp.send('Page.reload', {});
     await waitUntil(() => cdp.loaded.size > loads, 'Deep link reload');
+    await waitUntil(() => cdp.evaluate("!document.querySelector('#login-wrap').hidden"),
+      'Reload asks for the credential again');
     assert.equal(await cdp.evaluate("document.querySelector('#token').value"), '');
+    assert.equal(await cdp.evaluate('location.hash'), linked, 'Reload keeps the link');
     await signIn();
     assert.deepEqual(await place(), expected, 'Reload returns to the same place');
     opened = await drawer(stale);
@@ -745,8 +748,20 @@ export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
 
     // Switching campaign pushes history; Back restores the previous campaign and candidate.
     stale = await iframeIds();
-    await cdp.evaluate(`document.querySelector('#workspace-open').click();
-      document.querySelector('[data-campaign-id="new-run"]').click();`);
+    // A real click, as a reader makes it: history entries need user activation to stay
+    // reachable with Back.
+    await cdp.evaluate("document.querySelector('#workspace-open').click()");
+    await waitUntil(() => cdp.evaluate("document.querySelector('#workspace-drawer').open"),
+      'Workspace drawer');
+    const row = await cdp.evaluate(`(async () => {
+      const drawer = document.querySelector('#workspace-drawer');
+      await Promise.all(drawer.getAnimations().map(a => a.finished.catch(() => {})));
+      const r = document.querySelector('[data-campaign-id="new-run"]').getBoundingClientRect();
+      return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await cdp.send('Input.dispatchMouseEvent', {type, ...row, button: 'left', clickCount: 1});
+    }
     await waitUntil(async () => (await place()).camp === 'new-run', 'Campaign switch');
     await waitUntil(async () => (await place()).hash === '#/p/alpha/c/new-run/lineage',
       'Campaign switch updates the link');
@@ -755,8 +770,17 @@ export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
       return Boolean(frame && !frame.hidden && !frame.dataset.preload && frame.hasAttribute('srcdoc'));
     })()`), 'Switched report shown');
     stale = await iframeIds();
-    await cdp.evaluate('history.back()');
-    await waitUntil(async () => (await place()).camp === 'old-run', 'Back restores the campaign');
+    await cdp.evaluate(`window.__routeLog = [history.length, location.hash];
+      addEventListener('popstate', () => window.__routeLog.push('pop ' + location.hash));
+      addEventListener('hashchange', () => window.__routeLog.push('hash ' + location.hash));
+      history.back();`);
+    try {
+      await waitUntil(async () => (await place()).camp === 'old-run', 'Back restores the campaign');
+    } catch (error) {
+      error.message += ' ' + JSON.stringify([await place(), await cdp.evaluate('window.__routeLog'),
+        await cdp.evaluate('window.__smokeErrors')]);
+      throw error;
+    }
     await waitUntil(async () => (await place()).hash === linked, 'Back keeps the full link');
     assert.deepEqual(await place(), expected, 'Back restores the full link');
     opened = await drawer(stale);
