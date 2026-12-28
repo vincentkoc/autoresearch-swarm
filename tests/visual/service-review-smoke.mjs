@@ -604,6 +604,7 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
     })()`);
     assert.deepEqual(header, {fits: true, shown: true, clear: true, settings: true},
       'Offline state fits the phone header');
+    assert.match((await conn()).text, /^Offline · \d+s$/, 'Phones show the short countdown');
     await shot('service-offline-mobile.png');
     await cdp.send('Emulation.setDeviceMetricsOverride',
       {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});

@@ -258,6 +258,7 @@ function showRetry() {
     : 'Offline — retrying in ' + seconds + 's');
   connState.title = 'Offline — retrying in ' + seconds + 's';
 }
+narrowHeader.addEventListener('change', () => { if (connTicker) showRetry(); });
 function markOffline() {
   failures++;
   stopConnTicker();
