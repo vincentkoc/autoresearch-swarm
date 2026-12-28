@@ -19,12 +19,14 @@ from research_swarm.swarm.operators.providers.base import (
     _non_negative_int,
     _normalize_base_url,
     _post_with_retry,
+    _redact_secret,
     _resolve_api_key,
     _sanitize_httpx_error,
     _strip_code_fences,
     _validate_retry_config,
     _validate_timeout,
 )
+from research_swarm.swarm.operators.providers.settings import RequestSettings, request_fields
 
 
 class _OllamaResponse(BaseModel):
@@ -73,6 +75,31 @@ def _is_seed_unsupported(exc: httpx.HTTPStatusError, seed_param: str) -> bool:
             or "unknown" in detail
             or "not permitted" in detail
         )
+    )
+
+
+_SETTINGS_REJECTION_STATUS_CODES = frozenset({400, 403, 404, 422})
+
+
+def _settings_rejection(
+    exc: httpx.HTTPStatusError,
+    *,
+    label: str,
+    model: str,
+    settings: RequestSettings,
+    secret: str | None,
+) -> ProviderError | None:
+    """Report a client error on a request carrying reasoning/priority as a proposer error."""
+    status = exc.response.status_code
+    if not settings.active or status not in _SETTINGS_REJECTION_STATUS_CODES:
+        return None
+    try:
+        detail = exc.response.text.strip()
+    except Exception:
+        detail = ""
+    detail = _redact_secret(detail, secret)[:512] or exc.response.reason_phrase
+    return ProviderError(
+        f"{label} rejected model {model!r} with {settings.describe()} (HTTP {status}): {detail}"
     )
 
 
@@ -137,6 +164,7 @@ class Ollama:
         timeout: float | None = None,
         max_retries: int = 3,
         retry_base_delay: float = 0.5,
+        settings: RequestSettings | None = None,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("Ollama model must be non-empty")
@@ -152,26 +180,37 @@ class Ollama:
         resolved = _resolve_ollama_base_url(base_url, host, port)
         self.base_url = resolved
         self.url = resolved if resolved.endswith("/api/generate") else f"{resolved}/api/generate"
+        self.settings = settings if settings is not None else RequestSettings(provider="ollama")
         self.usage = UsageTotals()
 
     def __repr__(self) -> str:
         return f"Ollama(model={self.model!r}, url={self.url!r})"
 
     async def __call__(self, prompt: str, schema: dict[str, Any], seed: int) -> str:
+        body: dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "format": schema,
+            "stream": False,
+            "options": {"seed": seed, "num_predict": self.num_predict},
+            **request_fields(self.settings),
+        }
         async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
-            response = await _post_with_retry(
-                client,
-                self.url,
-                json_body={
-                    "model": self.model,
-                    "prompt": prompt,
-                    "format": schema,
-                    "stream": False,
-                    "options": {"seed": seed, "num_predict": self.num_predict},
-                },
-                max_retries=self.max_retries,
-                retry_base_delay=self.retry_base_delay,
-            )
+            try:
+                response = await _post_with_retry(
+                    client,
+                    self.url,
+                    json_body=body,
+                    max_retries=self.max_retries,
+                    retry_base_delay=self.retry_base_delay,
+                )
+            except httpx.HTTPStatusError as exc:
+                rejection = _settings_rejection(
+                    exc, label="Ollama", model=self.model, settings=self.settings, secret=None
+                )
+                if rejection is not None:
+                    raise rejection from exc
+                raise
             parsed = _OllamaResponse.model_validate_json(response.content)
             self.usage.record(
                 requests=1,
@@ -198,6 +237,7 @@ class OpenAICompatible:
         timeout: float | None = None,
         max_retries: int = 3,
         retry_base_delay: float = 0.5,
+        settings: RequestSettings | None = None,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("OpenAICompatible model must be non-empty")
@@ -223,6 +263,7 @@ class OpenAICompatible:
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
+        self.settings = settings if settings is not None else RequestSettings(provider="openai")
         self.usage = UsageTotals()
 
     def __repr__(self) -> str:
@@ -254,6 +295,7 @@ class OpenAICompatible:
             body[self.seed_param] = seed
         if self.temperature is not None:
             body["temperature"] = self.temperature
+        body.update(request_fields(self.settings))
         if mode == "json_schema":
             body["messages"] = [{"role": "user", "content": prompt}]
             body["response_format"] = {
@@ -347,6 +389,15 @@ class OpenAICompatible:
                 if mode == "json_schema" and _is_json_schema_unsupported(exc):
                     self.json_mode = "json_object"
                     continue
+                rejection = _settings_rejection(
+                    exc,
+                    label="OpenAI-compatible provider",
+                    model=self.model,
+                    settings=self.settings,
+                    secret=key,
+                )
+                if rejection is not None:
+                    raise rejection from None
                 raise
         raise ProviderError("OpenAI-compatible compatibility fallback exhausted")
 
@@ -363,6 +414,7 @@ class Anthropic:
         timeout: float | None = None,
         max_retries: int = 3,
         retry_base_delay: float = 0.5,
+        settings: RequestSettings | None = None,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("Anthropic model must be non-empty")
@@ -379,6 +431,7 @@ class Anthropic:
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
+        self.settings = settings if settings is not None else RequestSettings(provider="anthropic")
         self.usage = UsageTotals()
 
     def __repr__(self) -> str:
@@ -397,6 +450,7 @@ class Anthropic:
                 }
             ],
             "tool_choice": {"type": "tool", "name": "emit_proposal"},
+            **request_fields(self.settings),
         }
 
     def _extract_tool_input(self, data: Any) -> str:
@@ -430,15 +484,23 @@ class Anthropic:
         }
         if key is not None:
             headers["x-api-key"] = key
-        data = await _post_json_endpoint(
-            url=self.url,
-            base_url=self.base_url,
-            body=self._build_body(prompt, schema),
-            headers=headers,
-            secret=key,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
-            retry_base_delay=self.retry_base_delay,
-            endpoint_label="Anthropic",
-        )
+        try:
+            data = await _post_json_endpoint(
+                url=self.url,
+                base_url=self.base_url,
+                body=self._build_body(prompt, schema),
+                headers=headers,
+                secret=key,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                retry_base_delay=self.retry_base_delay,
+                endpoint_label="Anthropic",
+            )
+        except httpx.HTTPStatusError as exc:
+            rejection = _settings_rejection(
+                exc, label="Anthropic", model=self.model, settings=self.settings, secret=key
+            )
+            if rejection is not None:
+                raise rejection from None
+            raise
         return self._extract_tool_input(data)

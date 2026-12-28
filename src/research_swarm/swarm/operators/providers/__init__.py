@@ -54,6 +54,18 @@ from research_swarm.swarm.operators.providers.http import Anthropic as Anthropic
 from research_swarm.swarm.operators.providers.http import Ollama as Ollama
 from research_swarm.swarm.operators.providers.http import OpenAICompatible as OpenAICompatible
 from research_swarm.swarm.operators.providers.http import _OllamaResponse as _OllamaResponse
+from research_swarm.swarm.operators.providers.settings import (
+    REASONING_EFFORTS as REASONING_EFFORTS,
+)
+from research_swarm.swarm.operators.providers.settings import (
+    SERVICE_PRIORITIES as SERVICE_PRIORITIES,
+)
+from research_swarm.swarm.operators.providers.settings import ReasoningEffort as ReasoningEffort
+from research_swarm.swarm.operators.providers.settings import RequestSettings as RequestSettings
+from research_swarm.swarm.operators.providers.settings import ServicePriority as ServicePriority
+from research_swarm.swarm.operators.providers.settings import (
+    resolve_request_settings as resolve_request_settings,
+)
 
 __all__ = [
     "Anthropic",
@@ -66,9 +78,15 @@ __all__ = [
     "PROVIDER_NAMES",
     "ProviderError",
     "ProviderName",
+    "REASONING_EFFORTS",
+    "ReasoningEffort",
+    "RequestSettings",
+    "SERVICE_PRIORITIES",
+    "ServicePriority",
     "SubprocessAgent",
     "UsageTotals",
     "build_provider",
+    "resolve_request_settings",
 ]
 
 
@@ -129,6 +147,7 @@ def _build_cli_or_agent(
     cwd: Path | None,
     env: Mapping[str, str] | None,
     timeout: float | None,
+    settings: RequestSettings,
 ) -> Generate | None:
     resolved_timeout = 300.0 if timeout is None else timeout
     if (cli_spec := _CLI_PROVIDERS.get(provider)) is not None:
@@ -140,6 +159,7 @@ def _build_cli_or_agent(
             cwd=cwd,
             env=env,
             timeout=resolved_timeout,
+            settings=settings,
         )
     if provider == "agent":
         if not agent_command:
@@ -169,8 +189,15 @@ def build_provider(
     timeout: float | None = None,
     max_retries: int = 3,
     retry_base_delay: float = 0.5,
+    reasoning: ReasoningEffort | None = None,
+    priority: ServicePriority = "default",
 ) -> Generate:
-    """Build a structured-output Generate provider from configuration fields."""
+    """Build a structured-output Generate provider from configuration fields.
+
+    ``reasoning`` and ``priority`` are validated for ``provider``; an unsupported
+    combination raises ``ValueError`` instead of being dropped.
+    """
+    settings = resolve_request_settings(provider, reasoning, priority)
     if provider == "ollama":
         return Ollama(
             _require_model(provider, model),
@@ -181,6 +208,7 @@ def build_provider(
             timeout=timeout,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
+            settings=settings,
         )
     if (preset := _OPENAI_PRESETS.get(provider)) is not None:
         return OpenAICompatible(
@@ -196,6 +224,7 @@ def build_provider(
             timeout=timeout,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
+            settings=settings,
         )
     if provider == "anthropic":
         return Anthropic(
@@ -207,6 +236,7 @@ def build_provider(
             timeout=timeout,
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
+            settings=settings,
         )
     if (
         cli_provider := _build_cli_or_agent(
@@ -218,6 +248,7 @@ def build_provider(
             cwd=cwd,
             env=env,
             timeout=timeout,
+            settings=settings,
         )
     ) is not None:
         return cli_provider

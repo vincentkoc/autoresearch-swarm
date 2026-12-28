@@ -17,6 +17,10 @@ from research_swarm.swarm.operators.providers.base import (
     _strip_code_fences,
     _validate_timeout,
 )
+from research_swarm.swarm.operators.providers.settings import (
+    RequestSettings,
+    codex_config_args,
+)
 from research_swarm.swarm.process import run_async
 
 
@@ -245,6 +249,7 @@ class _CLIProvider:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         timeout: float = 300.0,
+        settings: RequestSettings | None = None,
     ) -> None:
         cls_name = type(self).__name__
         if not binary or not binary.strip():
@@ -260,6 +265,7 @@ class _CLIProvider:
         self.cwd = cwd
         self.env = dict(env) if env is not None else None
         self.timeout = timeout
+        self.settings = settings if settings is not None else RequestSettings()
         self.usage = UsageTotals()
 
     def __repr__(self) -> str:
@@ -299,7 +305,9 @@ class ClaudeCLI(_CLIProvider):
         timeout: float = 300.0,
         lightweight: bool = True,
         effort: str | None = None,
+        settings: RequestSettings | None = None,
     ) -> None:
+        resolved = settings if settings is not None else RequestSettings(provider="claude-cli")
         super().__init__(
             model,
             binary=binary,
@@ -307,9 +315,13 @@ class ClaudeCLI(_CLIProvider):
             cwd=cwd,
             env=env,
             timeout=timeout,
+            settings=resolved,
         )
         self.lightweight = lightweight
-        self.effort = effort.strip() if effort is not None and effort.strip() else None
+        if effort is not None and effort.strip():
+            self.effort: str | None = effort.strip()
+        else:
+            self.effort = resolved.reasoning
 
     def _build_argv(self, prompt_with_schema: str) -> list[str]:
         argv: list[str] = [self.binary, "-p", "--output-format", "json"]
@@ -386,6 +398,7 @@ class CodexCLI(_CLIProvider):
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         timeout: float = 300.0,
+        settings: RequestSettings | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -394,12 +407,14 @@ class CodexCLI(_CLIProvider):
             cwd=cwd,
             env=env,
             timeout=timeout,
+            settings=settings if settings is not None else RequestSettings(provider="codex-cli"),
         )
 
     def _build_argv(self, prompt_with_schema: str) -> list[str]:
         argv: list[str] = [self.binary, "exec", "--json"]
         if self.model is not None:
             argv.extend(["-m", self.model])
+        argv.extend(codex_config_args(self.settings))
         argv.extend(self.extra_args)
         argv.append(prompt_with_schema)
         return argv
