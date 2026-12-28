@@ -825,18 +825,18 @@ async function testLineageZoom(cdp, width) {
   state = await read();
   assert.ok(state.zoom < 1 && state.fits, 'Fit shows the whole graph: ' + JSON.stringify(state));
   assert.equal(state.level, Math.round(state.zoom * 100) + '%');
-  if (width === 1440 || width === 390) {
-    await cdp.evaluate("document.querySelector('[data-panel=lineage] .wb-lineage').scrollIntoView({block: 'start'})");
-    await viewShot(cdp, `lineage-fit-${width}.png`);
-  }
-  // Re-measure: the example screenshot may have scrolled the graph into view.
+  // Bring the graph into view before pinching it, as a reader would: on a short phone the
+  // centre of a tall graph can sit under the dock.
+  await cdp.evaluate("document.querySelector('[data-panel=lineage] .wb-lineage').scrollIntoView({block: 'start'})");
+  if (width === 1440 || width === 390) await viewShot(cdp, `lineage-fit-${width}.png`);
+  // Re-measure after scrolling the graph into view.
   state = await read();
   const before = state.zoom;
   await cdp.send('Input.dispatchMouseEvent', {type: 'mouseWheel', x: state.cx, y: state.cy,
     deltaX: 0, deltaY: -40, modifiers: 2});
   await new Promise(resolve => setTimeout(resolve, 50));
   state = await read();
-  assert.ok(state.zoom > before, 'Ctrl + wheel (trackpad pinch) zooms in');
+  assert.ok(state.zoom > before, 'Ctrl + wheel (trackpad pinch) zooms in: ' + JSON.stringify(state));
   await cdp.evaluate("document.querySelector('[data-panel=lineage] [data-net-zoom=reset]').click()");
   state = await read();
   assert.equal(state.level, '100%');
