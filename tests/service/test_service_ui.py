@@ -245,6 +245,10 @@ def test_service_campaign_report_auth_before_and_after_trials(
             assert "cand-a" in after.text and "cand-b" in after.text
             assert "cand-beta" not in after.text
             assert "Leaderboard" in after.text
+            for tab in ("overview", "trials", "lineage", "brain"):
+                panel = re.search(rf"<section data-panel={tab}\b[^>]*>", after.text)
+                assert panel is not None
+                assert (" hidden" in panel.group()) is (tab != "lineage")
 
             # Wrong-project token is still rejected after completion.
             assert httpx.get(report_url, headers=beta_headers).status_code == 403

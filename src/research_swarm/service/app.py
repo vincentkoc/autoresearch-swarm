@@ -642,12 +642,17 @@ def service_app(
             raise ValueError(f"Unknown report tab {tab!r}")
         _, db_path = _campaign_db(project_for(request), campaign_id)
         reader = CampaignReader(db_path)
-        result = capture(
-            reader.database,
-            campaign_id,
-            focus_candidate=focus or None,
-            comparison_digest=cohort,
-        )
+        try:
+            result = capture(
+                reader.database,
+                campaign_id,
+                focus_candidate=focus or None,
+                comparison_digest=cohort,
+            )
+        except ValueError as error:
+            if str(error) == "Comparison digest does not match a campaign cohort":
+                raise ValueError("Unknown campaign comparison cohort") from error
+            raise
         if cohort is None and len(result["observed_cohorts"]) > 1:
             raise ValueError("Select a cohort from the campaign snapshot")
         selected_cohort = result["comparison_digest"] if cohort is None else cohort
