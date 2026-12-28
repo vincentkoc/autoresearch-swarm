@@ -23,6 +23,8 @@ from packaging.utils import canonicalize_name, parse_sdist_filename, parse_wheel
 from packaging.version import Version
 
 NAME = "autoresearch-swarm"
+# Directory trees the sdist ships, matching [tool.hatch.build.targets.sdist] include.
+SDIST_TREES = ("src/research_swarm/", "skills/")
 
 
 def require(condition: bool, message: str) -> None:
@@ -167,9 +169,7 @@ def validate_distributions(directory: Path, project: dict) -> list[dict]:
     required_root = {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "PKG-INFO"}
     allowed_root = required_root | {".gitignore"}
     require(
-        all(
-            name in allowed_root or name.startswith("src/research_swarm/") for name in source_files
-        ),
+        all(name in allowed_root or name.startswith(SDIST_TREES) for name in source_files),
         "Unexpected sdist content",
     )
     require(required_root <= source_files.keys(), "Incomplete sdist")
@@ -269,7 +269,7 @@ def check_release(root: Path, directory: Path, *, write: bool, tag: str | None =
         if name != prefix + "PKG-INFO"
     }
     paths = [
-        "src/research_swarm",
+        *(tree.rstrip("/") for tree in SDIST_TREES),
         "pyproject.toml",
         "uv.lock",
         "README.md",

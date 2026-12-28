@@ -4,6 +4,11 @@
 
 ## 0.2.0 - 2026-12-28
 
+- Accept the bundled `skills/` agent skills in release sdist validation, matching the
+  build's sdist include, so the release preview no longer rejects its own sdist.
+  The installed-package check now exports constraints for the interpreter under test,
+  so the Python 3.11 job no longer looks for the checkout's pinned 3.12.
+
 - Add an opt-in `require_auth: false` service setting for trusted private networks: the
   API and web workbench need no credential and act with admin scope. Authentication
   stays on by default; token files remain configured so it can be re-enabled.

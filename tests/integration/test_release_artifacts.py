@@ -5,12 +5,14 @@ from __future__ import annotations
 import io
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
 import pytest
 
 from scripts.release import (
+    SDIST_TREES,
     archive_files,
     check_release,
     committed_files,
@@ -72,6 +74,7 @@ def distributions(tmp_path: Path) -> tuple[Path, dict]:
             "pyproject.toml": (REPO_ROOT / "pyproject.toml").read_bytes(),
             "uv.lock": b"fixture",
             "README.md": b"fixture",
+            "skills/swarm-run/SKILL.md": b"fixture",
             ".gitignore": b"dist/\n",
         }.items():
             member = tarfile.TarInfo(f"autoresearch_swarm-{version}/{name}")
@@ -161,6 +164,30 @@ def test_unexpected_or_unsafe_members_are_rejected(
     with zipfile.ZipFile(next(directory.glob("*.whl")), "a") as wheel:
         wheel.writestr(member, "private")
     with pytest.raises(ValueError):
+        validate(directory, project)
+
+
+def test_sdist_trees_match_the_build_include() -> None:
+    include = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["hatch"]["build"][
+        "targets"
+    ]["sdist"]["include"]
+    trees = {entry.strip("/") + "/" for entry in include if (REPO_ROOT / entry.strip("/")).is_dir()}
+    assert trees == set(SDIST_TREES)
+
+
+def test_unlisted_sdist_tree_is_rejected(distributions: tuple[Path, dict]) -> None:
+    directory, project = distributions
+    sdist = next(directory.glob("*.tar.gz"))
+    prefix = f"autoresearch_swarm-{project['version']}/"
+    with tarfile.open(sdist) as source:
+        members = [(m, source.extractfile(m).read()) for m in source.getmembers() if m.isfile()]
+    with tarfile.open(sdist, "w:gz") as source:
+        for member, body in members:
+            source.addfile(member, io.BytesIO(body))
+        extra = tarfile.TarInfo(prefix + "docs/notes.md")
+        extra.size = 1
+        source.addfile(extra, io.BytesIO(b"x"))
+    with pytest.raises(ValueError, match="Unexpected sdist content"):
         validate(directory, project)
 
 
