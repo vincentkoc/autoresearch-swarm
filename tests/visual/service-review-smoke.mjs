@@ -3,6 +3,21 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {writeFileSync} from 'node:fs';
 
+// The synthetic demo's trials in insertion order: two early pending trials, then one per
+// scored candidate. Searched like the service: trial ID, candidate ID or alias substring.
+function syntheticTrials(count, url) {
+  const q = (url.searchParams.get('q') || '').toLowerCase();
+  const rows = ['failed', 'unscored', ...Array.from({length: count}, (_, i) => String(i))]
+    .map(suffix => ({trial_id: 'synthetic-run-A-trial-' + suffix,
+      candidate_id: 'synthetic-run-A-candidate-' + suffix, candidate_alias: suffix,
+      status: /^\d/.test(suffix) ? 'completed' : 'pending',
+      observed_status: /^\d/.test(suffix) ? 'ok' : null, score: null,
+      candidate: {candidate_id: 'synthetic-run-A-candidate-' + suffix}}))
+    .filter(row => !q || [row.trial_id, row.candidate_id, row.candidate_alias]
+      .some(text => text.toLowerCase().includes(q)));
+  return {trials: rows, total: rows.length, next_cursor: null};
+}
+
 export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
   const requests = [];
   let pageTwoFailures = 1;
@@ -263,6 +278,29 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     assert.ok(await cdp.evaluate("document.querySelector('#evidence-content .wb-copy-btn') !== null"),
       'Evidence blocks expose copy buttons');
     await clickVisible('#evidence-close');
+    // A live trials-table row opens the drawer; Full evidence opens that trial's attempts.
+    await cdp.evaluate("document.querySelector('[data-shell-dock=trials], [data-shell-tab=trials]').click()");
+    const rowOpened = await waitUntil(async () => (await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const tr = document.querySelector('[data-trials-table] tr[data-row="trial-1"]');
+        if (!tr) return false;
+        tr.querySelector('.wb-cell-cand').click();
+        const drawer = document.querySelector('#candidate-drawer');
+        return {open: drawer.open, id: drawer.querySelector('[data-drawer-id]').textContent,
+          pos: drawer.querySelector('[data-drawer-pos]').textContent,
+          evidence: !drawer.querySelector('[data-full-evidence]').hidden};
+      })()`, returnByValue: true}, sessionId)).result.value, 'Live trial row');
+    assert.deepEqual(rowOpened, {open: true, id: 'candidate-1', pos: 'live trial', evidence: true},
+      'A live row outside the capture opens in the candidate drawer');
+    const before = requests.filter(p => p.includes('/trials/trial-1/evidence')).length;
+    await cdp.send('Runtime.evaluate', {expression:
+      "document.querySelector('#candidate-drawer [data-full-evidence]').click()"}, sessionId);
+    await waitUntil(() => cdp.evaluate("document.querySelector('#evidence-content').textContent.includes('complete diagnostic sentinel')"),
+      'Row evidence through the trial bridge');
+    assert.ok(requests.filter(p => p.includes('/trials/trial-1/evidence')).length > before);
+    await clickVisible('#evidence-close');
+    await cdp.send('Runtime.evaluate', {expression:
+      "document.querySelector('#candidate-drawer [data-close-dialog]').click()"}, sessionId);
     // Sandboxed report copies through the shell; only its own frame may request writes.
     const copyText='exact <&> λ\n  trailing ';
     await cdp.evaluate(`window.__copied=[];
@@ -401,7 +439,7 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
     }
     if (u.pathname.endsWith('/events')) return send({lifecycle: {items: [], next_cursor: null},
       campaign: {items: [], next_cursor: null}});
-    if (u.pathname.endsWith('/trials')) return send({trials: [], total: 0, next_cursor: null});
+    if (u.pathname.endsWith('/trials')) return send(syntheticTrials(live.trials, u));
     return send(campaign);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -552,9 +590,9 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
         ranks: [...document.querySelectorAll('.wb-rank-row[data-arrived]')]
           .map(row => row.dataset.selectCandidate).sort(),
         dots: document.querySelectorAll('[data-observation][data-arrived]').length,
-        rows: document.querySelectorAll('tr[data-select-candidate][data-arrived]').length,
+        rows: document.querySelectorAll('tr[data-row][data-arrived]').length,
         // The hidden Trials panel has not played its arrival yet, so its rows still carry it.
-        waiting: document.querySelectorAll('tr[data-select-candidate].wb-arrive').length,
+        waiting: document.querySelectorAll('tr[data-row].wb-arrive').length,
         unmarked: document.querySelectorAll('.wb-rank-row:not([data-arrived])').length};
     })()`);
     assert.deepEqual(after, {overview: true, main: before.main, page: before.page, open: true,
@@ -574,6 +612,18 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
     await waitUntil(() => swapped.eval(
       "document.querySelectorAll('tr.wb-arrive').length === 0 && document.querySelectorAll('tr[data-arrived]').length === 3"),
       'Trial rows play their arrival once when shown');
+    // The live table pages the trials API through the shell and names its scope honestly.
+    const liveTable = await waitUntil(() => swapped.eval(`(() => {
+      const t = document.querySelector('[data-trials-table]');
+      const scope = t.querySelector('[data-table-scope]').textContent;
+      return scope.startsWith('Live') && {scope,
+        arrived: [...t.querySelectorAll('tr[data-arrived]')].map(tr => tr.dataset.row).sort()};
+    })()`), 'Live trial page in the table');
+    assert.deepEqual(liveTable, {
+      scope: 'Live · 50 loaded of 50 trials · sort and filters apply to loaded rows',
+      arrived: ['synthetic-run-A-trial-45', 'synthetic-run-A-trial-46', 'synthetic-run-A-trial-47'],
+    }, 'New live trials, and only those, arrive in the table');
+    await shot('service-live-trials-desktop.png');
     await cdp.evaluate("document.querySelector('[data-shell-tab=overview]').click()");
 
     // Offline: keep the last good view and credential, back off, then recover by itself.
@@ -687,6 +737,7 @@ export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
     }
     if (match[3] === '/events') return send({lifecycle: {items: [], next_cursor: null},
       campaign: {items: [], next_cursor: null}});
+    if (match[3] === '/trials') return send(syntheticTrials(48, u));
     return send({trials: [], total: 0, next_cursor: null});
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -807,6 +858,67 @@ export async function serviceDeepLinkSmoke(cdp, shell, report, waitUntil) {
       shown: !document.querySelector('#route-note').hidden, hash: location.hash})`);
     assert.deepEqual(missing, {camp: 'new-run', note: 'Campaign missing-run not found · showing newest',
       shown: true, hash: '#/p/alpha/c/new-run/overview'}, 'Unknown campaign falls back clearly');
+
+    // Trials-table state rides in the same link: search, sort, focused row and compared pair.
+    const tableLink = '#/p/alpha/c/old-run/trials?q=candidate-4&sort=-score' +
+      '&row=synthetic-run-A-trial-40&compare=synthetic-run-A-trial-4%2Csynthetic-run-A-trial-46';
+    async function tableFrame(exclude) {
+      const target = await waitUntil(async () => {
+        const {targetInfos} = await cdp.send('Target.getTargets');
+        return targetInfos.find(info => info.type === 'iframe' && !exclude.includes(info.targetId));
+      }, 'Table link frame');
+      const {sessionId} = await cdp.send('Target.attachToTarget', {targetId: target.targetId, flatten: true});
+      await cdp.send('Runtime.enable', {}, sessionId);
+      const read = async () => (await cdp.send('Runtime.evaluate', {returnByValue: true, expression: `(() => {
+        const t = document.querySelector('[data-trials-table]');
+        return {trials: !document.querySelector('[data-panel=trials]').hidden,
+          live: t.querySelector('[data-table-scope]').textContent.startsWith('Live'),
+          q: t.querySelector('[data-table-q]').value,
+          sort: t.querySelector('th[data-sort-key=score]').getAttribute('aria-sort'),
+          rows: t.querySelectorAll('tbody tr[data-row]').length,
+          current: t.querySelector('tr[data-current]')?.dataset.row || '',
+          picked: [...t.querySelectorAll('tr[data-picked]')].map(tr => tr.dataset.picked + ':' + tr.dataset.row).sort(),
+          compare: [...t.querySelectorAll('[data-compare-label-a], [data-compare-label-b]')]
+            .map(el => el.textContent.split(' · ').slice(0, 2).join(' · '))};
+      })()`}, sessionId)).result.value;
+      return {targetId: target.targetId, sessionId,
+        state: await waitUntil(async () => { const s = await read(); return s.live && s.rows ? s : false; },
+          'Linked table state')};
+    }
+    const expectedTable = {trials: true, live: true, q: 'candidate-4', sort: 'descending', rows: 9,
+      current: 'synthetic-run-A-trial-40',
+      picked: ['a:synthetic-run-A-trial-4', 'b:synthetic-run-A-trial-46'],
+      compare: ['A · 4', 'B · 46']};
+    stale = await iframeIds();
+    await load(base + '?table=1' + tableLink);
+    await signIn();
+    let table = await tableFrame(stale);
+    assert.deepEqual(table.state, expectedTable, 'The link restores the table after sign-in');
+    assert.equal(await cdp.evaluate('location.hash'), tableLink, 'The shell keeps the table link');
+    await cdp.send('Page.captureScreenshot', {format: 'png'}).then(({data}) =>
+      writeFileSync('artifacts/report-view/service-table-link.png', Buffer.from(data, 'base64')));
+    // Changing the table replaces the entry; reload brings the new state back.
+    const tableDepth = await cdp.evaluate('history.length');
+    await cdp.send('Runtime.evaluate', {expression: `(() => {
+      const t = document.querySelector('[data-trials-table]');
+      const m = t.querySelector('[data-table-model]');
+      m.value = 'openai:gpt-5.4-mini'; m.dispatchEvent(new Event('change'));
+    })()`}, table.sessionId);
+    await waitUntil(async () => (await cdp.evaluate('location.hash')).includes('&model=openai%3Agpt-5.4-mini&'),
+      'Table change reaches the link');
+    assert.equal(await cdp.evaluate('history.length'), tableDepth, 'Table changes do not add history');
+    const changed = await cdp.evaluate('location.hash');
+    assert.ok(!changed.includes('synthetic-link-token'));
+    stale = await iframeIds();
+    const tableLoads = cdp.loaded.size;
+    await cdp.send('Page.reload', {});
+    await waitUntil(() => cdp.loaded.size > tableLoads, 'Table link reload');
+    await signIn();
+    table = await tableFrame(stale);
+    assert.equal(await cdp.evaluate('location.hash'), changed, 'Reload keeps the table link');
+    assert.deepEqual([table.state.q, table.state.sort, table.state.rows, table.state.current],
+      ['candidate-4', 'descending', 3, 'synthetic-run-A-trial-40'],
+      'Reload restores the model filter with the rest of the table');
     assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), []);
   } finally {
     server.closeAllConnections();

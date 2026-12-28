@@ -51,6 +51,14 @@ body.wb-embedded > .wb-dock { display: none !important; }
 /* No recorded operator: keep the column so rows stay aligned, but print no ink. */
 .wb-ink[data-ink=none] { visibility: hidden; }
 
+/* One fixed slot for zero, one or two marks, so the text after it starts at one x. */
+.wb-mark-slot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  width: 40px;
+  vertical-align: middle;
+}
 /* Inline LLM provider marks: crisp 13px monochrome ink, single or model/host pair. */
 .wb-llm-marks {
   display: inline-flex;
@@ -727,30 +735,31 @@ body.wb-embedded > .wb-dock { display: none !important; }
 .wb-diff-line.diff-note { padding-block: 6px; color: var(--op-muted); }
 .wb-diff.is-empty { background: none; }
 
-/* Trials & diffs: ruled delta strip, A and B side by side, one fixed table. */
-.wb-compare { gap: 0; }
-.wb-compare-controls {
+/* Trials & diffs: one data table fills the view below its filters. Its head and first two
+   columns stay put while the body scrolls inside the table, so the page itself never has to. */
+.wb-trials-view { gap: 16px; }
+.wb-table-panel { gap: 10px; }
+.wb-table-tools {
   display: flex;
-  align-items: center;
-  gap: 12px;
   flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
 }
-.wb-compare-controls label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.wb-table-tools label { display: grid; gap: 4px; min-width: 0; }
+.wb-table-tools label > span {
   font: 500 12px/1.4 var(--op-mono);
+  text-transform: uppercase;
+  letter-spacing: .04em;
   color: var(--op-muted);
 }
-.op .wb-compare-controls select {
-  min-height: 30px;
-  max-width: 280px;
-  padding: 3px 8px;
-  border: 1px solid var(--op-edge);
-  background: var(--op-panel);
-  font: 12px var(--op-mono);
-  color: var(--op-ink);
-}
+.wb-table-search { flex: 1 1 260px; max-width: 440px; }
+.wb-table-filter { flex: 0 1 200px; }
+.op .wb-table-tools .op-input { min-height: 36px; }
+.op .wb-table-scope { margin: 0; color: var(--op-muted); }
+/* Compare: the delta strip and A and B diffs, shown once two rows are picked. */
+.wb-table-panel .wb-compare { gap: 0; padding-bottom: 6px; }
+/* Short panes keep the table's rows on screen; the drawer reads a diff in full. */
+.wb-table-panel .wb-compare .wb-diff { max-height: min(180px, 22dvh); }
 .wb-delta-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -790,51 +799,112 @@ body.wb-embedded > .wb-dock { display: none !important; }
   margin-bottom: 6px;
   font: 600 13px/1.4 var(--op-sans);
 }
-.wb-trials .op-scroll { position: relative; }
+.wb-table-scroll {
+  position: relative;
+  overflow: auto;
+  min-height: 160px;
+  border-top: var(--wb-ink-rule);
+  overscroll-behavior: contain;
+}
 .op .wb-trials-table {
   table-layout: fixed;
   width: 100%;
-  min-width: 960px;
+  min-width: 1180px;
+  max-width: none;
 }
-.wb-col-rank { width: 44px; }
-.wb-col-id { width: 276px; }
-.wb-col-tests { width: 152px; }
+.wb-col-rank { width: 64px; }
+.wb-col-cand { width: 200px; }
+.wb-col-model { width: 236px; }
+.wb-col-status { width: 104px; }
 .wb-col-num { width: 104px; }
-.wb-col-gap { width: 128px; }
-.wb-col-chevron { width: 32px; }
+.wb-col-delta { width: 132px; }
+.wb-col-t { width: 84px; }
+.wb-col-gen { width: 168px; }
 .op .wb-trials-table :is(th, td) {
   height: 36px;
+  max-width: none;
   padding: 0 10px;
   font-size: 13px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  overflow-wrap: normal;
+  background: var(--paper);
 }
-.op .wb-trials-table :is(th, td):first-child { padding-left: 0; }
 .op .wb-trials-table thead th {
-  position: static;
-  background: none;
-  border-bottom-color: var(--op-rule);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 0 10px;
+  border-bottom: var(--wb-ink-rule);
   font: 500 12px/1.4 var(--op-mono);
   text-transform: uppercase;
   letter-spacing: .04em;
   color: var(--op-muted);
 }
-.op .wb-trials-table tbody tr { background: none; cursor: pointer; outline-offset: -3px; }
-.op .wb-trials-table tbody tr:hover { background: var(--op-well); }
-.wb-trials-table tbody tr[data-unscored] { color: var(--op-muted); }
-.op .wb-trials-table td:nth-child(2) {
-  padding-block: 6px;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.op .wb-trials-table :is(th, td):nth-child(1) { position: sticky; left: 0; z-index: 1; }
+.op .wb-trials-table :is(th, td):nth-child(2) {
+  position: sticky;
+  left: 64px;
+  z-index: 1;
+  border-right: var(--wb-hairline);
 }
-.wb-trials-table td code { font: 500 13px var(--op-mono); }
-.wb-trials-table td .op-badge { margin-left: 8px; }
-.wb-trials-table td .wb-ink { margin-right: 8px; }
-.wb-trials-table td .wb-op-cell .wb-ink { margin-right: 0; }
+.op .wb-trials-table thead th:nth-child(-n + 2) { z-index: 3; }
+/* A block button so a long metric name ends in an ellipsis on either alignment. */
+.op .wb-sort {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+.op .wb-sort:hover, .op th:not([aria-sort=none]) .wb-sort { color: var(--op-ink); }
+.op .wb-sort:focus-visible { outline: 2px solid var(--op-action); outline-offset: -2px; }
+.op th[aria-sort=ascending] .wb-sort::after { content: " \2191"; }
+.op th[aria-sort=descending] .wb-sort::after { content: " \2193"; }
+.op .wb-trials-table tbody tr { background: none; cursor: pointer; outline: none; }
+.op .wb-trials-table tbody tr:is(:hover, :focus-within) > td { background: var(--op-well); }
+.op .wb-trials-table tbody tr[data-picked] > td {
+  background: color-mix(in srgb, var(--op-action) 9%, var(--paper));
+}
+.op .wb-trials-table tbody tr[data-current] > td:first-child { box-shadow: inset 3px 0 0 var(--op-ink); }
+.op .wb-trials-table tbody tr:focus-visible > td:first-child {
+  box-shadow: inset 3px 0 0 var(--op-action);
+}
+.wb-trials-table tbody tr[data-unscored] { color: var(--op-muted); }
+.op .wb-trials-table td.wb-cell-rank { text-align: start; }
+.wb-cell-rank input {
+  width: 16px;
+  height: 16px;
+  margin: 0 6px 0 0;
+  vertical-align: middle;
+  accent-color: var(--op-action);
+  cursor: pointer;
+}
+.wb-cell-rank span { display: inline-block; width: calc(100% - 24px); text-align: end; }
+.wb-cand-name { font: 500 13px var(--op-mono); }
+.wb-cell-cand .op-badge { margin-left: 8px; }
 .wb-trials-table td.op-number { font-family: var(--op-mono); }
-.wb-chevron { color: var(--op-muted); text-align: right; }
-.wb-trials-table tbody tr:hover .wb-chevron { color: var(--op-action); }
+.wb-trials-table :is(.wb-cell-metrics, .wb-cell-gen) { color: var(--op-muted); }
+.wb-trials-table .wb-cell-gen { font-family: var(--op-mono); }
+.wb-table-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.op .wb-table-pager .op-button { min-height: 32px; }
+.wb-table-keys { margin-left: auto; }
 
 /* Lineage: generations left to right, branches down, with a persistent ancestry rail. */
 .wb-lineage-grid {
@@ -928,6 +998,12 @@ body.wb-embedded > .wb-dock { display: none !important; }
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  flex: none;
+}
+.op .wb-lineage .op-node .wb-mark-slot {
+  display: inline-flex;
+  align-items: center;
+  width: 40px;
   flex: none;
 }
 .op .wb-lineage .op-node .wb-llm-via {
@@ -1091,16 +1167,6 @@ body.wb-embedded > .wb-dock { display: none !important; }
 }
 .wb-lineage-details summary { cursor: pointer; }
 .wb-lineage-details p { margin: 6px 0 0; max-width: 76ch; }
-.wb-browse-detail-wrap {
-  display: grid;
-  gap: 6px;
-}
-.wb-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
 .wb-brain-col {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1657,6 +1723,13 @@ body.wb-embedded > .wb-dock { display: none !important; }
   .wb-overview-grid { grid-template-areas: "ranks" "chart" "diff"; }
   .wb-delta-cell { padding: 10px; }
   .wb-compare-panes { grid-template-columns: minmax(0, 1fr); }
+  /* Phones: search on its own row, both filters beside each other, a narrower name column. */
+  .wb-table-search { flex-basis: 100%; max-width: none; }
+  .wb-table-filter { flex: 1 1 0; }
+  .op .wb-table-tools .op-input { min-height: 44px; }
+  .op .wb-trials-table { min-width: 1120px; }
+  .wb-col-cand { width: 148px; }
+  .wb-table-keys { display: none; }
   .wb-drawer-nav { width: 100%; justify-content: space-between; }
   .op .wb-dock {
     display: grid;

@@ -24,6 +24,7 @@ from research_swarm.swarm.report import overprint
 from research_swarm.swarm.report.logos import (
     collect_llm_summary,
     js_logo_helpers,
+    render_llm_mark_slot_html,
     render_llm_marks_html,
     render_resolved_marks_html,
     resolve_llm_brands,
@@ -41,6 +42,29 @@ from research_swarm.swarm.report.plot import (
 )
 
 _STYLE = overprint.STYLE + overprint.WORKBENCH_STYLE
+
+# Shareable trials-table state: search, filters, sort, focused row and compared pair. The
+# report writes it to its own hash, the live shell to its route; both read it back through
+# readTableRoute, which keeps only these public keys and bounds their length.
+TABLE_ROUTE_JS = r"""
+const TABLE_ROUTE_KEYS = ['q', 'status', 'model', 'sort', 'row', 'compare'];
+function readTableRoute(source) {
+  const table = {};
+  for (const key of TABLE_ROUTE_KEYS) {
+    const value = source && typeof source.get === 'function' ? source.get(key)
+      : source && typeof source === 'object' ? source[key] : null;
+    if (typeof value === 'string' && value) {
+      table[key] = value.slice(0, key === 'compare' ? 401 : 200);
+    }
+  }
+  return table;
+}
+function tableRouteParams(table) {
+  const clean = readTableRoute(table);
+  return TABLE_ROUTE_KEYS.filter(key => clean[key])
+    .map(key => key + '=' + encodeURIComponent(clean[key]));
+}
+"""
 
 _SCRIPT = (
     overprint.SCRIPT
@@ -226,6 +250,7 @@ _SCRIPT = (
   }
 """
     + js_logo_helpers()
+    + TABLE_ROUTE_JS
     + r"""
   // One record per captured candidate, held in leaderboard order.
   const registries = new Map();
@@ -306,6 +331,7 @@ _SCRIPT = (
       panel.hidden = panel.dataset.panel !== tabName;
     });
     if (tabName === 'lineage') centerLineage();
+    if (tabName === 'trials') tables.forEach(sizeTable);
     if (parent !== window) {
       parent.postMessage({type: 'swarm-tab-active', tab: tabName}, '*');
     } else {
@@ -428,16 +454,19 @@ _SCRIPT = (
   }
   // The reader's own inspection, kept across live refreshes; the server default is not.
   let traced = null;
-  // An exported report keeps its tab and open candidate in `#tab/candidate/id`; a live
-  // shell owns the URL, so an embedded report reports changes to it instead.
+  // An exported report keeps its tab, open candidate and trials-table state in
+  // `#tab/candidate/id?q=…`; a live shell owns the URL, so an embedded report reports
+  // changes to it instead.
   let hashArmed = false;
   function writeReportHash() {
     if (!hashArmed || parent !== window) return;
     const tab = navTabs.find(btn => btn.getAttribute('aria-selected') === 'true');
     if (!tab) return;
     const open = candDrawer && candDrawer.open && drawer.cid;
+    const query = tableRouteParams(tablePublic());
     const hash = '#' + tab.dataset.tab +
-      (open ? '/candidate/' + encodeURIComponent(drawer.cid) : '');
+      (open ? '/candidate/' + encodeURIComponent(drawer.cid) : '') +
+      (query.length ? '?' + query.join('&') : '');
     if (hash === location.hash) return;
     try { history.replaceState(null, '', hash); } catch {}
   }
@@ -477,10 +506,9 @@ _SCRIPT = (
     renderRail(view, run, cid);
   }
 
-  // A bounded browser: offline searches captured records; the live parent owns HTTP/auth.
+  // Live mode: the parent shell owns HTTP and auth; this frame only asks it for trial pages.
   let live = false;
   let requestId = 0;
-  let pendingBrowser = null;
   // Live refresh: rows new since the shell's previous capture arrive once, after reveal.
   const seenTrials = new Set();
   const arrivals = [];
@@ -495,147 +523,6 @@ _SCRIPT = (
     if (revealed) animateArrival(el);
     else arrivals.push(el);
   }
-  const browsers = [...document.querySelectorAll('[data-trial-browser]')];
-  function browse(box, cursor = null) {
-    const q = box.querySelector('[data-browse-query]').value.trim();
-    const note = box.querySelector('[data-browse-scope]');
-    const next = box.querySelector('[data-browse-next]');
-    next.disabled = true;
-    if (live) {
-      pendingBrowser = box;
-      note.textContent = 'Loading trial page…';
-      parent.postMessage({type: 'swarm-trials-request', id: ++requestId, q, cursor}, '*');
-    } else {
-      const registry = registries.get(runOf(box));
-      const needle = q.toLowerCase();
-      const matches = registry ? registry.order.filter(id => {
-        const rec = record(runOf(box), id);
-        return id.toLowerCase().includes(needle)
-          || (rec && typeof rec.short === 'string' && rec.short.toLowerCase().includes(needle));
-      }) : [];
-      const start = Number(cursor || 0);
-      const rows = matches.slice(start, start + 25).map(id => {
-        const rec = record(runOf(box), id);
-        return {candidate_id: id,
-          candidate_alias: rec && typeof rec.short === 'string' ? rec.short : id,
-          operator: rec && typeof rec.operator === 'string' ? rec.operator : '',
-          ink: rec && typeof rec.ink === 'string' ? rec.ink : 'none',
-          trial_id: 'Captured candidate', status: 'see evidence',
-          score: rec ? rec.score : null};
-      });
-      renderPage(box, {trials: rows, total: matches.length,
-        next_cursor: start + 25 < matches.length ? String(start + 25) : null});
-    }
-  }
-  function renderPage(box, page) {
-    const body = box.querySelector('tbody');
-    body.replaceChildren();
-    const run = runOf(box);
-    let inkMap = {};
-    try { inkMap = JSON.parse(box.dataset.inks || '{}') || {}; } catch {}
-    for (const trial of page.trials) {
-      const row = make('tr');
-      const cell = make('td');
-      const alias = typeof trial.candidate_alias === 'string' ? trial.candidate_alias : '';
-      const label = alias && alias !== trial.candidate_id
-        ? alias + ' (' + trial.candidate_id + ')'
-        : trial.candidate_id;
-      const actions = make('div', 'wb-row-actions');
-      const button = make('button', 'op-button', label);
-      button.type = 'button';
-      button.addEventListener('click', () => {
-        const detailWrap = box.querySelector('[data-browse-detail-wrap]');
-        const detail = box.querySelector('[data-browse-detail]');
-        const detailLabel = box.querySelector('[data-browse-detail-label]');
-        // Exact JSON and diffs remain plain text; never interpret user content as markup.
-        detail.textContent = JSON.stringify(trial, null, 2);
-        if (detailLabel) {
-          detailLabel.textContent = 'Trial ' + (trial.trial_id || '') + ' · ' + label;
-        }
-        if (detailWrap) detailWrap.hidden = false;
-        detail.hidden = false;
-        if (!live) showCandidate(run, trial.candidate_id);
-      });
-      actions.append(button);
-      if (live) {
-        if (trial.trial_id) {
-          const evBtn = make('button', 'wb-copy-btn', 'Evidence');
-          evBtn.type = 'button';
-          evBtn.dataset.trialEvidence = trial.trial_id;
-          evBtn.title = 'Inspect full attempts, diagnostics, and diff for ' + trial.trial_id;
-          evBtn.addEventListener('click', () => parent.postMessage(
-            {type: 'swarm-trial-evidence', trial_id: trial.trial_id}, '*'));
-          actions.append(evBtn);
-        }
-        const expand = make('button', 'wb-copy-btn', 'Lineage');
-        expand.type = 'button';
-        expand.title = 'Focus lineage on ' + trial.candidate_id;
-        expand.addEventListener('click', () => parent.postMessage(
-          {type: 'swarm-focus', id: trial.candidate_id}, '*'));
-        actions.append(expand);
-      }
-      cell.append(actions);
-      const rec = record(run, trial.candidate_id);
-      const op = (typeof trial.operator === 'string' && trial.operator)
-        || (trial.candidate && typeof trial.candidate.operator === 'string'
-          && trial.candidate.operator)
-        || (rec && typeof rec.operator === 'string' && rec.operator)
-        || '';
-      const ink = (typeof trial.ink === 'string' && trial.ink && trial.ink !== 'none')
-        ? trial.ink
-        : (rec && typeof rec.ink === 'string' && rec.ink)
-          || (op && typeof inkMap[op] === 'string' ? inkMap[op] : 'none');
-      const opCell = make('td');
-      const opWrap = make('span', 'wb-op-cell');
-      opWrap.append(inkSquare(ink));
-      const marks = llmMarks(op);
-      if (marks) opWrap.append(marks);
-      if (op) opWrap.title = op;
-      opWrap.append(make('span', 'wb-op-label', opLabel(op) || '—'));
-      opCell.append(opWrap);
-      row.append(cell, opCell, make('td', '', trial.trial_id), make('td', '', trial.status),
-        make('td', 'op-number', trial.score == null ? '—' : String(trial.score)));
-      body.append(row);
-      if (live && typeof trial.trial_id === 'string' && trial.trial_id) {
-        row.dataset.trialId = trial.trial_id;
-        if (knownTrials && !knownTrials.has(trial.trial_id)) arrive(row);
-        seenTrials.add(trial.trial_id);
-      }
-    }
-    const next = box.querySelector('[data-browse-next]');
-    next.disabled = !page.next_cursor;
-    next.dataset.cursor = page.next_cursor || '';
-    box.querySelector('[data-browse-scope]').textContent = (live ?
-      'Live database · insertion order · ' : 'Offline captured subset only · ') +
-      page.trials.length + ' shown / ' + page.total + ' matching · next continues this window';
-  }
-  browsers.forEach(box => {
-    box.querySelector('[data-browse-search]').addEventListener('click', () => browse(box));
-    box.querySelector('[data-browse-query]').addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); browse(box); }
-    });
-    box.querySelector('[data-browse-next]').addEventListener('click', event =>
-      browse(box, event.target.dataset.cursor));
-    browse(box);
-  });
-  window.addEventListener('message', event => {
-    if (parent === window || event.source !== parent) return;
-    if (event.data?.type === 'swarm-live') {
-      live = true;
-      document.querySelectorAll('[data-full-evidence]').forEach(button => button.hidden = false);
-      if (browsers[0]) browse(browsers[0]);
-    } else if (event.data?.type === 'swarm-trials-page' && event.data.id === requestId) {
-      if (event.data.error) {
-        pendingBrowser.querySelector('[data-browse-scope]').textContent = event.data.error;
-      } else renderPage(pendingBrowser, event.data.page);
-    }
-  });
-  document.querySelectorAll('[data-browse-all]').forEach(button =>
-    button.addEventListener('click', () => {
-      activateTab('trials');
-      const box = browsers.find(b => runOf(b) === runOf(button));
-      if (box) { box.scrollIntoView(); box.querySelector('input').focus(); }
-    }));
   document.querySelectorAll('[data-lineage-filter]').forEach(input => {
     input.addEventListener('input', () => {
       const view = input.closest('[data-run]');
@@ -645,8 +532,8 @@ _SCRIPT = (
     });
   });
 
-  // Candidate slide-over.
-  const drawer = {run: '0', cid: ''};
+  // Candidate slide-over. `trial` is the live trial a table row opened, for Full evidence.
+  const drawer = {run: '0', cid: '', trial: ''};
   function fill(selector, text) {
     const el = candDrawer.querySelector(selector);
     el.textContent = text || '';
@@ -657,6 +544,7 @@ _SCRIPT = (
     if (!rec || !candDrawer) return false;
     drawer.run = run;
     drawer.cid = cid;
+    drawer.trial = '';
     if (selHeadline) selHeadline.textContent = rec.sr;
     candDrawer.querySelector('[data-drawer-title]').textContent = rec.title;
     const headerLlm = candDrawer.querySelector('[data-drawer-llm]');
@@ -726,9 +614,12 @@ _SCRIPT = (
       candDrawer.querySelector('[data-drawer-diff]'), rec.diff || '', rec.nodiff, rec.omitted);
     const order = registries.get(run).order;
     const index = order.indexOf(cid);
-    candDrawer.querySelector('[data-drawer-pos]').textContent = (index + 1) + ' / ' + order.length;
+    // A live trial outside the capture has no place in the leaderboard order.
+    candDrawer.querySelector('[data-drawer-pos]').textContent =
+      index < 0 ? 'live trial' : (index + 1) + ' / ' + order.length;
     candDrawer.querySelector('[data-drawer-prev]').disabled = index <= 0;
-    candDrawer.querySelector('[data-drawer-next]').disabled = index >= order.length - 1;
+    candDrawer.querySelector('[data-drawer-next]').disabled =
+      index < 0 || index >= order.length - 1;
     candDrawer.querySelector('.wb-drawer-body').scrollTop = 0;
     return true;
   }
@@ -751,8 +642,15 @@ _SCRIPT = (
   if (candDrawer) candDrawer.addEventListener('close', () => noteCandidate(''));
   document.querySelectorAll('[data-full-evidence]').forEach(button =>
     button.addEventListener('click', () => {
-      if (live && drawer.cid) parent.postMessage(
+      if (live && drawer.trial) parent.postMessage(
+        {type: 'swarm-trial-evidence', trial_id: drawer.trial}, '*');
+      else if (live && drawer.cid) parent.postMessage(
         {type: 'swarm-evidence', candidate_id: drawer.cid}, '*');
+    }));
+  // The shell re-renders a bounded capture around this candidate, then shows its lineage.
+  document.querySelectorAll('[data-focus-lineage]').forEach(button =>
+    button.addEventListener('click', () => {
+      if (live && drawer.cid) parent.postMessage({type: 'swarm-focus', id: drawer.cid}, '*');
     }));
   if (candDrawer) {
     candDrawer.querySelector('[data-drawer-prev]')
@@ -867,63 +765,593 @@ _SCRIPT = (
     );
     return cell;
   }
-  document.querySelectorAll('[data-compare-root]').forEach(root => {
-    const run = runOf(root);
-    const selA = root.querySelector('[data-compare-a]');
-    const selB = root.querySelector('[data-compare-b]');
-    const strip = root.querySelector('[data-compare-strip]');
-    function pane(side, rec) {
-      const label = root.querySelector('[data-compare-label-' + side + ']');
-      const pre = root.querySelector('[data-compare-diff-' + side + ']');
-      const copyBtn = root.querySelector('[data-copy-compare=' + side + ']');
-      if (label) {
-        label.textContent = side.toUpperCase() + ' · ' + rec.short
-          + (rec.score ? ' · ' + rec.score : ' · unscored');
-      }
-      if (copyBtn) copyBtn.hidden = !rec.diff;
-      if (pre) renderDiffInto(pre, rec.diff || '', rec.nodiff, rec.omitted);
+  // Trials & diffs: one table per run. Offline it sorts, filters and pages the captured
+  // records; live it pages the trials API through the parent (which owns HTTP and auth) and
+  // enriches each trial from the captured record of its candidate. Sort and filters apply to
+  // the rows loaded so far, and the scope line says how many that is.
+  const PAGE_ROWS = 25;
+  const LIVE_PAGES = 20;
+  const SORTS = {
+    rank: r => r.rank,
+    cand: r => r.alias.toLowerCase(),
+    model: r => r.label.toLowerCase(),
+    status: r => r.status,
+    score: r => r.score,
+    dp: r => r.dp,
+    db: r => r.db,
+    t: r => r.hours,
+    gen: r => r.gen,
+  };
+  const tables = [...document.querySelectorAll('[data-trials-table]')].map(root => {
+    let inks = {};
+    try { inks = JSON.parse(root.dataset.inks || '{}') || {}; } catch {}
+    const t = {
+      root, run: runOf(root), inks,
+      metric: root.dataset.metric || '',
+      reference: root.dataset.reference || '',
+      maximize: root.dataset.direction === 'maximize',
+      body: root.querySelector('[data-table-body]'),
+      scroll: root.querySelector('[data-table-scroll]'),
+      q: root.querySelector('[data-table-q]'),
+      status: root.querySelector('[data-table-status]'),
+      model: root.querySelector('[data-table-model]'),
+      scope: root.querySelector('[data-table-scope]'),
+      pageNote: root.querySelector('[data-table-page]'),
+      prev: root.querySelector('[data-table-prev]'),
+      next: root.querySelector('[data-table-next]'),
+      more: root.querySelector('[data-table-more]'),
+      empty: root.querySelector('[data-table-empty]'),
+      compareRoot: root.querySelector('[data-compare-root]'),
+      sort: 'rank', desc: false, page: 0, row: '', compare: [],
+      live: null, wantPages: 1, pendingTop: null, captured: [], rows: [], view: [], reserve: false,
+    };
+    t.captured = capturedRows(t);
+    t.rows = t.captured;
+    return t;
+  });
+  function currentTable() {
+    return tables.find(t => !t.root.closest('[data-run]').hidden) || tables[0] || null;
+  }
+  function baseScore(t) {
+    const rec = t.reference ? record(t.run, t.reference) : null;
+    return rec && Number.isFinite(rec.sv) ? rec.sv : null;
+  }
+  // A signed change in the same shape as the captured ones, for live trial scores.
+  function changeOf(t, value, ref) {
+    if (!Number.isFinite(value) || !Number.isFinite(ref)) {
+      return {text: '—', tone: 'neutral', v: null};
     }
-    function updateCompare() {
-      const a = record(run, selA.value);
-      const b = record(run, selB.value);
-      if (!a || !b || !strip) return;
-      const cells = [];
+    const change = value - ref;
+    if (Math.abs(change) <= 1e-12) return {text: 'no change', tone: 'neutral', v: 0};
+    let text = signed(change, fmt(change));
+    if (Math.abs(ref) > 1e-12) {
+      const percent = change / Math.abs(ref) * 100;
+      if (Math.abs(percent) < 10000) text += ' (' + signed(percent, percent.toFixed(1)) + '%)';
+    }
+    return {text, tone: (change > 0) === t.maximize ? 'good' : 'danger', v: change};
+  }
+  // A trial page names its candidate at the top level and inside the candidate payload.
+  function trialCandidate(trial) {
+    const payload = trial && trial.candidate && typeof trial.candidate === 'object'
+      ? trial.candidate : {};
+    return String(trial.candidate_id || payload.candidate_id || '').slice(0, 200);
+  }
+  function makeRow(t, rec, trial, order) {
+    const cid = rec ? rec.id : trialCandidate(trial);
+    const captured = rec && rec.receipt && typeof rec.receipt.trial_id === 'string'
+      ? rec.receipt.trial_id : '';
+    const trialId = trial ? String(trial.trial_id || '').slice(0, 200) : captured;
+    const payload = trial && trial.candidate && typeof trial.candidate === 'object'
+      ? trial.candidate : {};
+    const op = (trial && typeof trial.operator === 'string' && trial.operator)
+      || (typeof payload.operator === 'string' && payload.operator)
+      || (rec && typeof rec.operator === 'string' && rec.operator) || '';
+    // The captured measurement of this very trial, when the capture holds it.
+    const own = Boolean(rec) && (!trial || trialId === captured);
+    const score = trial && Number.isFinite(trial.score) ? trial.score
+      : own && Number.isFinite(rec.sv) ? rec.sv : null;
+    let status = trial ? String(trial.observed_status || trial.status || '')
+      : String(rec.status || '');
+    if (!trial && status === 'unscored' && rec.state) status = String(rec.state);
+    // A live trial that is not the captured measurement gets its own changes.
+    const parentRec = rec && rec.primary ? record(t.run, rec.primary) : null;
+    const step = rec && own ? {text: rec.step.text, tone: rec.step.tone, v: rec.dp}
+      : changeOf(t, score, parentRec ? parentRec.sv : null);
+    const base = rec && own && rec.base ? rec.base : changeOf(t, score, baseScore(t));
+    return {
+      key: trialId || cid, cid, trial: trialId, rec, payload, live: Boolean(trial), order,
+      alias: (trial && typeof trial.candidate_alias === 'string' && trial.candidate_alias)
+        || (rec && rec.short) || cid,
+      op, label: opLabel(op) || '',
+      ink: (rec && rec.ink && rec.ink !== 'none' && rec.ink)
+        || (op && typeof t.inks[op] === 'string' ? t.inks[op] : 'none'),
+      status: status.slice(0, 32),
+      score, scoreText: score === null ? '' : own && score === rec.sv ? rec.score : fmt(score),
+      rank: rec && Number.isInteger(rec.rank) ? rec.rank : null,
+      step, dp: Number.isFinite(step.v) ? step.v : null,
+      base, db: Number.isFinite(base.v) ? base.v : null,
+      hours: rec && own && Number.isFinite(rec.hours) ? rec.hours : null,
+      elapsed: rec && own ? rec.elapsed || '' : '',
+      gen: rec && Number.isInteger(rec.gen) ? rec.gen : null,
+      parent: rec && rec.parents && rec.parents[0] ? rec.parents[0].short : '',
+      metrics: rec ? (rec.metrics || []).filter(m => m.k !== t.metric).slice(0, 2)
+        .map(m => m.label + ' ' + m.text).join(' · ') : '',
+    };
+  }
+  function capturedRows(t) {
+    const registry = registries.get(t.run);
+    return registry ? registry.order.map((cid, i) => makeRow(t, record(t.run, cid), null, i)) : [];
+  }
+  // A live trial outside the capture opens in the drawer with what its page carries.
+  function liveRecord(t, r) {
+    const registry = registries.get(t.run);
+    const known = registry ? registry.byId.get(r.cid) : null;
+    if (known) return known;
+    const params = r.payload.params && typeof r.payload.params === 'object'
+      ? JSON.stringify(r.payload.params, null, 2) : '';
+    const rec = {
+      id: r.cid, short: r.alias, title: r.alias + ' · ' + (r.scoreText || r.status || 'pending'),
+      sr: r.cid + ' · live trial ' + r.trial, score: r.scoreText, operator: r.op, ink: r.ink,
+      gen: null, primary: '', parents: [], step: {text: '', tone: 'neutral'}, metrics: [],
+      chips: ['trial ' + r.trial, r.status, 'not in this capture'].filter(Boolean),
+      summary: 'Live trial outside this capture; Full evidence shows its attempts, ' +
+        'feedback and logs.',
+      status: r.status, failing: '', params,
+      diff: typeof r.payload.diff === 'string' ? r.payload.diff : '',
+      nodiff: 'No diff on this trial page.', omitted: '',
+    };
+    if (registry) registry.byId.set(r.cid, rec);
+    return rec;
+  }
+  // Live rows replace the captured ones once the first trial page has arrived.
+  function liveRows(t) {
+    return Boolean(t.live && t.live.pages > 0);
+  }
+  function filtered(t) {
+    const needle = liveRows(t) ? '' : t.q.value.trim().toLowerCase();
+    return t.rows.filter(r => (!t.status.value || r.status === t.status.value)
+      && (!t.model.value || r.label === t.model.value)
+      && (!needle || [r.cid, r.alias, r.trial, r.op].join(' ').toLowerCase().includes(needle)));
+  }
+  function sortRows(t, rows) {
+    const get = SORTS[t.sort] || SORTS.rank;
+    const dir = t.desc ? -1 : 1;
+    const blank = value => value === null || value === undefined || value === '';
+    return rows.slice().sort((a, b) => {
+      const x = get(a);
+      const y = get(b);
+      // Rows without a value sort last in either direction.
+      if (blank(x) || blank(y)) {
+        return blank(x) === blank(y) ? a.order - b.order : blank(x) ? 1 : -1;
+      }
+      if (x < y) return -dir;
+      if (x > y) return dir;
+      return a.order - b.order;
+    });
+  }
+  function syncOptions(select, values) {
+    const want = select.value;
+    const have = [...select.options].slice(1).map(option => option.value);
+    const next = [...new Set(values.filter(Boolean))].sort();
+    if (want && !next.includes(want)) next.push(want);
+    if (have.join('\n') === next.join('\n')) return;
+    select.replaceChildren(select.options[0], ...next.map(value => new Option(value, value)));
+    select.value = want;
+  }
+  function deltaTd(change) {
+    const cell = make('td', 'op-number');
+    const value = make('span', 'wb-delta', change && change.text ? change.text : '—');
+    value.dataset.tone = change ? change.tone : 'neutral';
+    cell.append(value);
+    return cell;
+  }
+  // Arrivals: rows new since the shell's previous capture animate once, after reveal.
+  const arrivedRows = new Set();
+  const playedRows = new Set();
+  let knownTotal = null;
+  function tableRow(t, r) {
+    const tr = make('tr');
+    tr.dataset.row = r.key;
+    tr.dataset.rowCandidate = r.cid;
+    tr.tabIndex = -1;
+    tr.setAttribute('aria-label', r.alias + ' · ' + (r.scoreText || r.status || 'unscored'));
+    if (r.score === null) tr.dataset.unscored = 'true';
+    const picked = t.compare.indexOf(r.key);
+    if (picked >= 0) tr.dataset.picked = picked ? 'b' : 'a';
+    if (r.key === t.row) tr.dataset.current = 'true';
+    const rank = make('td', 'op-number wb-cell-rank');
+    const pick = make('input');
+    pick.type = 'checkbox';
+    pick.tabIndex = -1;
+    pick.checked = picked >= 0;
+    pick.dataset.pick = '';
+    pick.setAttribute('aria-label', 'Compare ' + r.alias);
+    rank.append(pick, make('span', '', r.rank === null ? '—' : String(r.rank)));
+    const cand = make('td', 'wb-cell-cand');
+    cand.title = r.cid + (r.trial && r.trial !== r.cid ? ' · trial ' + r.trial : '');
+    cand.append(make('span', 'wb-cand-name', r.alias));
+    if (r.rec && r.rec.badge) cand.append(make('span', 'op-badge wb-winner', r.rec.badge));
+    const model = make('td');
+    const op = make('span', 'wb-op-cell');
+    op.append(inkSquare(r.ink));
+    const slot = llmMarkSlot(r.op, t.reserve);
+    if (slot) op.append(slot);
+    op.append(make('span', 'wb-op-label', r.label || '—'));
+    if (r.op) op.title = r.op;
+    model.append(op);
+    const status = make('td', 'wb-cell-status', r.status || '—');
+    status.dataset.status = r.status;
+    const metrics = make('td', 'wb-cell-metrics', r.metrics || '—');
+    if (r.metrics) metrics.title = r.metrics;
+    const gen = make('td', 'wb-cell-gen', r.gen === null ? '—' :
+      'gen ' + r.gen + (r.parent ? ' · ' + r.parent : ''));
+    tr.append(rank, cand, model, status,
+      make('td', 'op-number wb-cell-score', r.scoreText || '—'),
+      deltaTd(r.step), deltaTd(r.base), metrics,
+      make('td', 'op-number', r.elapsed || '—'), gen);
+    if (arrivedRows.has(r.key)) {
+      tr.dataset.arrived = 'true';
+      if (!playedRows.has(r.key)) {
+        tr.addEventListener('animationend', () => playedRows.add(r.key), {once: true});
+        arrive(tr);
+      }
+    }
+    return tr;
+  }
+  function renderTable(t) {
+    t.rows = liveRows(t) ? t.live.rows : t.captured;
+    t.reserve = t.rows.some(r => r.op && resolveLlmBrands(r.op));
+    t.rows.forEach(r => seenTrials.add(r.key));
+    syncOptions(t.status, t.rows.map(r => r.status));
+    syncOptions(t.model, t.rows.map(r => r.label));
+    t.view = sortRows(t, filtered(t));
+    const pages = Math.max(1, Math.ceil(t.view.length / PAGE_ROWS));
+    t.page = Math.min(Math.max(0, t.page | 0), pages - 1);
+    const shown = t.view.slice(t.page * PAGE_ROWS, (t.page + 1) * PAGE_ROWS);
+    t.body.replaceChildren(...shown.map(r => tableRow(t, r)));
+    const rows = [...t.body.querySelectorAll('tr[data-row]')];
+    const focus = rows.find(tr => tr.dataset.row === t.row) || rows[0];
+    rows.forEach(tr => { tr.tabIndex = tr === focus ? 0 : -1; });
+    t.empty.hidden = shown.length > 0;
+    t.prev.disabled = t.page === 0;
+    t.next.disabled = t.page >= pages - 1;
+    t.pageNote.textContent = 'Page ' + (t.page + 1) + ' of ' + pages;
+    t.root.querySelectorAll('th[data-sort-key]').forEach(th => {
+      th.setAttribute('aria-sort', th.dataset.sortKey !== t.sort ? 'none'
+        : t.desc ? 'descending' : 'ascending');
+    });
+    const narrowed = t.view.length !== t.rows.length ? t.view.length + ' shown · ' : '';
+    if (t.live && !liveRows(t)) {
+      t.more.hidden = !t.live.error;
+      t.more.disabled = Boolean(t.live.pending);
+      t.scope.textContent = t.live.error ||
+        'Loading live trials · showing the capture until the first page arrives';
+    } else if (t.live) {
+      t.more.hidden = !t.live.next && !t.live.error;
+      t.more.disabled = Boolean(t.live.pending);
+      t.scope.textContent = t.live.error ? t.live.error :
+        'Live · ' + t.rows.length + ' loaded of ' + (t.live.total ?? '?') +
+        (t.live.query ? ' matching' : '') + ' trials · ' + narrowed +
+        'sort and filters apply to loaded rows';
+    } else {
+      t.more.hidden = true;
+      t.scope.textContent = 'Offline capture · ' + narrowed + t.rows.length +
+        ' captured candidates';
+    }
+    renderCompare(t);
+    sizeTable(t);
+  }
+  // The table takes the rest of the window below it, whichever element scrolls the page.
+  function sizeTable(t) {
+    const el = t.scroll;
+    if (!el.clientWidth) return;
+    const main = el.closest('.wb-main');
+    const scroller = main && /auto|scroll/.test(getComputedStyle(main).overflowY) ? main : null;
+    const top = scroller ? scroller.getBoundingClientRect().top : 0;
+    const room = scroller ? scroller.clientHeight : innerHeight;
+    const box = el.getBoundingClientRect();
+    const offset = box.top - top + (scroller ? scroller.scrollTop : scrollY);
+    const tail = t.root.getBoundingClientRect().bottom - box.bottom +
+      (main ? parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0);
+    const floor = innerWidth < 760 ? 160 : 240;
+    el.style.height = Math.max(floor, Math.floor(room - offset - tail - 1)) + 'px';
+  }
+  addEventListener('resize', () => tables.forEach(sizeTable));
+  // Compare: the first picked row is A, the second B; picking a third drops the oldest.
+  function compareRec(t, key) {
+    const r = t.rows.find(row => row.key === key);
+    return r ? r.rec || liveRecord(t, r) : null;
+  }
+  function comparePane(t, side, rec) {
+    const root = t.compareRoot;
+    const label = root.querySelector('[data-compare-label-' + side + ']');
+    const pre = root.querySelector('[data-compare-diff-' + side + ']');
+    const copyBtn = root.querySelector('[data-copy-compare=' + side + ']');
+    label.textContent = side.toUpperCase() + ' · ' +
+      (rec ? rec.short + (rec.score ? ' · ' + rec.score : ' · unscored') : 'pick a second row');
+    copyBtn.hidden = !(rec && rec.diff);
+    renderDiffInto(pre, rec ? rec.diff || '' : '', rec ? rec.nodiff : 'Pick a second row.',
+      rec ? rec.omitted : '');
+  }
+  function renderCompare(t) {
+    const root = t.compareRoot;
+    const pair = t.compare.map(key => compareRec(t, key));
+    root.hidden = !pair.some(Boolean);
+    if (root.hidden) return;
+    const [a, b] = pair;
+    const strip = root.querySelector('[data-compare-strip]');
+    const cells = [];
+    if (a && b) {
       for (const to of b.metrics || []) {
         const from = (a.metrics || []).find(metric => metric.k === to.k);
         if (from) cells.push(deltaCell(from, to));
         if (cells.length === 3) break;
       }
-      if (!cells.length) {
-        cells.push(make('div', 'wb-delta-cell wb-delta-none',
-          'No shared metrics recorded for A and B.'));
-      }
-      strip.replaceChildren(...cells);
-      pane('a', a);
-      pane('b', b);
     }
-    if (selA) selA.addEventListener('change', updateCompare);
-    if (selB) selB.addEventListener('change', updateCompare);
+    if (!cells.length) {
+      cells.push(make('div', 'wb-delta-cell wb-delta-none', a && b
+        ? 'No shared metrics recorded for A and B.' : 'Pick a second row to compare with A.'));
+    }
+    strip.replaceChildren(...cells);
+    comparePane(t, 'a', a);
+    comparePane(t, 'b', b);
+  }
+  function togglePick(t, key) {
+    const at = t.compare.indexOf(key);
+    if (at >= 0) t.compare.splice(at, 1);
+    else {
+      t.compare.push(key);
+      if (t.compare.length > 2) t.compare.shift();
+    }
+    renderTable(t);
+    noteTable();
+  }
+  function setRow(t, key) {
+    t.row = key;
+    t.body.querySelectorAll('tr[data-row]').forEach(tr => {
+      if (tr.dataset.row === key) tr.dataset.current = 'true';
+      else delete tr.dataset.current;
+    });
+    noteTable();
+  }
+  function openRow(t, r) {
+    setRow(t, r.key);
+    const rec = r.rec || liveRecord(t, r);
+    if (openCandidate(t.run, rec.id)) drawer.trial = r.live ? r.trial : '';
+  }
+  function focusRow(t, tr) {
+    t.body.querySelectorAll('tr[data-row]').forEach(row => { row.tabIndex = row === tr ? 0 : -1; });
+    tr.focus({preventScroll: true});
+    const head = t.root.querySelector('thead').getBoundingClientRect().height;
+    if (tr.offsetTop - head < t.scroll.scrollTop) t.scroll.scrollTop = tr.offsetTop - head;
+    else if (tr.offsetTop + tr.offsetHeight > t.scroll.scrollTop + t.scroll.clientHeight) {
+      t.scroll.scrollTop = tr.offsetTop + tr.offsetHeight - t.scroll.clientHeight;
+    }
+    setRow(t, tr.dataset.row);
+  }
+  // Bring the reader's row onto the page and into view, without moving keyboard focus.
+  function revealRow(t) {
+    const index = t.row ? t.view.findIndex(r => r.key === t.row) : -1;
+    if (index < 0) return;
+    const page = Math.floor(index / PAGE_ROWS);
+    if (page !== t.page) {
+      t.page = page;
+      renderTable(t);
+    }
+    const tr = [...t.body.querySelectorAll('tr[data-row]')].find(row => row.dataset.row === t.row);
+    if (tr) t.scroll.scrollTop = Math.max(0, tr.offsetTop - tr.offsetHeight * 2);
+  }
+  function rowOf(t, tr) {
+    return tr ? t.view.find(r => r.key === tr.dataset.row) || null : null;
+  }
+  // Public state for the shell's URL (or the exported report's hash): ids and choices only.
+  function tablePublic(t = currentTable()) {
+    if (!t) return {};
+    return readTableRoute({q: t.q.value.trim(), status: t.status.value, model: t.model.value,
+      sort: t.sort === 'rank' && !t.desc ? '' : (t.desc ? '-' : '') + t.sort,
+      row: t.row, compare: t.compare.join(',')});
+  }
+  function applyTable(t, state) {
+    if (!t || !state || typeof state !== 'object') return;
+    const pub = readTableRoute(state);
+    t.q.value = pub.q || '';
+    for (const [select, value] of [[t.status, pub.status || ''], [t.model, pub.model || '']]) {
+      if (value && ![...select.options].some(option => option.value === value)) {
+        select.add(new Option(value, value));
+      }
+      select.value = value;
+    }
+    const raw = pub.sort || '';
+    const sort = raw.replace(/^-/, '');
+    t.sort = Object.hasOwn(SORTS, sort) ? sort : 'rank';
+    t.desc = t.sort === sort && raw.startsWith('-');
+    t.row = pub.row || '';
+    t.compare = (pub.compare || '').split(',').filter(Boolean).slice(0, 2);
+    t.page = Number.isInteger(state.page) ? state.page : 0;
+    if (Number.isInteger(state.pages)) t.wantPages = Math.min(LIVE_PAGES, Math.max(1, state.pages));
+    t.pendingTop = Number.isFinite(state.top) ? state.top : null;
+  }
+  let tableNote = 0;
+  function noteTable() {
+    if (parent !== window) {
+      clearTimeout(tableNote);
+      tableNote = setTimeout(() => parent.postMessage(
+        {type: 'swarm-table', state: tablePublic()}, '*'), 120);
+    } else writeReportHash();
+  }
+  function liveLoad(t, cursor = null) {
+    if (!cursor) t.live = {rows: [], total: null, next: null, pages: 0, query: t.q.value.trim()};
+    t.live.pending = ++requestId;
+    t.live.error = '';
+    t.scope.textContent = 'Loading trial page…';
+    t.more.disabled = true;
+    parent.postMessage({type: 'swarm-trials-request', id: t.live.pending,
+      q: t.live.query, cursor}, '*');
+  }
+  function livePage(t, page) {
+    t.live.pending = 0;
+    const trials = Array.isArray(page.trials) ? page.trials : [];
+    const start = t.live.rows.length;
+    trials.forEach((trial, i) => {
+      if (!trial || typeof trial !== 'object') return;
+      const rec = record(t.run, trialCandidate(trial));
+      const r = makeRow(t, rec, trial, start + i);
+      // New since the previous capture: unknown to it and past everything it counted.
+      if (knownTrials && !knownTrials.has(r.key) &&
+          (knownTotal === null || start + i >= knownTotal)) {
+        arrivedRows.add(r.key);
+      }
+      t.live.rows.push(r);
+    });
+    t.live.total = Number.isInteger(page.total) ? page.total : t.live.rows.length;
+    t.live.next = typeof page.next_cursor === 'string' && page.next_cursor
+      ? page.next_cursor : null;
+    t.live.pages++;
+    if (t.live.next && t.live.pages < t.wantPages) liveLoad(t, t.live.next);
+    renderTable(t);
+    if (t.pendingTop !== null && !t.live.pending) {
+      t.scroll.scrollTop = t.pendingTop;
+      t.pendingTop = null;
+    }
+  }
+  let liveSearch = 0;
+  tables.forEach(t => {
+    t.q.addEventListener('input', () => {
+      t.page = 0;
+      if (t.live) {
+        clearTimeout(liveSearch);
+        liveSearch = setTimeout(() => { t.wantPages = 1; liveLoad(t); }, 300);
+      } else renderTable(t);
+      noteTable();
+    });
+    t.q.addEventListener('keydown', event => {
+      if (event.key === 'ArrowDown') {
+        const first = t.body.querySelector('tr[data-row]');
+        if (first) { event.preventDefault(); focusRow(t, first); }
+      }
+    });
+    for (const select of [t.status, t.model]) {
+      select.addEventListener('change', () => { t.page = 0; renderTable(t); noteTable(); });
+    }
+    t.root.querySelectorAll('[data-sort]').forEach(btn => btn.addEventListener('click', () => {
+      const key = btn.dataset.sort;
+      if (key === t.sort) t.desc = !t.desc;
+      else {
+        t.sort = key;
+        // Scores and their changes open best first; everything else ascending.
+        t.desc = ['score', 'dp', 'db'].includes(key) ? t.maximize : false;
+      }
+      t.page = 0;
+      renderTable(t);
+      noteTable();
+    }));
+    t.prev.addEventListener('click', () => { t.page--; renderTable(t); t.scroll.scrollTop = 0; });
+    t.next.addEventListener('click', () => { t.page++; renderTable(t); t.scroll.scrollTop = 0; });
+    // Load more continues the window; after a failed first page it retries that page.
+    t.more.addEventListener('click', () => {
+      if (!t.live || t.live.pending) return;
+      if (t.live.next) {
+        t.wantPages = Math.min(LIVE_PAGES, t.live.pages + 1);
+        liveLoad(t, t.live.next);
+      } else if (!t.live.pages) liveLoad(t);
+    });
+    t.body.addEventListener('change', event => {
+      const tr = event.target.closest('tr[data-row]');
+      if (tr && event.target.matches('[data-pick]')) togglePick(t, tr.dataset.row);
+    });
+    t.body.addEventListener('click', event => {
+      const tr = event.target.closest('tr[data-row]');
+      if (!tr || event.target.matches('[data-pick]')) return;
+      const r = rowOf(t, tr);
+      if (!r) return;
+      if (event.shiftKey) {
+        event.preventDefault();
+        togglePick(t, r.key);
+      } else openRow(t, r);
+    });
+    t.body.addEventListener('keydown', event => {
+      const tr = event.target.closest('tr[data-row]');
+      if (!tr || event.altKey || event.ctrlKey || event.metaKey) return;
+      const rows = [...t.body.querySelectorAll('tr[data-row]')];
+      const at = rows.indexOf(tr);
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        if (rows[at + step]) focusRow(t, rows[at + step]);
+        else if (!(step > 0 ? t.next : t.prev).disabled) {
+          t.page += step;
+          renderTable(t);
+          const fresh = [...t.body.querySelectorAll('tr[data-row]')];
+          if (fresh.length) focusRow(t, step > 0 ? fresh[0] : fresh.at(-1));
+        }
+      } else if (event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        focusRow(t, event.key === 'Home' ? rows[0] : rows.at(-1));
+      } else if (event.key === 'Enter' && event.target === tr) {
+        event.preventDefault();
+        const r = rowOf(t, tr);
+        if (r) openRow(t, r);
+      } else if (event.key === ' ' && event.target === tr) {
+        event.preventDefault();
+        togglePick(t, tr.dataset.row);
+      }
+    });
+    const root = t.compareRoot;
+    root.querySelector('[data-compare-clear]').addEventListener('click', () => {
+      t.compare = [];
+      renderTable(t);
+      noteTable();
+    });
+    root.querySelector('[data-compare-swap]').addEventListener('click', () => {
+      t.compare.reverse();
+      renderTable(t);
+      noteTable();
+    });
     root.querySelectorAll('[data-copy-compare]').forEach(btn => {
       btn.addEventListener('click', () => {
-        const sel = btn.dataset.copyCompare === 'a' ? selA : selB;
-        const rec = sel ? record(run, sel.value) : null;
+        const rec = compareRec(t, t.compare[btn.dataset.copyCompare === 'a' ? 0 : 1]);
         if (rec && rec.diff) copyText(rec.diff, btn);
       });
     });
+    renderTable(t);
   });
+  window.addEventListener('message', event => {
+    if (parent === window || event.source !== parent) return;
+    if (event.data?.type === 'swarm-live') {
+      live = true;
+      document.querySelectorAll('[data-full-evidence], [data-focus-lineage]')
+        .forEach(button => button.hidden = false);
+      if (tables[0]) liveLoad(tables[0]);
+    } else if (event.data?.type === 'swarm-trials-page' && Number.isInteger(event.data.id)) {
+      const t = tables.find(item => item.live && item.live.pending === event.data.id);
+      if (!t) return;
+      if (event.data.error) {
+        t.live.pending = 0;
+        t.live.error = String(event.data.error).slice(0, 200) + ' · Load more retries';
+        renderTable(t);
+      } else if (event.data.page && typeof event.data.page === 'object') {
+        livePage(t, event.data.page);
+      }
+    } else if (event.data?.type === 'swarm-table-state') {
+      const t = currentTable();
+      applyTable(t, event.data.state);
+      if (t && t.live && t.q.value.trim() !== t.live.query) liveLoad(t);
+      else if (t) renderTable(t);
+      if (t) revealRow(t);
+    }
+  });
+  document.querySelectorAll('[data-browse-all]').forEach(button =>
+    button.addEventListener('click', () => {
+      activateTab('trials');
+      const t = tables.find(item => item.run === runOf(button));
+      if (t) t.q.focus();
+    }));
 
-  // Overview diff copy buttons and browse-trial detail copy buttons.
+  // Overview diff copy buttons.
   document.querySelectorAll('[data-copy-diff-cid]').forEach(btn => {
     btn.addEventListener('click', () => {
       const rec = record(runOf(btn), btn.dataset.copyDiffCid || '');
       if (rec && rec.diff) copyText(rec.diff, btn);
-    });
-  });
-  document.querySelectorAll('[data-copy-browse-detail]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const box = btn.closest('[data-trial-browser]');
-      const pre = box ? box.querySelector('[data-browse-detail]') : null;
-      if (pre && pre.textContent) copyText(pre.textContent, btn);
     });
   });
 
@@ -1216,6 +1644,8 @@ _SCRIPT = (
         run.hidden = run.dataset.run !== runSelector.value;
       });
       centerLineage();
+      tables.forEach(sizeTable);
+      noteTable();
     });
   }
 
@@ -1271,14 +1701,17 @@ _SCRIPT = (
   // Live refresh bridge. The shell asks the visible frame for the reader's place and what it
   // shows, hands both to the preloaded replacement, then reveals it. Ids and scroll offsets
   // only: no credentials, and nothing here touches storage or the network.
+  // Table rows are paged, so they are counted from the table's rows, not from the page.
   const arrivalKinds = {
     ranks: ['.wb-rank-row[data-select-candidate]', 'selectCandidate'],
-    rows: ['tr[data-select-candidate]', 'selectCandidate'],
     nodes: ['.lineage [data-candidate]', 'candidate'],
     dots: ['[data-observation]', 'observation'],
   };
   function inventory() {
-    const shown = {trials: [...seenTrials].slice(-2000)};
+    const lead = tables[0];
+    const shown = {trials: [...seenTrials].slice(-2000),
+      trialTotal: lead && lead.live && Number.isInteger(lead.live.total) ? lead.live.total : null,
+      trialQuery: lead && lead.live ? lead.live.query : ''};
     for (const [kind, [selector, key]] of Object.entries(arrivalKinds)) {
       shown[kind] = [...document.querySelectorAll(selector)].map(el => el.dataset[key]);
     }
@@ -1292,7 +1725,7 @@ _SCRIPT = (
     const main = document.querySelector('.wb-main');
     const viewport = lineageViewport();
     const net = viewport ? viewport.closest('.wb-lineage') : null;
-    const query = browsers[0] ? browsers[0].querySelector('[data-browse-query]') : null;
+    const table = currentTable();
     const tab = navTabs.find(btn => btn.getAttribute('aria-selected') === 'true');
     return {
       tab: tab ? tab.dataset.tab : null,
@@ -1304,7 +1737,8 @@ _SCRIPT = (
         zoom: net && net.wbZoom ? net.wbZoom.scale() : 1} : null,
       drawer: candDrawer && candDrawer.open && drawer.cid ? {run: drawer.run, cid: drawer.cid,
         top: candDrawer.querySelector('.wb-drawer-body').scrollTop} : null,
-      query: query ? query.value : '',
+      table: table ? {...tablePublic(table), page: table.page, top: table.scroll.scrollTop,
+        pages: table.live ? Math.max(1, table.live.pages) : 1} : null,
     };
   }
   function restoreState(state) {
@@ -1317,8 +1751,15 @@ _SCRIPT = (
     if (state.traced && typeof state.traced.cid === 'string') {
       traceLineage(String(state.traced.run), state.traced.cid);
     }
-    const query = browsers[0] ? browsers[0].querySelector('[data-browse-query]') : null;
-    if (query && typeof state.query === 'string') query.value = state.query.slice(0, 200);
+    // Search, filters, sort, page, focused row, compared pair and the table's scroll.
+    const table = currentTable();
+    if (table && state.table && typeof state.table === 'object') {
+      applyTable(table, state.table);
+      renderTable(table);
+      // A shared link names a row, not a page; a live swap carries the reader's page.
+      if (!Number.isInteger(state.table.page)) revealRow(table);
+      if (table.pendingTop !== null) table.scroll.scrollTop = table.pendingTop;
+    }
     const viewport = lineageViewport();
     if (viewport && state.lineage && typeof state.lineage === 'object') {
       const net = viewport.closest('.wb-lineage');
@@ -1348,7 +1789,18 @@ _SCRIPT = (
         if (!seen.has(el.dataset[key])) { arrive(el); count++; }
       });
     }
-    if (Array.isArray(known.trials)) knownTrials = new Set(known.trials);
+    if (Array.isArray(known.trials)) {
+      knownTrials = new Set(known.trials.filter(key => typeof key === 'string'));
+      const lead = tables[0];
+      knownTotal = Number.isInteger(known.trialTotal) && lead &&
+        known.trialQuery === lead.q.value.trim() ? known.trialTotal : null;
+      for (const t of tables) {
+        for (const r of t.captured) {
+          if (!knownTrials.has(r.key)) { arrivedRows.add(r.key); count++; }
+        }
+        renderTable(t);
+      }
+    }
     return count;
   }
   window.addEventListener('message', event => {
@@ -1362,7 +1814,7 @@ _SCRIPT = (
       restoreState(data.state);
       const count = markArrivals(data.known);
       parent.postMessage({type: 'swarm-restored', id: data.id, arrivals: count,
-        candidate: candDrawer && candDrawer.open ? drawer.cid : ''}, '*');
+        candidate: candDrawer && candDrawer.open ? drawer.cid : '', table: tablePublic()}, '*');
     } else if (data?.type === 'swarm-reveal') {
       revealed = true;
       arrivals.splice(0).forEach(animateArrival);
@@ -1374,11 +1826,18 @@ _SCRIPT = (
   });
   if (parent === window) {
     const followHash = () => {
-      const match = /^#(overview|trials|lineage|brain)(?:\/candidate\/(.+))?$/.exec(location.hash);
+      const match = /^#(overview|trials|lineage|brain)(?:\/candidate\/([^?]+))?(?:\?(.*))?$/
+        .exec(location.hash);
       if (!match) return;
       let cid = '';
       try { cid = match[2] ? decodeURIComponent(match[2]) : ''; } catch {}
+      const table = currentTable();
+      if (table) {
+        applyTable(table, readTableRoute(new URLSearchParams(match[3] || '')));
+        renderTable(table);
+      }
       activateTab(match[1]);
+      if (table) revealRow(table);
       if (cid) openCandidate(activeRun(), cid);
       else closeDialog(candDrawer);
     };
@@ -1594,6 +2053,24 @@ def _change(
     return amount_text, percent_text, tone
 
 
+def _finite(value: float | None) -> float | None:
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _gap(value: float | None, other: float | None) -> float | None:
+    """The raw signed change, for sorting; None when either side is missing."""
+    return _finite(value - other) if value is not None and other is not None else None
+
+
+def _step_change(value: float | None, other: float | None, direction: str) -> dict[str, Any]:
+    """One signed change in the parent-step format, with its raw value for sorting."""
+    amount, percent, tone = _change(value, other, direction)
+    text = "no change" if amount == "0" else amount or percent
+    if amount not in ("", "0") and percent:
+        text += f" ({percent})"
+    return {"text": text or "—", "tone": tone, "v": _gap(value, other)}
+
+
 def _render_diff_html(diff_text: str, *, max_lines: int | None = None, note: str = "") -> str:
     if not diff_text.strip():
         return (
@@ -1761,9 +2238,13 @@ def _operator_key(operators: Iterable[str], inks: Mapping[str, str]) -> str:
         grouped.setdefault(_operator_label(name), []).append(name)
     return "".join(
         f"<span title='{_e(', '.join(names))}'>{_ink_square(inks.get(names[0], 'none'))}"
-        f"{render_llm_marks_html(names[0])}{_e(label)}</span>"
+        f"{render_llm_mark_slot_html(names[0], reserve=False)}{_e(label)}</span>"
         for label, names in sorted(grouped.items())
     )
+
+
+def _any_llm(operators: Iterable[str]) -> bool:
+    return any(resolve_llm_brands(name)[0] for name in operators)
 
 
 def _ink_square(ink: str, title: str = "") -> str:
@@ -2328,6 +2809,8 @@ def _lineage(
     for _, attributes, title in sorted(drawn, key=lambda item: item[0]):
         SubElement(SubElement(svg, "path", attributes), "title").text = title
     nodes = []
+    # Names line up down a column whenever any captured operator prints marks.
+    reserve_marks = _any_llm(cand.operator for cand in cands.values())
     for cid in sorted(graph.by_id, key=lambda item: (graph.depth[item], row_of[item])):
         cand = cands[cid]
         top = _PLANE_TOP + row_of[cid] * _ROW_PITCH
@@ -2345,7 +2828,7 @@ def _lineage(
             f"style='left:calc(100% * {graph.depth[cid]} / {generations});top:{top}px;"
             f"width:calc({_NODE_UNITS / _COLUMN_UNITS * 100:g}% / {generations})'>"
             f"<span class=wb-ink data-ink={cand.ink}></span>"
-            f"<b>{render_llm_marks_html(cand.operator)}"
+            f"<b>{render_llm_mark_slot_html(cand.operator, reserve=reserve_marks)}"
             f"<span class=wb-node-name>{_e(cand.short)}</span></b>"
             f"<small>{_e(detail)}</small></button>"
         )
@@ -2732,27 +3215,90 @@ def _render_brain_view(
     return f"<div class='{grid_cls}'>{scratch}<div class=wb-brain-col>{''.join(side)}</div></div>"
 
 
-def _trial_browser(inks: Mapping[str, str] | None = None) -> str:
-    inks_attr = _e(json.dumps(dict(inks or {}), separators=(",", ":")))
+def _trials_table(
+    inks: Mapping[str, str],
+    *,
+    metric: MetricDefinition,
+    metric_label: str,
+    reference: str | None,
+    reference_kind: str,
+    captured: int,
+) -> str:
+    """One trials table: the script fills it from the registry, or from live trial pages.
+
+    Sorting, filters, paging, row focus, compare selection and the drawer all live in the
+    report script; the server renders only the controls and the empty table.
+    """
+    inks_attr = _e(json.dumps(dict(inks), separators=(",", ":")))
+    columns = (
+        ("rank", "#", "wb-col-rank op-number"),
+        ("cand", "Candidate", "wb-col-cand"),
+        ("model", "Model", "wb-col-model"),
+        ("status", "Status", "wb-col-status"),
+        ("score", metric_label, "wb-col-num op-number"),
+        ("dp", "Δ parent", "wb-col-delta op-number"),
+        ("db", f"Δ {reference_kind}", "wb-col-delta op-number"),
+        ("", "Key metrics", "wb-col-metrics"),
+        ("t", "t+", "wb-col-t op-number"),
+        ("gen", "Gen · parent", "wb-col-gen"),
+    )
+    heads = "".join(
+        f"<th scope=col class='{cls}'"
+        + (
+            f" data-sort-key={key} aria-sort={'ascending' if key == 'rank' else 'none'}>"
+            f"<button type=button class=wb-sort data-sort={key} title='Sort by {_e(label)}'>"
+            f"{_e(label)}</button>"
+            if key
+            else f">{_e(label)}"
+        )
+        + "</th>"
+        for key, label, cls in columns
+    )
+    cols = "".join(f"<col class='{cls.split()[0]}'>" for _, _, cls in columns)
+
+    def pane(side: str) -> str:
+        return (
+            "<div class=wb-compare-pane><div class=wb-pane-label>"
+            f"<span data-compare-label-{side}>{side.upper()}</span>"
+            + _copy_btn(f"data-copy-compare={side} hidden", title=f"Copy {side.upper()} diff")
+            + f"</div><pre class=wb-diff data-compare-diff-{side}></pre></div>"
+        )
+
     return (
-        f"<section class='wb-panel wb-trials' data-trial-browser data-inks='{inks_attr}'>"
-        "<div class=wb-panel-head><h2 class=wb-panel-title>Browse trials</h2></div>"
-        "<div class=op-row role=search>"
-        "<label class=op-field>Search exact IDs, aliases, or substrings "
-        "<input class=op-input data-browse-query maxlength=200 type=search></label>"
-        "<button type=button class=op-button data-browse-search>"
-        "Search / first page</button></div>"
-        "<p class=op-meta data-browse-scope role=status>Offline captured subset only</p>"
-        "<div class=op-scroll><table class=op-table><thead><tr>"
-        "<th>Candidate / inspect</th><th>Operator</th><th>Trial ID</th>"
-        "<th>Status</th><th>Score</th>"
-        "</tr></thead><tbody></tbody></table></div>"
-        "<button type=button class=op-button data-browse-next disabled>Next page</button>"
-        "<div class=wb-browse-detail-wrap data-browse-detail-wrap hidden>"
-        "<div class=wb-code-head>"
-        "<span class=wb-panel-sub data-browse-detail-label>Trial JSON</span>"
-        + _copy_btn("data-copy-browse-detail", title="Copy trial JSON")
-        + "</div><pre class=wb-diff data-browse-detail hidden></pre></div></section>"
+        f"<section class='wb-panel wb-trials wb-table-panel' data-trials-table "
+        f"data-inks='{inks_attr}' data-direction={_e(metric.direction)} "
+        f"data-metric='{_e(metric.name)}' data-reference='{_e(reference or '')}'>"
+        "<div class=wb-table-tools role=search aria-label='Filter trials'>"
+        "<label class=wb-table-search><span>Search</span>"
+        "<input class=op-input type=search data-table-q maxlength=200 "
+        "placeholder='ID, alias or trial' autocomplete=off></label>"
+        "<label class=wb-table-filter><span>Status</span>"
+        "<select class=op-input data-table-status><option value=''>All</option></select></label>"
+        "<label class=wb-table-filter><span>Model</span>"
+        "<select class=op-input data-table-model><option value=''>All</option></select></label>"
+        "</div>"
+        f"<p class='op-meta wb-table-scope' data-table-scope role=status>"
+        f"Offline capture · {captured} captured candidates</p>"
+        "<div class='wb-compare' data-compare-root hidden><div class=wb-panel-head>"
+        "<h2 class=wb-panel-title>Compare</h2>"
+        "<span class=wb-panel-sub data-compare-hint>A is the first row picked</span>"
+        "<button type=button class=wb-link data-compare-swap>Swap</button>"
+        "<button type=button class=wb-link data-compare-clear>Clear</button></div>"
+        "<div class=wb-delta-strip data-compare-strip></div>"
+        f"<div class=wb-compare-panes>{pane('a')}{pane('b')}</div></div>"
+        "<div class=wb-table-scroll data-table-scroll>"
+        "<table class='op-table wb-trials-table' aria-label='Trials'>"
+        f"<colgroup>{cols}</colgroup><thead><tr>{heads}</tr></thead>"
+        "<tbody data-table-body></tbody></table>"
+        "<p class=wb-empty data-table-empty hidden>No trials match these filters.</p></div>"
+        "<div class=wb-table-pager>"
+        "<button type=button class=op-button data-tone=quiet data-table-prev>‹ Prev</button>"
+        "<span class=op-meta data-table-page></span>"
+        "<button type=button class=op-button data-tone=quiet data-table-next>Next ›</button>"
+        "<button type=button class=op-button data-tone=quiet data-table-more hidden>"
+        "Load more</button>"
+        "<span class='op-meta wb-table-keys'>↑ ↓ move · Enter opens · "
+        "Space or Shift-click compares</span></div></section>"
     )
 
 
@@ -2965,6 +3511,8 @@ def render_report_html(
         descriptions: dict[str, str] = {}
         records: dict[str, JsonObject] = {}
         registry_order = [cid for cid, _ in ordered] + [c for c in cands if c not in scores]
+        base_ref = cands.get(reference_cid) if reference_cid else None
+
         for cid in registry_order:
             cand = cands[cid]
             reference, kind = _reference(cand, cands, reference_cid, reference_kind)
@@ -3045,9 +3593,25 @@ def render_report_html(
                     "not the measurement displayed above."
                 )
             counts = cand.tests
+            base: dict[str, Any]
+            if cand.score is None or base_ref is None or base_ref.score is None:
+                base = {"text": "—", "tone": "neutral", "v": None}
+            elif base_ref is cand:
+                base = {"text": reference_kind, "tone": "neutral", "v": 0.0}
+            else:
+                base = _step_change(cand.score, base_ref.score, metric.direction)
             record: JsonObject = {
                 "id": cid,
                 "short": cand.short,
+                # Table columns: rank, raw score and changes for sorting, and elapsed time.
+                "rank": cand.rank,
+                "sv": _finite(cand.score),
+                "dp": _gap(cand.score, parent.score if parent else None),
+                "base": base,
+                "hours": _finite(cand.hours),
+                "elapsed": f"t+{format_clock(cand.hours * 3600)}" if cand.hours is not None else "",
+                "state": cand.state,
+                "badge": ("selected" if is_selection else "best") if cand.selected else "",
                 "title": " · ".join(title_parts),
                 "sr": descriptions[cid],
                 "score": cand.score_text,
@@ -3239,6 +3803,7 @@ def render_report_html(
 
         zero_at = _track_at(0.0, bar_scale, lo, bar_span)
         best_score = ordered[0][1] if ordered else None
+        run_llm = _any_llm(c.operator for c in cands.values())
         rank_rows_html = []
         for rank, (cid, val) in enumerate(ordered, 1):
             cand = cands[cid]
@@ -3267,7 +3832,7 @@ def render_report_html(
                 f"data-select-candidate='{_e(cid)}' aria-label='{_e(descriptions[cid])}'>"
                 f"<span class=wb-rank-num>{rank}</span>"
                 f"<span class=wb-rank-id>{_ink_square(cand.ink, cand.operator)}"
-                f"{render_llm_marks_html(cand.operator)}"
+                f"{render_llm_mark_slot_html(cand.operator, reserve=run_llm)}"
                 f"<span title='{_e(cid)}'>{_e(cand.short)}</span>{badge}</span>"
                 f"{_tests_strip(cand) or '<span></span>'}"
                 f"<strong><span class='leader-score number'>{format_number(val)}</span></strong>"
@@ -3326,174 +3891,24 @@ def render_report_html(
         )
 
         # --- TRIALS & DIFFS ---
-        default_a = reference_cid or (ordered[-1][0] if ordered else "")
-        default_b = winner_cid or (ordered[0][0] if ordered else "")
-        options_a, options_b = [], []
-        for cid, _ in ordered:
-            cand = cands[cid]
-            option = f"{cand.short} · {cand.score_text}"
-            options_a.append(
-                f"<option value='{_e(cid)}'{' selected' if cid == default_a else ''}>"
-                f"{_e(option)}</option>"
-            )
-            options_b.append(
-                f"<option value='{_e(cid)}'{' selected' if cid == default_b else ''}>"
-                f"{_e(option)}</option>"
-            )
-        compare_panel = ""
-        if ordered and default_a in records and default_b in records:
-            rec_a, rec_b = records[default_a], records[default_b]
-            cells = []
-            for to in rec_b["metrics"]:
-                origin = next((m for m in rec_a["metrics"] if m["k"] == to["k"]), None)
-                if origin is None:
-                    continue
-                direction = {"max": "maximize", "min": "minimize"}.get(to["dir"])
-                amount, percent, tone = _change(to["v"], origin["v"], direction)
-                if amount == "0" or not (amount or percent):
-                    main = "no change"
-                elif to.get("fmt") == "pct":
-                    main = f"{(to['v'] - origin['v']) * 100:+.1f} pts"
-                else:
-                    main = percent or amount
-                cells.append(
-                    f"<div class=wb-delta-cell><span class=wb-stat-label>{_e(to['label'])}</span>"
-                    f"<strong class=wb-delta-value data-tone={tone}>{_e(main)}</strong>"
-                    f"<span class=wb-delta-detail>{_e(origin['text'])} → {_e(to['text'])}"
-                    "</span></div>"
-                )
-                if len(cells) == 3:
-                    break
-            if not cells:
-                cells.append(
-                    "<div class='wb-delta-cell wb-delta-none'>"
-                    "No shared metrics recorded for A and B.</div>"
-                )
-
-            def pane(side: str, rec: JsonObject) -> str:
-                note = rec["omitted"] if rec["diff"] else rec["nodiff"]
-                copy_pane = _copy_btn(
-                    f"data-copy-compare={side}" + ("" if rec["diff"] else " hidden"),
-                    title=f"Copy candidate {side.upper()} diff",
-                )
-                return (
-                    "<div class=wb-compare-pane><div class=wb-pane-label>"
-                    f"<span data-compare-label-{side}>{side.upper()} · {_e(rec['short'])} · "
-                    f"{_e(rec['score'] or 'unscored')}</span>{copy_pane}</div>"
-                    f"<pre class='wb-diff{'' if rec['diff'] else ' is-empty'}' "
-                    f"data-compare-diff-{side}>"
-                    f"{_render_diff_html(rec['diff'], note=note)}</pre></div>"
-                )
-
-            compare_panel = (
-                "<section class='wb-panel wb-compare' data-compare-root><div class=wb-panel-head>"
-                "<h2 class=wb-panel-title>Side-by-side compare</h2>"
-                "<div class=wb-compare-controls>"
-                f"<label>A <select data-compare-a aria-label='Candidate A'>"
-                f"{''.join(options_a)}</select></label>"
-                f"<label>B <select data-compare-b aria-label='Candidate B'>"
-                f"{''.join(options_b)}</select></label>"
-                "</div></div>"
-                f"<div class=wb-delta-strip data-compare-strip>{''.join(cells)}</div>"
-                f"<div class=wb-compare-panes>{pane('a', rec_a)}{pane('b', rec_b)}</div>"
-                "</section>"
-            )
-        has_tests = any(c.tests is not None or c.pass_rate is not None for c in cands.values())
-        has_median = any(c.median_ms is not None for c in cands.values())
-        table_rows = []
-        for cid in registry_order:
-            cand = cands[cid]
-            gap_amount, _, _ = _change(cand.score, best_score, metric.direction)
-            gap_text = (
-                "—"
-                if cand.score is None
-                else "best"
-                if cand.rank == 1 or gap_amount == "0"
-                else gap_amount or "—"
-            )
-            cells_html = [
-                f"<td class=op-number>{cand.rank if cand.rank is not None else '—'}</td>",
-                f"<td title='{_e(cid)}'><code>{_e(cand.short)}</code>"
-                + ("<span class='op-badge wb-winner'>" if cand.selected else "")
-                + (("selected" if is_selection else "best") + "</span>" if cand.selected else "")
-                + "</td>",
-            ]
-            if has_tests:
-                cells_html.append(f"<td>{_tests_strip(cand) or '—'}</td>")
-            if has_median:
-                cells_html.append(
-                    "<td class=op-number>"
-                    + (f"{cand.median_ms:.2f}" if cand.median_ms is not None else "—")
-                    + "</td>"
-                )
-            cells_html += [
-                "<td class=op-number><strong>"
-                f"{_e(cand.score_text or (cand.state or 'unscored'))}</strong></td>",
-                f"<td class=op-number>{_e(gap_text)}</td>",
-                f"<td><span class=wb-op-cell title='{_e(cand.operator)}'>"
-                f"{_ink_square(cand.ink)}{render_llm_marks_html(cand.operator)}"
-                f"<span class=wb-op-label>{_e(_operator_label(cand.operator) or '—')}</span>"
-                "</span></td>",
-                "<td class=op-number>"
-                + (f"t+{format_clock(cand.hours * 3600)}" if cand.hours is not None else "—")
-                + "</td>",
-                "<td class=wb-chevron aria-hidden=true>›</td>",
-            ]
-            table_rows.append(
-                f"<tr role=button tabindex=0 data-select-candidate='{_e(cid)}' "
-                f"aria-label='{_e(descriptions[cid])}'"
-                f"{' data-unscored=true' if cand.score is None else ''}>"
-                + "".join(cells_html)
-                + "</tr>"
-            )
-        columns = ["<col class=wb-col-rank>", "<col class=wb-col-id>"]
-        heads = ["<th class=op-number>#</th>", "<th>Candidate</th>"]
-        if has_tests:
-            columns.append("<col class=wb-col-tests>")
-            heads.append("<th>Tests</th>")
-        if has_median:
-            columns.append("<col class=wb-col-num>")
-            heads.append("<th class=op-number>Median ms</th>")
-        columns += [
-            "<col class=wb-col-num>",
-            "<col class=wb-col-gap>",
-            "<col class=wb-col-op>",
-            "<col class=wb-col-num>",
-            "<col class=wb-col-chevron>",
-        ]
-        heads += [
-            f"<th class=op-number>{_e(metric_label)}</th>",
-            "<th class=op-number>Delta vs best</th>",
-            "<th>Operator</th>",
-            "<th class=op-number>t+</th>",
-            "<th aria-label=Inspect></th>",
-        ]
-        trials_table_panel = (
-            "<section class='wb-panel wb-trials'><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>Captured candidates</h2>"
-            f"<span class=wb-panel-sub>{len(ordered)} scored · "
-            + (f"{unscored_count} unscored · " if unscored_count else "")
-            + f"{len(trials)} captured trials</span></div>"
-            "<div class=op-scroll><table class='op-table wb-trials-table'>"
-            f"<colgroup>{''.join(columns)}</colgroup>"
-            f"<thead><tr>{''.join(heads)}</tr></thead>"
-            f"<tbody>{''.join(table_rows)}</tbody></table></div></section>"
-            if table_rows
-            else "<section class='wb-panel wb-trials'><div class=wb-panel-head>"
-            "<h2 class=wb-panel-title>Captured candidates</h2></div>"
-            "<p class=wb-empty>No captured candidates.</p></section>"
-        )
         trials_runs.append(
-            f"<div class=wb-view data-run='{index}'"
+            f"<div class='wb-view wb-trials-view' data-run='{index}'"
             + (" hidden>" if index else ">")
             + _page_title(
                 _e(label),
                 "Trials & diffs",
-                f"{len(ordered)} scored · {len(trials)} captured trials",
+                f"{len(ordered)} scored · "
+                + (f"{unscored_count} unscored · " if unscored_count else "")
+                + f"{len(trials)} captured trials",
             )
-            + _trial_browser(inks)
-            + compare_panel
-            + trials_table_panel
+            + _trials_table(
+                inks,
+                metric=metric,
+                metric_label=metric_label,
+                reference=reference_cid,
+                reference_kind=reference_kind,
+                captured=len(cands),
+            )
             + "</div>"
         )
 
@@ -3758,6 +4173,7 @@ def render_report_html(
         + _copy_btn("data-copy-id", title="Copy candidate ID")
         + "<span data-copy-status role=status></span>"
         "<button type=button class=wb-link data-full-evidence hidden>Full evidence</button>"
+        "<button type=button class=wb-link data-focus-lineage hidden>Focus lineage</button>"
         "</div></div>"
         "<div class=wb-drawer-nav>"
         "<button type=button class=op-button data-tone=quiet data-drawer-prev "

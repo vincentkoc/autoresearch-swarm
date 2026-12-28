@@ -138,8 +138,13 @@ def cockpit_campaign(count: int = 48) -> JsonObject:
         ):
             best = i
     # Adversarial, public-only UI fixture: exact copying is independent of clipped display.
-    for candidate in candidates:
-        candidate["operator"] = "llm-code-diff@openrouter:anthropic/claude-sonnet"
+    # Two-mark (family via host) and one-mark operators, so marks prove a fixed-width slot.
+    for i, candidate in enumerate(candidates):
+        candidate["operator"] = (
+            "llm-code-diff@openai:gpt-5.4-mini"
+            if i % 6 == 4
+            else "llm-code-diff@openrouter:anthropic/claude-sonnet"
+        )
     candidates[best]["diff_preview"] = (
         " \n--- a/example.py\n+++ b/example.py\n@@ -1 +1 @@\n"
         + ("+print('synthetic <&> λ')" + "x" * 750 + "\n") * 400

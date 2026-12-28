@@ -28,8 +28,9 @@ that omitted candidates lost, or that a truncated ancestry path is a root.
   total/omitted counts; `projection` records known nonexistent ancestor IDs and the
   unresolved traversal frontier. Uncaptured parents are not presumed nonexistent.
   The graph displays scope, uncaptured edges and known missing ancestry. Filter
-  searches the captured nodes only. **Browse omitted candidates → Expand lineage**
-  reprojects around any live trial's candidate, without growing the graph indefinitely.
+  searches the captured nodes only. Opening any live trial from the trials table and
+  choosing **Focus lineage** in its drawer reprojects around that trial's candidate,
+  without growing the graph indefinitely.
 
 ## Live trials API
 
@@ -63,10 +64,12 @@ send a limit. Existing per-trial candidate payloads and exact IDs are unchanged.
 
 ## Browser behavior and security
 
-The live Trials page searches and pages **all database trials**, 25 per request,
-with exact trial/candidate IDs and plain-text payload inspection. Next continues
-the pinned insertion window; Search / first page restarts it. The offline browser
-pages/searches **captured candidates only**, explicitly labelled as such.
+The live trials table searches **all database trials**, 100 per request, by exact
+trial ID, candidate ID or alias, and opens each row in the candidate drawer with
+plain-text payloads and Full evidence. **Load more** continues the pinned insertion
+window; a new search restarts it. Sorting and the status and model filters apply to
+the rows loaded so far, and the scope line names that count. The offline table
+sorts, filters and pages **captured candidates only**, explicitly labelled as such.
 The lineage toolbar uses the same Trials view without implying that candidates
 were omitted. On mobile, the header, scrollable report (or live frame), and dock
 occupy separate rows; result rows never scroll underneath the navigation.
@@ -99,6 +102,6 @@ concurrent inserts, search and cross-campaign/filter cursor rejection.
 `tests/visual/scaling-smoke.mjs` qualifies a task-owned synthetic 10,000-trial live
 server in a fresh **existing managed browser** context, using `CDP_URL`,
 `PLAYWRIGHT_MODULE`, `SWARM_TEST_URL`, `SWARM_TEST_BEARER`, and `SWARM_TEST_OUTPUT`.
-It records desktop/mobile evidence and checks actual paging, search, raw inspection,
-lineage expansion, filtering, credential boundaries and counter-only polling.
+It records desktop/mobile evidence and checks actual paging, Load more, search, the
+row drawer, lineage focus, filtering, credential boundaries and counter-only polling.
 Synthetic proof is not a scientific result or a real-campaign screenshot.

@@ -99,7 +99,7 @@ def test_bounded_projection_and_pages(tmp_path: Path, count: int) -> None:
             assert min(p.value for p in run.points) == -10
         html = render_report_html([snapshot], comparison_digest="campaign:test", metric=metric)
         assert len(html) < 1_500_000
-        assert "Offline captured subset only" in html
+        assert "Offline capture · " in html and "data-trials-table" in html
         assert "not a full ancestry claim" in html
     cursor = None
     found = []
@@ -215,13 +215,23 @@ def test_ten_thousand_campaigns_are_paged(tmp_path: Path) -> None:
 
 
 def test_browser_search_does_not_require_sandbox_forms() -> None:
-    from research_swarm.swarm.report.view import _SCRIPT, _trial_browser
+    from research_swarm.swarm.records import MetricDefinition
+    from research_swarm.swarm.report.view import _SCRIPT, _trials_table
 
-    browser_html = _trial_browser()
-    assert "<form" not in browser_html
-    assert "data-browse-search" in browser_html
-    assert "aliases" in browser_html
-    assert "event.key === 'Enter'" in _SCRIPT
+    table_html = _trials_table(
+        {},
+        metric=MetricDefinition(name="loss", unit="unspecified", direction="minimize"),
+        metric_label="Loss",
+        reference=None,
+        reference_kind="first",
+        captured=0,
+    )
+    assert "<form" not in table_html
+    assert "type=search data-table-q maxlength=200" in table_html
+    assert "placeholder='ID, alias or trial'" in table_html
+    # Search runs as the reader types: on the captured rows offline, on the service live.
+    assert "t.q.addEventListener('input', () => {" in _SCRIPT
+    assert "liveSearch = setTimeout(() => { t.wantPages = 1; liveLoad(t); }, 300);" in _SCRIPT
 
 
 def test_paginated_trials_search_matches_campaign_aliases_before_limit(tmp_path: Path) -> None:

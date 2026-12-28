@@ -843,9 +843,9 @@ def test_candidate_drawer_records_navigation_and_parent_links() -> None:
     assert best["diff"].startswith("--- a/app.py") and best["omitted"] == ""
     assert "1,234 more characters" in registry["candidate-2"]["omitted"]
     assert registry["candidate-0"]["nodiff"] == "No diff recorded: candidate-0 is a root candidate."
-    # Each diff is embedded once, in the registry, not once per row, dot and node.
-    # The registry record, the overview preview and the default compare pane.
-    assert html.count("+x = 2") == 3
+    # Each diff is embedded once, in the registry, not once per row, dot and node: the
+    # registry record and the overview preview. Table rows and compare panes read the record.
+    assert html.count("+x = 2") == 2
     drawer = html.split("id=candidate-drawer", 1)[1].split("</dialog>", 1)[0]
     for hook in (
         "data-drawer-title",
@@ -873,61 +873,148 @@ def test_candidate_drawer_records_navigation_and_parent_links() -> None:
     assert "chip.dataset.selectCandidate = parentRef.id;" in _SCRIPT
 
 
-def test_trials_view_compares_side_by_side_and_lists_every_candidate() -> None:
+def test_trials_view_is_one_sortable_table_over_every_captured_candidate() -> None:
     value = press_evidence()
     value["research"]["candidates"]["items"].append(
         {"id": "pending", "state": "proposed", "parent_ids": ["candidate-1"]}
     )
     html = render(value)
     trials = panel(html, "trials")
-    # A ruled three-cell strip gives the direction of each change, toned by what is better.
-    strip = trials.split("data-compare-strip>", 1)[1].split("<div class=wb-compare-panes>")[0]
-    cells = re.findall(
-        r"<span class=wb-stat-label>([^<]+)</span>"
-        r"<strong class=wb-delta-value data-tone=(\w+)>([^<]+)</strong>"
-        r"<span class=wb-delta-detail>([^<]+)</span>",
-        strip,
-    )
-    assert cells == [
-        ("Loss", "good", "-50.0%", "4 ratio → 2 ratio"),
-        ("Median latency", "good", "-90.2%", "9.98 ms → 0.98 ms"),
-        ("Pass rate", "good", "+50.0 pts", "50% (2/4) → 100% (4/4)"),
-    ]
-    # A and B sit side by side; a root candidate says it has no diff instead of leaving a void.
-    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in overprint.WORKBENCH_STYLE
-    assert "<span data-compare-label-a>A · candidate-0 · 4</span>" in trials
-    assert "<span data-compare-label-b>B · candidate-1 · 2</span>" in trials
-    pane_a = trials.split("data-compare-diff-a>", 1)[1].split("</pre>", 1)[0]
-    assert "No diff recorded: candidate-0 is a root candidate." in pane_a
-    assert "+x = 2" in trials.split("data-compare-diff-b>", 1)[1].split("</pre>", 1)[0]
-    # Captured table retains its exact columns alongside the new paged browser.
-    trials = trials.split("<table class='op-table wb-trials-table'>", 1)[1]
-    heads = re.findall(r"<th[^>]*>([^<]*)</th>", trials)
-    assert heads == [
+    # One table replaces the browser, the compare section and the captured table.
+    assert trials.count("data-trials-table") == 1
+    for gone in ("Browse trials", "Side-by-side compare", "Captured candidates", "data-browse"):
+        assert gone not in trials
+    section = trials.split("<section class='wb-panel wb-trials wb-table-panel'", 1)[1]
+    assert "data-direction=minimize data-metric='loss' data-reference='candidate-0'" in section
+    heads = re.findall(r"<th scope=col class='[^']+'([^>]*)>(?:<button[^>]*>)?([^<]*)<", section)
+    # A long metric name ends in an ellipsis; its button says the whole name.
+    assert "title='Sort by Loss'>Loss</button>" in section
+    assert [label for _, label in heads] == [
         "#",
         "Candidate",
-        "Tests",
-        "Median ms",
+        "Model",
+        "Status",
         "Loss",
-        "Delta vs best",
-        "Operator",
+        "\u0394 parent",
+        "\u0394 baseline",
+        "Key metrics",
         "t+",
-        "",
+        "Gen \u00b7 parent",
     ]
-    rows = trials.split("<tbody>", 1)[1].split("</tbody>", 1)[0].split("<tr ")[1:]
-    assert [re.search(r"data-select-candidate='([^']+)'", row)[1] for row in rows] == [  # type: ignore[index]
-        "candidate-1",
-        "candidate-2",
-        "candidate-0",
-        "pending",
+    # Every column but key metrics sorts; rank is the opening order.
+    assert re.findall(r"data-sort=(\w+) title='Sort by [^']+'>", section) == [
+        "rank",
+        "cand",
+        "model",
+        "status",
+        "score",
+        "dp",
+        "db",
+        "t",
+        "gen",
     ]
-    assert "<td class=op-number>best</td>" in rows[0] and "<td class=op-number>+1</td>" in rows[1]
-    assert "data-unscored=true" in rows[3] and "<strong>proposed</strong>" in rows[3]
-    assert all("<td class=wb-chevron aria-hidden=true>›</td>" in row for row in rows)
-    assert ">Inspect</button>" not in trials and "op-key" not in trials
-    table = overprint.WORKBENCH_STYLE.split(".op .wb-trials-table :is(th, td) {", 1)[1]
-    assert "height: 36px;" in table.split("}", 1)[0]
-    assert "table-layout: fixed;" in overprint.WORKBENCH_STYLE
+    assert heads[0][0] == " data-sort-key=rank aria-sort=ascending"
+    assert all("aria-sort=none" in attrs for attrs, _ in heads[1:] if attrs)
+    assert "aria-sort" not in heads[7][0]
+    # Search, status and model filters, an honest scope line, a pager and keyboard help.
+    for hook in (
+        "type=search data-table-q maxlength=200",
+        "<select class=op-input data-table-status><option value=''>All</option></select>",
+        "<select class=op-input data-table-model><option value=''>All</option></select>",
+        "data-table-scope role=status>Offline capture · 4 captured candidates</p>",
+        "data-table-prev",
+        "data-table-next",
+        "data-table-more hidden>Load more</button>",
+        "Space or Shift-click compares",
+    ):
+        assert hook in section
+    # Compare stays hidden until two rows are picked; its panes carry copy buttons.
+    compare = section.split("<div class='wb-compare' data-compare-root hidden>", 1)[1]
+    compare = compare.split("<div class=wb-table-scroll", 1)[0]
+    assert "data-compare-strip" in compare and "data-compare-swap" in compare
+    for side in ("a", "b"):
+        assert f"data-compare-label-{side}" in compare and f"data-compare-diff-{side}" in compare
+        assert f"data-copy-compare={side} hidden" in compare
+    assert "<tbody data-table-body></tbody>" in section
+    # Rows come from the registry, which carries every table column for every candidate.
+    registry = records(html)
+    assert list(registry) == ["candidate-1", "candidate-2", "candidate-0", "pending"]
+    columns = {
+        cid: (
+            rec["rank"],
+            rec["sv"],
+            rec["dp"],
+            rec["base"],
+            rec["elapsed"],
+            rec["badge"],
+            rec["receipt"]["trial_id"],
+        )
+        for cid, rec in registry.items()
+    }
+    assert columns == {
+        "candidate-1": (
+            1,
+            2.0,
+            -2.0,
+            {"text": "-2 (-50.0%)", "tone": "good", "v": -2.0},
+            "t+2:00:00",
+            "best",
+            "trial-1",
+        ),
+        "candidate-2": (
+            2,
+            3.0,
+            -1.0,
+            {"text": "-1 (-25.0%)", "tone": "good", "v": -1.0},
+            "t+3:00:00",
+            "",
+            "trial-2",
+        ),
+        "candidate-0": (
+            3,
+            4.0,
+            None,
+            {"text": "baseline", "tone": "neutral", "v": 0.0},
+            "t+1:00:00",
+            "",
+            "trial-0",
+        ),
+        "pending": (
+            None,
+            None,
+            None,
+            {"text": "\u2014", "tone": "neutral", "v": None},
+            "",
+            "",
+            None,
+        ),
+    }
+    assert (
+        registry["pending"]["state"] == "proposed" and registry["pending"]["status"] == "unscored"
+    )
+    # The table fills the view: its head and first two columns stick while the body scrolls.
+    css = overprint.WORKBENCH_STYLE
+    head = css.split(".op .wb-trials-table thead th {", 1)[1].split("}", 1)[0]
+    assert "position: sticky;" in head and "top: 0;" in head
+    assert ".op .wb-trials-table :is(th, td):nth-child(1) { position: sticky; left: 0;" in css
+    second = css.split(".op .wb-trials-table :is(th, td):nth-child(2) {", 1)[1].split("}", 1)[0]
+    assert "left: 64px;" in second and ".wb-col-rank { width: 64px; }" in css
+    scroll = css.split(".wb-table-scroll {", 1)[1].split("}", 1)[0]
+    assert "overflow: auto;" in scroll
+    cell = css.split(".op .wb-trials-table :is(th, td) {", 1)[1].split("}", 1)[0]
+    assert "height: 36px;" in cell and "table-layout: fixed;" in css
+    assert "grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);" in css
+    # Client-side sort, filter and paging offline; the parent's trial pages live.
+    for fragment in (
+        "const PAGE_ROWS = 25;",
+        "t.view = sortRows(t, filtered(t));",
+        "parent.postMessage({type: 'swarm-trials-request', id: t.live.pending,",
+        "'sort and filters apply to loaded rows'",
+        "if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {",
+        "if (event.shiftKey) {",
+        "if (openCandidate(t.run, rec.id)) drawer.trial = r.live ? r.trial : '';",
+    ):
+        assert fragment in _SCRIPT
     assert "1 captured candidate has no eligible score and no rank." in html
 
 
@@ -1056,6 +1143,11 @@ def test_initial_tab_is_server_rendered_and_initializes_layout(tab: str) -> None
     )
     assert "data-full-evidence hidden>Full evidence</button>" in html
     assert "{type: 'swarm-evidence', candidate_id: drawer.cid}" in html
+    # A live table row opens its own trial's attempts, feedback and logs.
+    assert "{type: 'swarm-trial-evidence', trial_id: drawer.trial}" in html
+    # Focusing lineage on a candidate lives in the drawer, not on every row.
+    assert "data-focus-lineage hidden>Focus lineage</button>" in html
+    assert "parent.postMessage({type: 'swarm-focus', id: drawer.cid}, '*')" in html
 
 
 def test_initial_tab_rejects_invalid_names() -> None:
@@ -1245,7 +1337,16 @@ def test_live_refresh_bridge_accepts_only_the_parent_and_moves_ids_and_offsets()
     # The reader's place and the rendered ids cross the bridge; nothing reaches storage or HTTP.
     for forbidden in ("fetch(", "Storage", "innerHTML", "document.cookie"):
         assert forbidden not in bridge
-    assert "query.value = state.query.slice(0, 200)" in bridge
+    # The trials table's search, filters, sort, page, selection and scroll cross the swap.
+    assert (
+        "table: table ? {...tablePublic(table), page: table.page, top: table.scroll.scrollTop,"
+        in bridge
+    )
+    assert "applyTable(table, state.table);" in bridge
+    # Paged table rows are counted from the table's rows, not from what one page shows.
+    assert "rows: ['tr[data-select-candidate]'" not in bridge
+    assert "for (const r of t.captured) {" in bridge
+    assert "if (!knownTrials.has(r.key)) { arrivedRows.add(r.key); count++; }" in bridge
     # Arrivals play once after reveal, and never for reduced-motion readers.
     assert "{once: true}" in _SCRIPT and "classList.remove('wb-arrive')" in _SCRIPT
     css = overprint.WORKBENCH_STYLE
