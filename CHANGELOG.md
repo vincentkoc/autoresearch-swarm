@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an opt-in `require_auth: false` service setting for trusted private networks: the
+  API and web workbench need no credential and act with admin scope. Authentication
+  stays on by default; token files remain configured so it can be re-enabled.
+
 - Add Lineage zoom (buttons, keys, Ctrl/⌘-scroll and trackpad pinch, touch pinch, drag to
   pan) with Fit and Center, and replay Overview progress from the first observation with a
   play control and scrubber. Fill the full window width and height, equalise the hero

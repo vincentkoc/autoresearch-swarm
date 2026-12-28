@@ -322,3 +322,48 @@ export async function serviceReviewSmoke(cdp, shell, report, waitUntil) {
     await new Promise(resolve => server.close(resolve));
   }
 }
+
+// Open-access deployments load straight into the workbench and never send a credential.
+export async function serviceOpenAccessSmoke(cdp, shell, report, waitUntil) {
+  const credentials = [];
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname === '/') return res.end(shell);
+    if (req.headers.authorization !== undefined) credentials.push(u.pathname);
+    res.setHeader('Content-Type', 'application/json');
+    const send = data => res.end(JSON.stringify(data));
+    const campaign = {campaign_id:'open-run',runtime_state:'completed',desired_state:'completed',
+      summary:{trials:2},updated_at:Date.now() / 1000 - 90};
+    if (u.pathname === '/v1/projects') return send({projects:[{project_id:'alpha'},{project_id:'beta'}]});
+    if (/\/campaigns$/.test(u.pathname)) return send({items:[campaign],next_cursor:null});
+    if (u.pathname.endsWith('/snapshot')) return send({campaign_revision:'r',meter:{trials:2},observed_cohorts:[]});
+    if (u.pathname.endsWith('/report')) { res.setHeader('Content-Type','text/html'); return res.end(report); }
+    if (u.pathname.endsWith('/events')) return send({lifecycle:{items:[],next_cursor:null},campaign:{items:[],next_cursor:null}});
+    return send(campaign);
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  try {
+    const nav = await cdp.send('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/'});
+    await waitUntil(() => cdp.loaded.has(nav.loaderId),'Open shell load');
+    await waitUntil(() => cdp.evaluate(
+      "!document.querySelector('iframe').hidden && document.querySelector('#status').textContent.includes('2 trials')"),
+      'Open access loads without sign-in');
+    const state = await cdp.evaluate(`({
+      login: document.querySelector('#login-wrap').hidden,
+      camp: document.querySelector('#workspace-camp').textContent,
+      scope: document.querySelector('#session-scope').textContent,
+      disconnect: document.querySelector('#disconnect').hidden,
+      projects: [...document.querySelectorAll('#project-picker option')].map(o => o.value),
+    })`);
+    assert.equal(state.login, true, 'No sign-in form');
+    assert.equal(state.camp, 'open-run');
+    assert.ok(state.scope.startsWith('Open access · no sign-in'), state.scope);
+    assert.equal(state.disconnect, true, 'Nothing to disconnect');
+    assert.deepEqual(state.projects, ['alpha', 'beta']);
+    assert.deepEqual(credentials, [], 'No Authorization header is sent');
+    assert.deepEqual(await cdp.evaluate('window.__smokeErrors'), []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}

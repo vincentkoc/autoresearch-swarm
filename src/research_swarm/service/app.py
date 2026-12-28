@@ -372,6 +372,9 @@ def service_app(
         response: Response,
         authorization: Annotated[str | None, Header()] = None,
     ) -> None:
+        if not config.require_auth:
+            response.headers["Cache-Control"] = "no-store"
+            return
         presented = _extract_bearer(authorization)
         is_admin, authenticated_project = verifier.authenticate_scope(presented)
         if not is_admin and authenticated_project is None:
@@ -388,14 +391,15 @@ def service_app(
         response: Response,
         authorization: Annotated[str | None, Header()] = None,
     ) -> None:
-        presented = _extract_bearer(authorization)
-        is_admin, authenticated_project = verifier.authenticate_scope(presented)
-        if not is_admin and authenticated_project is None:
-            raise HTTPException(
-                401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"}
-            )
-        if not is_admin and authenticated_project != project_id:
-            raise HTTPException(403, "Bearer token does not authorize this project")
+        if config.require_auth:
+            presented = _extract_bearer(authorization)
+            is_admin, authenticated_project = verifier.authenticate_scope(presented)
+            if not is_admin and authenticated_project is None:
+                raise HTTPException(
+                    401, "Bearer token required", headers={"WWW-Authenticate": "Bearer"}
+                )
+            if not is_admin and authenticated_project != project_id:
+                raise HTTPException(403, "Bearer token does not authorize this project")
         project = config.projects.get(project_id)
         if project is None:
             raise HTTPException(404, f"Unknown project {project_id!r}")
@@ -447,7 +451,7 @@ def service_app(
     @app.get("/", response_class=HTMLResponse)
     def home() -> HTMLResponse:
         return HTMLResponse(
-            campaign_ui.service_html(),
+            campaign_ui.service_html(open_access=not config.require_auth),
             headers={
                 "Content-Security-Policy": campaign_ui.service_shell_csp(),
                 "Cache-Control": "no-store",

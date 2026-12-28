@@ -106,6 +106,19 @@ Bind the service to loopback (`127.0.0.1:8765`) under a dedicated service accoun
 
 `ResearchClient.connect()` and `research service` enforce HTTPS for all non-loopback controller URLs.
 
+### Open access on a trusted private network
+
+Set `require_auth: false` in the service config to turn off bearer authentication.
+Every route then acts with admin scope: anyone who can reach the port can list and
+read all projects and also create, start, pause, resume and cancel campaigns and
+submit candidates, which run approved commands and may spend model or compute budget.
+The web workbench skips sign-in and loads every project; API clients may omit the
+`Authorization` header (a presented one is ignored). Token files stay configured, so
+setting `require_auth: true` again restores per-project and admin scopes unchanged.
+
+Only use this behind an access-controlled network such as a Tailscale tailnet with
+Serve, never with Tailscale Funnel or another public listener. The default is `true`.
+
 
 ### Reviewing saved campaign evidence
 

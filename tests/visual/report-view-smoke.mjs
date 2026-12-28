@@ -1,6 +1,6 @@
 // Real-browser qualification of the synthetic report only. Node 22+, no npm packages.
 import assert from 'node:assert/strict';
-import {serviceReviewSmoke} from './service-review-smoke.mjs';
+import {serviceOpenAccessSmoke, serviceReviewSmoke} from './service-review-smoke.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -916,6 +916,8 @@ async function main() {
     assert.deepEqual(cdp.errors, [], 'No browser exceptions');
     await serviceReviewSmoke(cdp,
       await readFile(new URL('synthetic-service-shell.html', demo), 'utf8'), report, waitUntil);
+    await serviceOpenAccessSmoke(cdp,
+      await readFile(new URL('synthetic-service-open-shell.html', demo), 'utf8'), report, waitUntil);
     console.log(`PASS: synthetic report, desktop/mobile layout, dual campaign views, generation decay, selection, no exceptions; PNGs: ${fileURLToPath(output)}`);
   } finally {
     cdp?.socket.close();

@@ -230,6 +230,8 @@ class ServiceConfig(BaseModel):
     shutdown_grace_seconds: FiniteFloat = Field(default=5.0, gt=0, le=300.0)
     lease_seconds: FiniteFloat = Field(default=30.0, gt=1.0, le=3600.0)
     admin_token_file: Path | None = None
+    # Opt-out for trusted private networks only: every route acts with admin scope.
+    require_auth: StrictBool = True
     runners: dict[str, RunnerProfile]
     projects: dict[str, ProjectProfile]
 

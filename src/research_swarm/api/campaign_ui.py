@@ -721,6 +721,11 @@ const loginStatus = document.querySelector('#login-status');
 let projectId = '';
 let activeCampaignId = '';
 let token = '';
+// Open-access deployments sign in implicitly with admin scope and send no credential.
+const openAccess = document.querySelector('meta[name=swarm-access][content=open]') !== null;
+function authHeaders() {
+  return openAccess ? {} : {Authorization: 'Bearer ' + token};
+}
 let adminMode = false;
 let projectsList = [];
 let campaignOrder = [];
@@ -833,9 +838,11 @@ function syncWorkspaceTrigger() {
     }
   }
   if (sessionScope) {
-    sessionScope.textContent = adminMode
-      ? 'Admin token · ' + projectsList.length + ' projects'
-      : (projectId ? 'Project token · ' + projectId : '');
+    sessionScope.textContent = openAccess
+      ? 'Open access · no sign-in · ' + projectsList.length + ' projects'
+      : adminMode
+        ? 'Admin token · ' + projectsList.length + ' projects'
+        : (projectId ? 'Project token · ' + projectId : '');
   }
 }
 function relativeAge(ts) {
@@ -1127,7 +1134,7 @@ function startPolling() {
 }
 async function read(path, asText = false) {
   const response = await fetch(new URL(path, base), {
-    headers: {Authorization: 'Bearer ' + token}, cache: 'no-store',
+    headers: authHeaders(), cache: 'no-store',
   });
   if (!response.ok) {
     let detail = 'Request failed (' + response.status + ')';
@@ -1141,7 +1148,7 @@ async function read(path, asText = false) {
   return asText ? response.text() : response.json();
 }
 async function postJson(path, body = null) {
-  const headers = {Authorization: 'Bearer ' + token};
+  const headers = authHeaders();
   const init = {method: 'POST', headers, cache: 'no-store'};
   if (body !== null) {
     headers['Content-Type'] = 'application/json';
@@ -1429,7 +1436,7 @@ async function loadProject(nextProject, fromLogin = false) {
     mobileDock.hidden = false;
     autoWrap.hidden = true;
     submitOpen.hidden = true;
-    disconnectBtn.hidden = false;
+    disconnectBtn.hidden = openAccess;
     syncWorkspaceTrigger();
     renderWorkspaceLists();
     status.textContent = 'No campaigns in project ' + nextProject + '.';
@@ -1441,7 +1448,7 @@ async function loadProject(nextProject, fromLogin = false) {
   mobileDock.hidden = false;
   autoWrap.hidden = false;
   submitOpen.hidden = false;
-  disconnectBtn.hidden = false;
+  disconnectBtn.hidden = openAccess;
   syncWorkspaceTrigger();
   renderWorkspaceLists();
   await showCampaign();
@@ -1610,6 +1617,30 @@ disconnectBtn.addEventListener('click', () => {
   status.textContent = 'Disconnected';
   projectInput.focus();
 });
+// Open access: skip the form and load every project as the admin view would.
+async function connectOpen() {
+  const current = ++generation;
+  token = 'open-access';
+  adminMode = true;
+  loginWrap.hidden = true;
+  status.textContent = 'Loading projects…';
+  try {
+    const payload = await read('v1/projects');
+    if (current !== generation) return;
+    projectsList = payload.projects || [];
+    if (!projectsList.length) {
+      loginWrap.hidden = false;
+      loginStatus.textContent = 'No projects configured on this service.';
+      return;
+    }
+    await loadProject(projectsList[0].project_id, false);
+  } catch (error) {
+    if (current !== generation) return;
+    loginWrap.hidden = false;
+    loginStatus.textContent = error.message;
+  }
+}
+if (openAccess) connectOpen();
 """
     + service_review.SCRIPT
 )
@@ -1642,7 +1673,7 @@ def service_shell_csp() -> str:
     )
 
 
-def service_html() -> str:
+def service_html(*, open_access: bool = False) -> str:
     """Render the live Overprint Workbench shell for multi-project shared service mode."""
     csp = service_shell_csp()
     shell_css = (
@@ -1680,7 +1711,9 @@ def service_html() -> str:
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         f'<meta http-equiv=Content-Security-Policy content="{csp}">'
-        f"<title>Swarm · workbench</title><style>{shell_css}</style></head>{overprint.BODY}"
+        # The server, not the page, decides access; this only skips the sign-in form.
+        + ("<meta name=swarm-access content=open>" if open_access else "")
+        + f"<title>Swarm · workbench</title><style>{shell_css}</style></head>{overprint.BODY}"
         "<div class=wb-login-wrap id=login-wrap>"
         "<div class='op-panel wb-login-card'>"
         "<div class=op-meta>Autoresearch Swarm · Overprint</div>"

@@ -215,6 +215,9 @@ def main() -> None:
     )
     html.with_name("synthetic-server-shell.html").write_text(campaign_shell(), encoding="utf-8")
     html.with_name("synthetic-service-shell.html").write_text(service_html(), encoding="utf-8")
+    html.with_name("synthetic-service-open-shell.html").write_text(
+        service_html(open_access=True), encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

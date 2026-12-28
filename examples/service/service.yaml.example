@@ -9,6 +9,9 @@ max_active_campaigns: 4
 poll_interval_seconds: 0.25
 shutdown_grace_seconds: 10.0
 lease_seconds: 30.0
+# Bearer authentication is on by default. Set false only on a trusted private network
+# (e.g. tailnet-only Tailscale Serve): every route then acts with admin scope.
+require_auth: true
 
 runners:
   cpu-python:
