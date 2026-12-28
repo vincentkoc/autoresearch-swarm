@@ -289,8 +289,10 @@ async function testChart(cdp, width) {
       }),
       nonScaling: [...svg.querySelectorAll('path, line')]
         .every(stroke => stroke.getAttribute('vector-effect') === 'non-scaling-stroke'),
-      key: [...document.querySelectorAll('[data-panel=overview] .chart-key span')]
-        .map(item => item.textContent),
+      // Visible key labels; provider marks are labelled images, not text.
+      key: [...document.querySelectorAll('[data-panel=overview] .chart-key > span')]
+        .map(item => [...item.childNodes].filter(node => node.nodeType === 3)
+          .map(node => node.textContent).join('')),
       selection: plot.querySelectorAll('[data-series=recorded-selection]').length,
     };
   })()`);
@@ -320,7 +322,8 @@ async function testChart(cdp, width) {
   assert.deepEqual(chart.labels.map(label => label.split(' ')[0]), ['best', 'baseline']);
   assert.ok(chart.inside, 'Axis and series labels stay inside the viewport');
   assert.ok(chart.nonScaling, 'Strokes keep their width when the plot stretches');
-  assert.deepEqual(chart.key, ['Best observed', 'Baseline'], 'Key in the chart head');
+  assert.deepEqual(chart.key, ['Best observed', 'Baseline',
+    'llm-code-diff@openrouter:anthropic/claude-sonnet'], 'Key in the chart head');
   assert.equal(chart.selection, 0, 'No selection trace without recorded selections');
 }
 
