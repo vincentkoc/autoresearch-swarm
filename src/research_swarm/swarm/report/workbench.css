@@ -1617,6 +1617,8 @@ body.wb-embedded > .wb-dock { display: none !important; }
   .wb-header .wb-nav-tabs { display: none; }
   /* Phones keep the header for navigation; the connection state stays, freshness folds. */
   .wb-header .wb-live-pill { display: none; }
+  /* The short connection state never truncates; the workspace trigger yields instead. */
+  .wb-header .wb-conn { flex: none; }
   .wb-brand { flex: 1 1 auto; }
   .wb-brand :is(h1, strong) { max-width: none; }
   .wb-header-actions { flex: none; }

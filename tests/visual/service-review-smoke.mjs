@@ -595,17 +595,20 @@ export async function serviceLiveSmoke(cdp, shell, report, earlier, waitUntil) {
     await shot('service-offline-desktop.png');
     await cdp.send('Emulation.setDeviceMetricsOverride',
       {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
+
+    await waitUntil(async () => /^Offline · \d+s$/.test((await conn()).text),
+      'Phones show the short countdown', 3_000);
     const header = await cdp.evaluate(`(() => {
       const bar = document.querySelector('#shell-bar');
       const state = document.querySelector('#conn-state').getBoundingClientRect();
       const settings = document.querySelector('#settings-open').getBoundingClientRect();
+      const conn = document.querySelector('#conn-state');
       return {fits: bar.scrollWidth <= bar.clientWidth + 1, shown: state.width > 0,
-        clear: state.right <= settings.left + 1, settings: settings.right <= innerWidth};
+        clear: state.right <= settings.left + 1, settings: settings.right <= innerWidth,
+        whole: conn.scrollWidth <= conn.clientWidth + 1};
     })()`);
-    assert.deepEqual(header, {fits: true, shown: true, clear: true, settings: true},
-      'Offline state fits the phone header');
-    await waitUntil(async () => /^Offline · \d+s$/.test((await conn()).text),
-      'Phones show the short countdown', 3_000);
+    assert.deepEqual(header, {fits: true, shown: true, clear: true, settings: true, whole: true},
+      'Offline state fits the phone header untruncated');
     await shot('service-offline-mobile.png');
 
     await cdp.send('Emulation.setDeviceMetricsOverride',
