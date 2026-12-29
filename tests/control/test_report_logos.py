@@ -234,7 +234,10 @@ def test_inline_svg_logos_across_all_overprint_views_and_csp_safety() -> None:
         "<span class=wb-mark-slot><span class=wb-llm-marks data-llm='openai'"
         in by_cid["candidate-2"]
     )
-    assert "<span class=wb-mark-slot></span><span title='candidate-4'>" in by_cid["candidate-4"]
+    assert (
+        "<span class=wb-mark-slot></span><span class=wb-rank-name title='candidate-4'>"
+        in by_cid["candidate-4"]
+    )
     css = overprint.WORKBENCH_STYLE
     slot = css.split(".wb-mark-slot {", 1)[1].split("}", 1)[0]
     assert "width: 40px;" in slot and "flex: none;" in slot

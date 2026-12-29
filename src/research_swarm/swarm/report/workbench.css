@@ -649,6 +649,28 @@ body.wb-embedded > .wb-dock { display: none !important; }
   background: none;
   box-shadow: inset 0 0 0 1.5px var(--op-danger);
 }
+.wb-rank-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.op-ranks .wb-rank-row > .wb-tests { max-width: 40%; overflow: hidden; }
+.wb-tests-meter {
+  position: relative;
+  display: block;
+  width: 64px;
+  height: 8px;
+  flex: none;
+  box-shadow: inset 0 0 0 1.5px var(--op-danger);
+}
+.wb-tests-meter i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: auto;
+  height: auto;
+  background: var(--op-ink);
+}
 .wb-tests-count {
   margin-left: 6px;
   font: 12px/1.4 var(--op-mono);

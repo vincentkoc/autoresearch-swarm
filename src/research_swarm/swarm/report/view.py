@@ -2354,6 +2354,9 @@ class _Cand:
         return sum(1 for _, passed in self.cases if passed), len(self.cases)
 
 
+_TEST_SQUARES_MAX = 12
+
+
 def _tests_strip(cand: _Cand) -> str:
     """Filled squares for passed cases, hollow for failed, in the evaluator's order."""
     counts = cand.tests
@@ -2369,11 +2372,18 @@ def _tests_strip(cand: _Cand) -> str:
     label = f"{passed}/{total} tests passed" + (
         "; failing: " + ", ".join(failing[:8]) if failing else ""
     )
-    squares = "".join(f"<i data-pass={'true' if ok else 'false'}></i>" for _, ok in cand.cases[:24])
-    more = f"<span class=wb-tests-count>+{total - 24}</span>" if total > 24 else ""
+    if total > _TEST_SQUARES_MAX:
+        # Many cases: a fixed-width pass meter so the strip never crowds the candidate name.
+        share = 100.0 * passed / total if total else 0.0
+        return (
+            f"<span class='wb-tests is-compact' role=img aria-label='{_e(label)}' "
+            f"title='{_e(label)}'><b class=wb-tests-meter><i style='width:{share:.1f}%'></i></b>"
+            f"<span class=wb-tests-count>{passed}/{total}</span></span>"
+        )
+    squares = "".join(f"<i data-pass={'true' if ok else 'false'}></i>" for _, ok in cand.cases)
     return (
         f"<span class=wb-tests role=img aria-label='{_e(label)}' title='{_e(label)}'>"
-        f"{squares}{more}<span class=wb-tests-count>{passed}/{total}</span></span>"
+        f"{squares}<span class=wb-tests-count>{passed}/{total}</span></span>"
     )
 
 
@@ -3833,7 +3843,9 @@ def render_report_html(
                 f"<span class=wb-rank-num>{rank}</span>"
                 f"<span class=wb-rank-id>{_ink_square(cand.ink, cand.operator)}"
                 f"{render_llm_mark_slot_html(cand.operator, reserve=run_llm)}"
-                f"<span title='{_e(cid)}'>{_e(cand.short)}</span>{badge}</span>"
+                f"<span class=wb-rank-name title='{_e(cid)}'>"
+                f"{_e(cand.short)}</span>"
+                f"{badge}</span>"
                 f"{_tests_strip(cand) or '<span></span>'}"
                 f"<strong><span class='leader-score number'>{format_number(val)}</span></strong>"
                 f"<div class=op-track><b style='margin-left:{min(at, zero_at):.2f}%;"
