@@ -1371,3 +1371,24 @@ def test_operator_labels_collapse_to_one_ink_and_key_entry_per_model() -> None:
     assert key.count("<span title=") == 2
     assert f"<span title='{crossover}, {diff}'>" in key
     assert key.count(">openai:gpt-5.5</span>") == 1 and ">seed</span>" in key
+
+
+def test_many_test_cases_use_a_compact_meter_that_never_crowds_the_name() -> None:
+    from research_swarm.swarm.report.view import _TEST_SQUARES_MAX, _Cand, _tests_strip
+
+    few = _Cand(cid="few", short="few", cases=[("a", True), ("b", False), ("c", True)])
+    strip = _tests_strip(few)
+    assert re.findall(r"<i data-pass=(true|false)></i>", strip) == ["true", "false", "true"]
+    assert "is-compact" not in strip
+
+    many_cases = [(f"case_{i}", i % 4 == 0) for i in range(32)]
+    many = _Cand(cid="many", short="cordial-acacia-caravan", cases=many_cases)
+    strip = _tests_strip(many)
+    assert _TEST_SQUARES_MAX < 32
+    assert "wb-tests is-compact" in strip and "data-pass" not in strip
+    assert "<i style='width:25.0%'></i>" in strip and ">8/32</span>" in strip
+    assert "8/32 tests passed; failing: case_1" in strip
+    css = overprint.WORKBENCH_STYLE
+    name_rule = css.split(".wb-rank-name {", 1)[1].split("}", 1)[0]
+    assert "text-overflow: ellipsis;" in name_rule and "white-space: nowrap;" in name_rule
+    assert "width: 64px;" in css.split(".wb-tests-meter {", 1)[1].split("}", 1)[0]
