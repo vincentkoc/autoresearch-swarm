@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-29
+
 - Replace the Trials & diffs browser, compare section and captured table with one
   data table: rank, candidate, model, status, score, change against parent and
   baseline, key metrics, elapsed time and generation. It fills the window with a
