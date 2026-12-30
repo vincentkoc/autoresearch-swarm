@@ -1445,8 +1445,8 @@ function renderWorkspaceLists() {
       sub.append(stSpan);
 
       const trials = trialCountOf(cid, meta);
-      const maxTrials = meta.request && typeof meta.request.max_trials === 'number'
-        ? meta.request.max_trials : null;
+      const budget = meta.budget || meta.request;
+      const maxTrials = budget && budget.max_trials;
       if (typeof trials === 'number') {
         const tSpan = document.createElement('span');
         tSpan.textContent = trials + (trials === 1 ? ' trial' : ' trials');

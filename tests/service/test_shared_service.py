@@ -1130,3 +1130,106 @@ def test_admin_token_must_be_distinct_and_optional(tmp_path: Path) -> None:
     )
     loaded = load_service_config(cfg_yaml)
     assert loaded.admin_token_file == admin_file.resolve()
+
+
+def test_extend_reopen_after_restart_without_replaying_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", SRC_ROOT)
+    config, rev, *_ = _build_two_project_config(tmp_path)
+    token = "tok-alpha-synthetic-12345"
+    payload = {
+        "campaign_id": "climb",
+        "revision": rev,
+        "search_space": {"x": [1, 2, 3]},
+        "max_trials": 1,
+        "max_hours": 1.0,
+        "max_workers": 1,
+        "start": True,
+    }
+    with _serve(config) as (url, _), ResearchClient.connect(url, token) as client:
+        client.create_campaign("alpha", payload, idempotency_key="climb-1")
+        first = _wait_for_state(client, "alpha", "climb", {"completed"})
+        assert first["reason"] == "trial_limit"
+        store = SQLiteStore(config.state_dir / "campaigns" / "alpha" / "climb" / "swarm.sqlite")
+        results = store.results("climb")
+        deadline = store.deadline("climb")
+        assert deadline is not None and len(results) == 1
+        endpoint = f"{url}/v1/projects/alpha/campaigns/climb/extend"
+        assert httpx.post(endpoint, json={"max_trials": 3}).status_code == 401
+        with httpx.Client(headers={"Authorization": f"Bearer {token}"}) as http:
+            for invalid, status in [
+                ({}, 400),
+                ({"max_trials": None}, 400),
+                ({"max_hours": 2}, 409),
+                ({"max_trials": 11}, 400),
+                ({"unlimited_trials": True}, 400),
+                ({"max_trials": 2, "unlimited_hours": True}, 400),
+                ({"max_trials": 2, "unlimited_trials": True}, 400),
+                ({"max_trials": 2, "max_cost": 5}, 422),
+            ]:
+                assert http.post(endpoint, json=invalid).status_code == status
+            change = {"max_trials": 3, "max_hours": 2.0}
+            staged = http.post(endpoint, json=change).raise_for_status().json()
+            assert staged["runtime_state"] == "paused"
+            assert staged["budget"] == change
+            assert staged["generation"] == first["generation"] + 1
+            assert http.post(endpoint, json=change).json() == staged
+            assert http.post(endpoint, json={"max_trials": 2}).status_code == 409
+        replay = client.create_campaign("alpha", payload, idempotency_key="climb-1")
+        assert replay["idempotent_replay"] and replay["budget"] == change
+        assert replay["request"]["max_trials"] == 1
+
+    with _serve(config) as (url, _), ResearchClient.connect(url, token) as client:
+        assert client.campaign_status("alpha", "climb")["desired_state"] == "paused"
+        assert store.results("climb") == results
+        client.resume_campaign("alpha", "climb")
+        final = _wait_for_state(client, "alpha", "climb", {"completed", "failed"})
+        assert final["reason"] == "trial_limit", final
+        assert final["summary"]["trials"] == 3
+        assert store.deadline("climb") == pytest.approx(deadline + 3600, abs=0.001, rel=0)
+        assert len(store.results("climb")) == 3
+        assert store.results("climb")[:1] == results
+
+
+def test_reopen_elapsed_deadline_as_uncapped_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", SRC_ROOT)
+    config, rev, *_ = _build_two_project_config(tmp_path)
+    config.projects["alpha"] = config.projects["alpha"].model_copy(
+        update={"max_trials_limit": None, "max_hours_limit": None}
+    )
+    token = "tok-alpha-synthetic-12345"
+    with _serve(config) as (url, _), ResearchClient.connect(url, token) as client:
+        client.create_campaign(
+            "alpha",
+            {
+                "campaign_id": "clock",
+                "revision": rev,
+                "max_hours": 0.000001,
+                "max_trials": 1,
+                "max_workers": 1,
+                "search_space": {"x": [1, 2]},
+            },
+        )
+        client.start_campaign("alpha", "clock")
+        expired = _wait_for_state(client, "alpha", "clock", {"completed", "failed"})
+        assert expired["reason"] == "time_limit"
+        assert expired["summary"]["trials"] == 0
+        extended = client.extend_campaign(
+            "alpha",
+            "clock",
+            {
+                "unlimited_trials": True,
+                "unlimited_hours": True,
+            },
+        )
+        assert extended["budget"] == {"max_trials": None, "max_hours": None}
+        client.resume_campaign("alpha", "clock")
+        done = _wait_for_state(client, "alpha", "clock", {"completed", "failed"})
+        assert done["reason"] == "exhausted", done
+        assert done["summary"]["trials"] == 2
+        with pytest.raises(httpx.HTTPStatusError) as conflict:
+            client.extend_campaign("alpha", "clock", {"unlimited_hours": True})
+        assert conflict.value.response.status_code == 409

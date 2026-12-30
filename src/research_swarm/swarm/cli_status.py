@@ -71,14 +71,14 @@ def format_trial_progress(
     result: Result,
     incumbent: Ranked | None,
     completed: int,
-    max_trials: int,
+    max_trials: int | None,
     *,
     metric: str | None = None,
 ) -> str:
     """Format one crisp stderr progress line for a completed attempt."""
     candidate = result.attempt.trial.candidate
     status_label = "fail" if result.status == "failed" else result.status
-    parts: list[str] = [f"[{completed}/{max_trials}] {status_label:<4}"]
+    parts: list[str] = [f"[{completed}/{max_trials or 'uncapped'}] {status_label:<4}"]
 
     if result.status == "ok":
         score = _result_score(result, incumbent, metric=metric)
@@ -112,13 +112,15 @@ def make_progress_printer(
     quiet: bool = False,
     metric: str | None = None,
     stream: TextIO | None = None,
-) -> Callable[[Result, Ranked | None, int, int], None] | None:
+) -> Callable[[Result, Ranked | None, int, int | None], None] | None:
     """Return a stderr progress callback, or None when quiet mode is enabled."""
     if quiet:
         return None
     target = stream if stream is not None else sys.stderr
 
-    def _emit(result: Result, incumbent: Ranked | None, completed: int, max_trials: int) -> None:
+    def _emit(
+        result: Result, incumbent: Ranked | None, completed: int, max_trials: int | None
+    ) -> None:
         line = (
             format_trial_progress(
                 result,
@@ -426,7 +428,7 @@ def render_status(data: dict[str, Any]) -> str:
         f"Campaign: {data['campaign_id']}",
         f"Metric:   {data['metric']} ({data['direction']})",
         (
-            f"Progress: {counts['trials']}/{data['max_trials']} trials "
+            f"Progress: {counts['trials']}/{data['max_trials'] or 'uncapped'} trials "
             f"(ok={counts['ok']}, failed={counts['failed']}, lost={counts['lost']}, "
             f"queued={counts['queued']}, running={counts['running']})"
         ),
@@ -724,7 +726,7 @@ def _client_watch_state(
         "campaign_id": resolved_id,
         "metric": metric_name,
         "direction": direction,
-        "max_trials": int(meter["max_trials"]),
+        "max_trials": int(meter["max_trials"]) if meter["max_trials"] is not None else None,
         "counts": {
             "trials": len(trials_list),
             "ok": status_counts["ok"],

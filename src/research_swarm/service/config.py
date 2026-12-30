@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import yaml
 from pydantic import (
@@ -31,6 +31,8 @@ Execution = Literal["local", "remote"]
 # Reserved CampaignSpec option written by the service for remote runner profiles.
 REMOTE_EXECUTION_OPTION = "remote_execution"
 MAX_WORKER_LABELS = 16
+DEFAULT_MAX_HOURS = 24.0
+_Cap = TypeVar("_Cap", int, float)
 
 _FORBIDDEN_ENV_KEYS = frozenset(
     {
@@ -95,6 +97,28 @@ def _read_token_file(path: Path) -> str:
     return token
 
 
+def resolve_campaign_cap(
+    dimension: Literal["trials", "hours"],
+    requested: _Cap | None,
+    *,
+    unlimited: bool,
+    default: _Cap,
+    limit: _Cap | None,
+) -> _Cap | None:
+    """Only an explicit client opt-in and a null project ceiling can remove a cap."""
+    if unlimited:
+        if requested is not None:
+            raise ValueError(f"unlimited_{dimension} conflicts with max_{dimension}")
+        if limit is not None:
+            raise ValueError(f"unlimited_{dimension} exceeds project limit {limit}")
+        return None
+    if requested is None:
+        return default if limit is None else min(default, limit)
+    if limit is not None and requested > limit:
+        raise ValueError(f"max_{dimension} {requested} exceeds project limit {limit}")
+    return requested
+
+
 class RunnerProfile(BaseModel):
     """Server-registered execution profile. Clients select a runner ID, never argv."""
 
@@ -120,7 +144,7 @@ class RunnerProfile(BaseModel):
     proposal_timeout_seconds: FiniteFloat = Field(default=10.0, gt=0)
     poll_interval_seconds: FiniteFloat = Field(default=0.25, gt=0)
     max_attempts: StrictInt = Field(default=2, ge=1, le=20)
-    max_hours: FiniteFloat | None = Field(default=24.0, gt=0)
+    max_hours: FiniteFloat | None = Field(default=DEFAULT_MAX_HOURS, gt=0)
     max_cost: FiniteFloat | None = Field(default=None, ge=0)
     price_per_hour: FiniteFloat | None = Field(default=None, ge=0)
     price_per_million_input_tokens: FiniteFloat | None = Field(default=None, ge=0)
@@ -281,9 +305,9 @@ class ProjectProfile(BaseModel):
     allowed_runners: tuple[str, ...]
     default_runner: str | None = None
     max_active_campaigns: StrictInt = Field(default=2, ge=1, le=64)
-    max_trials_limit: StrictInt = Field(default=100, ge=1, le=100_000)
+    max_trials_limit: StrictInt | None = Field(default=100, ge=1, le=100_000)
     max_workers_limit: StrictInt = Field(default=4, ge=1, le=256)
-    max_hours_limit: FiniteFloat = Field(default=24.0, gt=0)
+    max_hours_limit: FiniteFloat | None = Field(default=DEFAULT_MAX_HOURS, gt=0)
     max_cost_limit: FiniteFloat | None = Field(default=None, ge=0)
     max_attempts_limit: StrictInt = Field(default=4, ge=1, le=20)
     max_trial_timeout_seconds: FiniteFloat = Field(default=3600.0, gt=0)

@@ -73,7 +73,8 @@ async def run_spec_async(
     database: str | Path,
     *,
     retry_exhausted: bool = False,
-    on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+    allow_budget_extension: bool = False,
+    on_result: Callable[[Result, Ranked | None, int, int | None], None] | None = None,
     store_options: StoreOptions | None = None,
 ) -> tuple[dict[str, Any], int]:
     if spec.proposer == "queue" and not spec.wait_for_candidates:
@@ -113,7 +114,9 @@ async def run_spec_async(
     )
 
     try:
-        summary = await loop.run(retry_exhausted=retry_exhausted)
+        summary = await loop.run(
+            retry_exhausted=retry_exhausted, allow_budget_extension=allow_budget_extension
+        )
     finally:
         close = getattr(backend, "close", None)
         if callable(close):
@@ -136,7 +139,8 @@ def run_spec(
     database: str | Path,
     *,
     retry_exhausted: bool = False,
-    on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+    allow_budget_extension: bool = False,
+    on_result: Callable[[Result, Ranked | None, int, int | None], None] | None = None,
     store_options: StoreOptions | None = None,
 ) -> tuple[dict[str, Any], int]:
     return asyncio.run(
@@ -144,6 +148,7 @@ def run_spec(
             spec,
             database,
             retry_exhausted=retry_exhausted,
+            allow_budget_extension=allow_budget_extension,
             on_result=on_result,
             store_options=store_options,
         )
@@ -155,13 +160,15 @@ def run_campaign(
     database: str | Path,
     *,
     retry_exhausted: bool = False,
-    on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+    allow_budget_extension: bool = False,
+    on_result: Callable[[Result, Ranked | None, int, int | None], None] | None = None,
     store_options: StoreOptions | None = None,
 ) -> tuple[dict[str, Any], int]:
     return run_spec(
         load_spec(path),
         database,
         retry_exhausted=retry_exhausted,
+        allow_budget_extension=allow_budget_extension,
         on_result=on_result,
         store_options=store_options,
     )

@@ -3682,10 +3682,15 @@ def render_report_html(
             metric.direction,
         )
         meter = snapshot.get("meter")
-        max_trials = (
-            int(meter["max_trials"]) if meter and meter.get("max_trials") else max(1, run.total)
-        )
-        progress_pct = min(100, round(100.0 * run.included / max(1, max_trials)))
+        max_trials = meter.get("max_trials", max(1, run.total)) if meter else max(1, run.total)
+        progress_meter = ""
+        if max_trials is not None:
+            max_trials = int(max_trials)
+            progress_pct = min(100, round(100.0 * run.included / max(1, max_trials)))
+            progress_meter = (
+                f"<span class=wb-meter role=img aria-label='{progress_pct}% of the trial budget'>"
+                f"<i style='width:{progress_pct}%'></i></span>"
+            )
         run_span_hours = max((point.hours for point in run.points), default=0.0)
         kpi_data = snapshot.get("kpis") or {}
         ttft = (kpi_data.get("time_to_first_trial") or {}).get("value")
@@ -3746,9 +3751,8 @@ def render_report_html(
             f"{_e((winner.score_text if winner else '') or '—')}</strong>"
             f"<span class=wb-stat-sub>{best_delta}</span></div>"
             "<div class=wb-stat><span class=wb-stat-label>Trials</span>"
-            f"<strong class=wb-stat-value>{run.included}/{max_trials}</strong>"
-            f"<span class=wb-meter role=img aria-label='{progress_pct}% of the trial budget'>"
-            f"<i style='width:{progress_pct}%'></i></span>"
+            f"<strong class=wb-stat-value>{run.included}/{max_trials or 'uncapped'}</strong>"
+            f"{progress_meter}"
             f"<span class=wb-stat-sub>{len(ordered)} of {len(graph.rows)} candidates scored"
             "</span></div>"
             "<div class=wb-stat><span class=wb-stat-label>Elapsed</span>"
@@ -4044,7 +4048,7 @@ def render_report_html(
         accounting = (
             f"<p class=wb-panel-sub>{cost_label}: {_e(meter['measured_cost'])}. {coverage}"
             f"Additional active estimate: {_e(meter['pending_estimate'])}. "
-            f"Trials: {_e(meter['trials'])}/{_e(meter['max_trials'])}.</p>"
+            f"Trials: {_e(meter['trials'])}/{_e(meter['max_trials'] or 'uncapped')}.</p>"
             if meter
             else "<h3 class=wb-section-kicker>Budget ledger</h3>"
             "<table class=op-table><thead><tr><th>Unit</th>"

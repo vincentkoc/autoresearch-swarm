@@ -203,6 +203,15 @@ class ResearchClient:
             self._http(), self._project_campaign_path(project_id, campaign_id, "pause")
         )
 
+    def extend_campaign(
+        self, project_id: str, campaign_id: str, request: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return self._post(
+            self._http(),
+            self._project_campaign_path(project_id, campaign_id, "extend"),
+            json_body=request,
+        )
+
     def resume_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
         return self._post(
             self._http(), self._project_campaign_path(project_id, campaign_id, "resume")
@@ -414,6 +423,13 @@ class AsyncResearchClient:
 
     async def pause_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.client.pause_campaign, project_id, campaign_id)
+
+    async def extend_campaign(
+        self, project_id: str, campaign_id: str, request: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.client.extend_campaign, project_id, campaign_id, request
+        )
 
     async def resume_campaign(self, project_id: str, campaign_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.client.resume_campaign, project_id, campaign_id)

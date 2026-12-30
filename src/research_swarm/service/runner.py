@@ -35,6 +35,9 @@ async def _execute_campaign(
             spec,
             database,
             retry_exhausted=retry_exhausted,
+            # Only the supervisor supplies this spec. Reconcile a staged increase
+            # here so a crash after the registry commit cannot strand a queue.
+            allow_budget_extension=True,
             store_options=store_options,
         )
     )

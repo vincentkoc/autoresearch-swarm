@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import re
 import sqlite3
 import sys
@@ -48,6 +49,17 @@ def _emit_text(value: str, *, stream: TextIO | None = None) -> None:
     target.flush()
 
 
+def _service_budget_arguments(command: argparse.ArgumentParser) -> None:
+    trials = command.add_mutually_exclusive_group()
+    trials.add_argument("--max-trials", type=int, help="Total trial ceiling, not extra trials")
+    trials.add_argument("--unlimited-trials", action="store_true", help="Remove the trial ceiling")
+    hours = command.add_mutually_exclusive_group()
+    hours.add_argument(
+        "--max-hours", type=float, help="Total hours since original start, including pauses"
+    )
+    hours.add_argument("--unlimited-hours", action="store_true", help="Remove the time ceiling")
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="research", description=__doc__)
     root.add_argument("--state-dir", type=Path)
@@ -80,6 +92,9 @@ def parser() -> argparse.ArgumentParser:
     new_cmd.add_argument("--force", action="store_true", help="Overwrite an existing output file")
     run_cmd = commands.add_parser("run", help="Run or resume a YAML campaign")
     run_cmd.add_argument("spec", type=Path, help="Campaign YAML file")
+    run_cmd.add_argument(
+        "--extend", action="store_true", help="Raise saved trial/time ceilings on resume"
+    )
     run_cmd.add_argument(
         "--retry-exhausted", action="store_true", help="Ask the proposer again after exhaustion"
     )
@@ -199,6 +214,9 @@ def parser() -> argparse.ArgumentParser:
     swarm_run = swarm_commands.add_parser("run", help="Run or resume a YAML campaign")
     swarm_run.add_argument("spec", type=Path, help="Campaign YAML file")
     swarm_run.add_argument(
+        "--extend", action="store_true", help="Raise saved trial/time ceilings on resume"
+    )
+    swarm_run.add_argument(
         "--retry-exhausted", action="store_true", help="Ask the proposer again after exhaustion"
     )
     swarm_run.add_argument(
@@ -278,6 +296,13 @@ def parser() -> argparse.ArgumentParser:
     )
     svc_create.add_argument("--start", action="store_true", help="Start campaign immediately")
     svc_create.add_argument("--idempotency-key", help="Optional idempotency key")
+    _service_budget_arguments(svc_create)
+    svc_extend = service_actions.add_parser(
+        "extend", help="Raise campaign budget ceilings and leave paused until resume"
+    )
+    svc_extend.add_argument("project_id")
+    svc_extend.add_argument("campaign_id")
+    _service_budget_arguments(svc_extend)
     svc_list = service_actions.add_parser("list", help="List campaigns in one project")
     svc_list.add_argument("project_id")
     svc_list.add_argument("--cursor")
@@ -506,6 +531,23 @@ def _cmd_serve_or_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _service_budget(args: argparse.Namespace) -> dict[str, int | float | bool]:
+    budget: dict[str, int | float | bool] = {}
+    if args.max_trials is not None:
+        if args.max_trials < 1:
+            raise ValueError("--max-trials must be positive")
+        budget["max_trials"] = args.max_trials
+    if args.max_hours is not None:
+        if not math.isfinite(args.max_hours) or args.max_hours <= 0:
+            raise ValueError("--max-hours must be positive and finite")
+        budget["max_hours"] = args.max_hours
+    if args.unlimited_trials:
+        budget["unlimited_trials"] = True
+    if args.unlimited_hours:
+        budget["unlimited_hours"] = True
+    return budget
+
+
 def _cmd_service(args: argparse.Namespace) -> int:
     import time
 
@@ -523,6 +565,10 @@ def _cmd_service(args: argparse.Namespace) -> int:
             if not isinstance(parsed, dict):
                 raise ValueError("Campaign request file must contain a JSON or YAML object")
             body = dict(parsed)
+            body.update(_service_budget(args))
+            for dimension in ("trials", "hours"):
+                if body.get(f"unlimited_{dimension}") and body.get(f"max_{dimension}") is not None:
+                    raise ValueError(f"Cannot combine unlimited_{dimension} with max_{dimension}")
             if args.start:
                 body["start"] = True
             result = client.create_campaign(
@@ -536,6 +582,11 @@ def _cmd_service(args: argparse.Namespace) -> int:
             result = client.start_campaign(args.project_id, args.campaign_id)
         elif action == "pause":
             result = client.pause_campaign(args.project_id, args.campaign_id)
+        elif action == "extend":
+            budget = _service_budget(args)
+            if not budget:
+                raise ValueError("Specify at least one new trial or time ceiling")
+            result = client.extend_campaign(args.project_id, args.campaign_id, budget)
         elif action == "resume":
             result = client.resume_campaign(args.project_id, args.campaign_id)
         elif action == "cancel":
@@ -667,6 +718,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             args.spec,
             database,
             retry_exhausted=args.retry_exhausted,
+            allow_budget_extension=args.extend,
             on_result=make_progress_printer(quiet=args.quiet),
         )
     except ValueError as error:
@@ -712,6 +764,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             args.spec,
             database,
             retry_exhausted=args.retry_exhausted,
+            allow_budget_extension=args.extend,
             workers=args.workers,
             trials=args.trials,
             provider=args.provider,

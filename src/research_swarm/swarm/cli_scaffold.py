@@ -91,6 +91,7 @@ def run_spec_overrides(
     database: Path,
     *,
     retry_exhausted: bool = False,
+    allow_budget_extension: bool = False,
     workers: int | None = None,
     trials: int | None = None,
     provider: str | None = None,
@@ -111,7 +112,11 @@ def run_spec_overrides(
     on_result = None if quiet else make_progress_printer()
     if not has_overrides:
         return swarm_command.run_campaign(
-            path, database, retry_exhausted=retry_exhausted, on_result=on_result
+            path,
+            database,
+            retry_exhausted=retry_exhausted,
+            allow_budget_extension=allow_budget_extension,
+            on_result=on_result,
         )
     spec = apply_spec_overrides(
         load_spec(path),
@@ -122,7 +127,11 @@ def run_spec_overrides(
         warm=warm,
     )
     return swarm_command.run_spec(
-        spec, database, retry_exhausted=retry_exhausted, on_result=on_result
+        spec,
+        database,
+        retry_exhausted=retry_exhausted,
+        allow_budget_extension=allow_budget_extension,
+        on_result=on_result,
     )
 
 
