@@ -42,6 +42,20 @@ uv run --no-sync research apply --db .research/code_opt.sqlite --dry-run
 
 Removing `--dry-run` writes the patch to your working tree. Review it first. This example is a smoke test; for a separate check on held-out cases, try the [calibrated campaign](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/run-a-campaign.md).
 
+## Run for days or continue later
+
+In a local campaign YAML, set `max_trials: null` and `max_hours: 72` to run
+for up to three days without a trial limit. Set both to `null` for no trial
+or wall-clock cutoff. Neither setting invents more candidates: a finite grid
+still ends. Use a proposer that keeps finding work or a queue that waits for
+submissions. Keep a cost cap when using paid models.
+
+Stop the local coordinator with Ctrl-C, then rerun the same command and database.
+To raise a ceiling, edit the YAML and run `research run campaign.yaml --db swarm.sqlite --extend`.
+Hours are **total wall time since creation**, including pauses, not hours added
+on each restart. For shared runs, [pause, extend and resume](docs/service-mode.md)
+without creating a new campaign.
+
 ## Run your own experiment
 
 - **Choose a workload.** Start with the [CLI recipes](https://github.com/vincentkoc/autoresearch-swarm/blob/main/docs/cli-recipes.md) or compare [benchmarks](https://github.com/vincentkoc/autoresearch-swarm/blob/main/benchmarks/README.md) for code, classification and language models.

@@ -124,7 +124,12 @@ class FiniteMutation:
         # budget has been observed. This disentangles levels whose effects a
         # sparse factorial design could only estimate jointly.
         observed = len(self._observed_trials)
-        if self.data and observed >= spec.max_trials / 2 and observed % 2 == 0:
+        if (
+            self.data
+            and spec.max_trials is not None
+            and observed >= spec.max_trials / 2
+            and observed % 2 == 0
+        ):
             incumbent = max(self.data, key=lambda p: fmean(self.data[p]))
             nearby = [
                 p for p in pool if sum(a != b for a, b in zip(p, incumbent, strict=True)) == 1

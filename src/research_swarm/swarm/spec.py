@@ -91,21 +91,17 @@ def load_spec(path: Path) -> CampaignSpec:
         or not spec.command[0]
     ):
         raise ValueError("Specify a campaign_id, metric and non-empty command")
-    if (
-        min(
-            spec.max_trials,
-            spec.max_workers,
-            spec.max_attempts,
-            spec.top_k,
-            spec.min_replicates,
-            spec.confirmation_replicates,
-            spec.fidelity,
-            spec.trial_timeout_seconds,
-            spec.proposal_timeout_seconds,
-            spec.poll_interval_seconds,
-        )
-        <= 0
-    ):
+    if (spec.max_trials is not None and spec.max_trials <= 0) or min(
+        spec.max_workers,
+        spec.max_attempts,
+        spec.top_k,
+        spec.min_replicates,
+        spec.confirmation_replicates,
+        spec.fidelity,
+        spec.trial_timeout_seconds,
+        spec.proposal_timeout_seconds,
+        spec.poll_interval_seconds,
+    ) <= 0:
         raise ValueError("Limits, fidelity and timeouts must be positive")
     if (
         min(

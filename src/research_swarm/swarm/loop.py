@@ -197,7 +197,7 @@ class SwarmLoop:
         selection: Callable[[Sequence[Result]], Ranked | Result | None] | None = None,
         panels: PanelPolicy | None = None,
         verifier: CandidateVerifier | None = None,
-        on_result: Callable[[Result, Ranked | None, int, int], None] | None = None,
+        on_result: Callable[[Result, Ranked | None, int, int | None], None] | None = None,
         options: StoreOptions | None = None,
         incremental_index: bool = True,
     ) -> None:
@@ -638,25 +638,33 @@ class SwarmLoop:
             return None
         return dict(read_usage()) if callable(read_usage) else None
 
-    async def run(self, *, retry_exhausted: bool = False) -> RunSummary:
+    async def run(
+        self, *, retry_exhausted: bool = False, allow_budget_extension: bool = False
+    ) -> RunSummary:
         self._checkpoint_proposer = None
         try:
-            return await self._run(retry_exhausted=retry_exhausted)
+            return await self._run(
+                retry_exhausted=retry_exhausted, allow_budget_extension=allow_budget_extension
+            )
         finally:
             # Includes cancellation, callback/selection failures and clean pauses.
             # A failed restore must not replace a previously valid checkpoint.
             self.flush_search_checkpoint()
 
-    async def _run(self, *, retry_exhausted: bool = False) -> RunSummary:
+    async def _run(
+        self, *, retry_exhausted: bool = False, allow_budget_extension: bool = False
+    ) -> RunSummary:
         s = self.spec
         effective_mode = self._resolve_evaluation_mode()
         defer_confirm = self.panels is not None and s.confirm_policy == "end"
         self._needs_confirm = False
         register_panels = getattr(self.store, "register_panel_campaign", None)
+        # Leave the ordinary resume call compatible with existing store plugins.
+        extension = {"allow_budget_extension": True} if allow_budget_extension else {}
         if self.panels is not None and register_panels is not None:
-            self._panel_binding = register_panels(s, self.panels)
+            self._panel_binding = register_panels(s, self.panels, **extension)
         else:
-            self.store.create_campaign(s)
+            self.store.create_campaign(s, **extension)
         exhaustion = self.store if isinstance(self.store, _ExhaustionStore) else None
         exhausted_after = (
             exhaustion.exhausted_after(s.campaign_id)
@@ -765,6 +773,9 @@ class SwarmLoop:
         declined_offers: set[str] = set()
         static_rejected_seen: set[tuple[str, str]] = set()
         static_reject_streak = 0
+        # An uncapped adaptive proposer can keep inventing new but inadmissible
+        # trials. Stop after a bounded run of offers without dispatchable work.
+        rejection_limit = s.max_trials if s.max_trials is not None else s.max_workers
         try:
             while True:
                 cursor = await self._observe(proposer, cursor, confirm=not defer_confirm)
@@ -773,10 +784,11 @@ class SwarmLoop:
                 queued, running = self.store.queue_depth(s.campaign_id)
                 slots = min(s.max_workers - len(pending), self.backend.free_slots(s))
                 work_left = self._search_work_left(seen, read_fidelities)
-                room = min(
-                    s.max_trials - len(seen), s.max_workers - queued - running, slots - queued
-                )
-                reason = "trial_limit" if len(seen) >= s.max_trials else "exhausted"
+                room = min(s.max_workers - queued - running, slots - queued)
+                if s.max_trials is not None:
+                    room = min(room, s.max_trials - len(seen))
+                trial_limit = s.max_trials is not None and len(seen) >= s.max_trials
+                reason = "trial_limit" if trial_limit else "exhausted"
                 if self._at_target():
                     reason = "target"
                 elif work_left == 0:
@@ -848,22 +860,24 @@ class SwarmLoop:
                             static_reject_streak += 1
                             if not (pending or running) and (
                                 isinstance(proposer, SeedProposer)
-                                or (new_rejected and static_reject_streak <= s.max_trials)
+                                or (new_rejected and static_reject_streak <= rejection_limit)
                             ):
                                 continue
                         elif processed:
                             static_reject_streak = 0
                         if (
                             work_left is not None
-                            and len(processed) < proposed
+                            and len(processed) < len(filtered_batch)
                             and not queued
                             and remaining_seconds() > 0
                         ):
-                            offered = {_trial(s, candidate).trial_id for candidate in batch}
+                            offered = {
+                                _trial(s, candidate).trial_id for candidate in filtered_batch
+                            }
                             new_offers = offered - seen - declined_offers
                             if not (pending or running) and (
                                 isinstance(proposer, SeedProposer)
-                                or (new_offers and len(declined_offers) < s.max_trials)
+                                or (new_offers and len(declined_offers) < rejection_limit)
                             ):
                                 declined_offers.update(new_offers)
                                 continue
@@ -907,14 +921,14 @@ class SwarmLoop:
                 if (
                     s.wait_for_candidates
                     and reason == "exhausted"
-                    and len(seen) < s.max_trials
+                    and not trial_limit
                     and remaining_seconds() > 0
                     and not self._at_target()
                     and slots > 0
                 ):
                     await asyncio.sleep(min(s.poll_interval_seconds, remaining_seconds()))
                     continue
-                if reason != "time_limit" and slots <= 0 and (queued or len(seen) < s.max_trials):
+                if reason != "time_limit" and slots <= 0 and (queued or not trial_limit):
                     reason = "dispatch_unavailable"
                 if reason == "exhausted" and exhaustion and cursor != exhausted_after:
                     exhaustion.mark_exhausted(s.campaign_id, cursor)

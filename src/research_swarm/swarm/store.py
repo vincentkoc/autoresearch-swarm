@@ -157,11 +157,17 @@ class SQLiteStore:
                 (project_id, _json(snapshot)),
             )
 
-    def create_campaign(self, spec: CampaignSpec) -> None:
-        self.register_panel_campaign(spec, None)
+    def create_campaign(self, spec: CampaignSpec, *, allow_budget_extension: bool = False) -> None:
+        self.register_panel_campaign(spec, None, allow_budget_extension=allow_budget_extension)
 
-    def register_panel_campaign(self, spec: CampaignSpec, policy: object | None) -> str | None:
-        if spec.max_hours is not None and (not math.isfinite(spec.max_hours) or spec.max_hours < 0):
+    def register_panel_campaign(
+        self, spec: CampaignSpec, policy: object | None, *, allow_budget_extension: bool = False
+    ) -> str | None:
+        if spec.max_hours is not None and (
+            isinstance(spec.max_hours, bool)
+            or not math.isfinite(spec.max_hours)
+            or spec.max_hours < 0
+        ):
             raise ValueError("max_hours must be finite and non-negative")
         requested = asdict(spec)
         encoded = _json({**requested, "price_schema": 1})
@@ -169,7 +175,11 @@ class SQLiteStore:
             rate = requested[key]
             if rate is not None and rate < 0:
                 raise ValueError(f"{key} must be non-negative")
-        if min(spec.max_trials, spec.max_workers, spec.max_attempts) < 1:
+        if spec.max_trials is not None and (
+            type(spec.max_trials) is not int or spec.max_trials < 1
+        ):
+            raise ValueError("max_trials must be a positive integer or null")
+        if min(spec.max_workers, spec.max_attempts) < 1:
             raise ValueError("Trial, worker and attempt limits must be positive")
         if spec.max_cost is not None:
             _cost(spec.max_cost)
@@ -204,8 +214,17 @@ class SQLiteStore:
                     ):
                         # Compare the rest of the spec using the original JSON spelling.
                         requested[key] = saved.get(key)
-                if _json(asdict(CampaignSpec(**saved))) != _json(requested):
+                original = asdict(CampaignSpec(**saved))
+                if allow_budget_extension:
+                    for key in ("max_trials", "max_hours"):
+                        old, new = original[key], requested[key]
+                        if new is not None and (old is None or new < old):
+                            raise ValueError(f"Cannot decrease {key} when extending a campaign")
+                        original[key] = new
+                if _json(original) != _json(requested):
                     raise ValueError(f"Campaign {spec.campaign_id} already has a different spec")
+                if allow_budget_extension:
+                    self._extend_budget(db, spec)
             if policy is None:
                 return None
             stored_spec, expected, selected = db.execute(
@@ -229,7 +248,19 @@ class SQLiteStore:
                 ).fetchone()
             ):
                 prior = "started"
-            digest = hashlib.sha256(stored_spec.encode()).hexdigest()
+            # A bound panel study must keep the original digest, including legacy
+            # JSON formatting. Never allow an extension to rebind the study.
+            first_extension = db.execute(
+                "SELECT json_extract(payload,'$.bound_spec_digest') FROM swarm_events "
+                "WHERE campaign_id=? AND kind='budget_extended' "
+                "AND json_extract(payload,'$.bound_spec_digest') IS NOT NULL ORDER BY id LIMIT 1",
+                (spec.campaign_id,),
+            ).fetchone()
+            digest = (
+                first_extension[0]
+                if first_extension
+                else hashlib.sha256(stored_spec.encode()).hexdigest()
+            )
             identity = bind(spec.campaign_id, digest, expected, prior)
             if not isinstance(identity, str) or not identity or expected not in (None, identity):
                 raise ValueError("Campaign panel study identity changed")
@@ -239,6 +270,32 @@ class SQLiteStore:
                     (identity, spec.campaign_id),
                 )
             return identity
+
+    @staticmethod
+    def _extend_budget(db: sqlite3.Connection, spec: CampaignSpec) -> None:
+        # Change only the two limits; preserve legacy fields, prices and creation time.
+        raw, binding = db.execute(
+            "SELECT spec, panel_binding FROM swarm_campaigns WHERE campaign_id=?",
+            (spec.campaign_id,),
+        ).fetchone()
+        stored = json.loads(raw)
+        after = {"max_trials": spec.max_trials, "max_hours": spec.max_hours}
+        if all(stored.get(key) == value for key, value in after.items()):
+            return
+        event: dict[str, Any] = {
+            "before": {key: stored.get(key) for key in after},
+            "after": after,
+        }
+        if binding is not None:
+            event["bound_spec_digest"] = hashlib.sha256(raw.encode()).hexdigest()
+        db.execute(
+            "UPDATE swarm_campaigns SET spec=? WHERE campaign_id=?",
+            (_json({**stored, **after}), spec.campaign_id),
+        )
+        db.execute(
+            "INSERT INTO swarm_events(campaign_id,kind,at,payload) VALUES(?,'budget_extended',?,?)",
+            (spec.campaign_id, time.time(), _json(event)),
+        )
 
     def record_panel_outcome(
         self, campaign_id: str, binding: str, outcome: object, *, comparison: str | None = None
@@ -435,11 +492,12 @@ class SQLiteStore:
                 raise ValueError(f"Conflicting trial {trial.trial_id}")
             return False
         spec = _spec(db, trial.campaign_id)
-        count = db.execute(
-            "SELECT count(*) FROM swarm_trials WHERE campaign_id=?", (trial.campaign_id,)
-        ).fetchone()[0]
-        if count >= spec["max_trials"]:
-            raise ValueError("Trial budget exhausted")
+        if spec["max_trials"] is not None:
+            count = db.execute(
+                "SELECT count(*) FROM swarm_trials WHERE campaign_id=?", (trial.campaign_id,)
+            ).fetchone()[0]
+            if count >= spec["max_trials"]:
+                raise ValueError("Trial budget exhausted")
         full_work = spec.get("full_fidelity_work")
         if full_work is not None:
             rungs = db.execute(

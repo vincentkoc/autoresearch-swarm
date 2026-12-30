@@ -35,10 +35,12 @@ from research_swarm.service.artifacts import (
     stream_artifact,
 )
 from research_swarm.service.config import (
+    DEFAULT_MAX_HOURS,
     REMOTE_EXECUTION_OPTION,
     ProjectProfile,
     ServiceConfig,
     TokenVerifier,
+    resolve_campaign_cap,
     validate_campaign_id,
     validate_identifier,
 )
@@ -95,6 +97,29 @@ class CandidateInput(BaseModel):
         return value
 
 
+class CampaignExtensionRequest(BaseModel):
+    """Absolute replacement ceilings. Omitted and null fields do not remove a cap."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    max_trials: int | None = Field(default=None, ge=1, le=100_000)
+    max_hours: float | None = Field(default=None, gt=0)
+    unlimited_trials: bool = False
+    unlimited_hours: bool = False
+
+    def changes(self) -> dict[str, int | float | None]:
+        result: dict[str, int | float | None] = {}
+        for key, value, unlimited in (
+            ("max_trials", self.max_trials, self.unlimited_trials),
+            ("max_hours", self.max_hours, self.unlimited_hours),
+        ):
+            if unlimited and value is not None:
+                raise ValueError(f"Cannot set and remove {key} together")
+            if unlimited or value is not None:
+                result[key] = value
+        return result
+
+
 class CampaignCreateRequest(BaseModel):
     """Client request to create a campaign inside a server-registered project.
 
@@ -118,6 +143,9 @@ class CampaignCreateRequest(BaseModel):
     max_workers: StrictInt | None = Field(default=None, ge=1)
     max_attempts: StrictInt | None = Field(default=None, ge=1)
     max_hours: FiniteFloat | None = Field(default=None, gt=0)
+    # Keep the legacy idempotency digest when neither opt-in is requested.
+    unlimited_trials: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    unlimited_hours: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     max_cost: FiniteFloat | None = Field(default=None, ge=0)
     trial_timeout_seconds: FiniteFloat | None = Field(default=None, gt=0)
     top_k: StrictInt = Field(default=1, ge=1, le=100)
@@ -167,10 +195,12 @@ def _build_campaign_spec(
     if not math.isfinite(body.fidelity) or body.fidelity <= 0:
         raise ValueError("fidelity must be positive and finite")
 
-    max_trials = (
-        body.max_trials
-        if body.max_trials is not None
-        else min(runner.max_trials, project.max_trials_limit)
+    max_trials = resolve_campaign_cap(
+        "trials",
+        body.max_trials,
+        unlimited=body.unlimited_trials,
+        default=runner.max_trials,
+        limit=project.max_trials_limit,
     )
     max_workers = (
         body.max_workers
@@ -182,14 +212,13 @@ def _build_campaign_spec(
         if body.max_attempts is not None
         else min(runner.max_attempts, project.max_attempts_limit)
     )
-    max_hours = (
-        body.max_hours
-        if body.max_hours is not None
-        else (
-            project.max_hours_limit
-            if runner.max_hours is None
-            else min(runner.max_hours, project.max_hours_limit)
-        )
+    max_hours = resolve_campaign_cap(
+        "hours",
+        body.max_hours,
+        unlimited=body.unlimited_hours,
+        # A null runner default defers to project policy, not an implicit opt-in.
+        default=runner.max_hours or project.max_hours_limit or DEFAULT_MAX_HOURS,
+        limit=project.max_hours_limit,
     )
     max_cost = body.max_cost if body.max_cost is not None else runner.max_cost
     trial_timeout = (
@@ -198,10 +227,6 @@ def _build_campaign_spec(
         else min(runner.trial_timeout_seconds, project.max_trial_timeout_seconds)
     )
 
-    if max_trials > project.max_trials_limit:
-        raise ValueError(
-            f"max_trials {max_trials} exceeds project limit {project.max_trials_limit}"
-        )
     if max_workers > project.max_workers_limit:
         raise ValueError(
             f"max_workers {max_workers} exceeds project limit {project.max_workers_limit}"
@@ -210,8 +235,6 @@ def _build_campaign_spec(
         raise ValueError(
             f"max_attempts {max_attempts} exceeds project limit {project.max_attempts_limit}"
         )
-    if max_hours is not None and max_hours > project.max_hours_limit:
-        raise ValueError(f"max_hours {max_hours} exceeds project limit {project.max_hours_limit}")
     if project.max_cost_limit is not None:
         if max_cost is None:
             max_cost = project.max_cost_limit
@@ -617,6 +640,21 @@ def service_app(
         validate_campaign_id(campaign_id)
         record = registry.request_start(project.project_id, campaign_id)
         owned_supervisor.notify()
+        return public_campaign_view(record)
+
+    @app.post("/v1/projects/{project_id}/campaigns/{campaign_id}/extend", dependencies=protected)
+    def extend_campaign(
+        campaign_id: str, request: Request, body: CampaignExtensionRequest
+    ) -> dict[str, Any]:
+        project = project_for(request)
+        validate_campaign_id(campaign_id)
+        record = registry.request_extension(
+            project.project_id,
+            campaign_id,
+            changes=body.changes(),
+            max_trials_limit=project.max_trials_limit,
+            max_hours_limit=project.max_hours_limit,
+        )
         return public_campaign_view(record)
 
     @app.post("/v1/projects/{project_id}/campaigns/{campaign_id}/resume", dependencies=protected)

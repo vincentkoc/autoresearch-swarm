@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Run campaigns by elapsed time alone or without trial and time ceilings. Service
+  projects must opt into each uncapped dimension; existing defaults still apply.
+  Raise ceilings on the same queue with `research run --extend` or stage a
+  service extension before resuming a paused or budget-limited campaign. Trial
+  IDs, attempts, cost accounting and the original clock stay intact.
+
 ## 0.3.0 - 2026-12-29
 
 - Replace the Trials & diffs browser, compare section and captured table with one

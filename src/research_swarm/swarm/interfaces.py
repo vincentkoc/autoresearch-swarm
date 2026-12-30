@@ -106,7 +106,7 @@ class CampaignSpec:
     metric: str
     direction: Direction
     command: tuple[str, ...]
-    max_trials: int
+    max_trials: int | None
     max_workers: int
     project_id: str = "local"
     task_dir: str = "."
@@ -338,7 +338,9 @@ class WorkerQueue(Protocol):
 
 
 class Store(WorkerQueue, Protocol):
-    def create_campaign(self, spec: CampaignSpec) -> None: ...
+    def create_campaign(
+        self, spec: CampaignSpec, *, allow_budget_extension: bool = False
+    ) -> None: ...
 
     def deadline(self, campaign_id: str) -> float | None:
         """Return the UTC timestamp at which the campaign stops admitting attempts."""

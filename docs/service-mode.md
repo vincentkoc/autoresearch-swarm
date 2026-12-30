@@ -16,7 +16,7 @@ Standalone local execution (`research run`, `research swarm run`, `research serv
 
 **Subprocess separation is NOT an OS sandbox.** A runner profile executes server-approved commands under the service account's operating-system privileges. Use a dedicated low-privilege OS user, private state directories (`0700`), strict network/firewall controls, and container/VM isolation when running untrusted workloads.
 
-- **Server-registered profiles only**: Clients select a registered `runner_id` within an authorized `project_id`, a pinned revision, objective, candidates/search space, and bounded budgets. Arbitrary `command`, `task_dir`, `backend`, `worker`, `proposer`, and `options` fields are rejected (`422`).
+- **Server-registered profiles only**: Clients select a registered `runner_id` within an authorized `project_id`, a pinned revision, objective, candidates/search space, and project-approved budgets. Arbitrary `command`, `task_dir`, `backend`, `worker`, `proposer`, and `options` fields are rejected (`422`).
 - **Environment stripping**: Child runners receive a minimal environment (`PATH`, scoped `HOME`/`TMPDIR`, locale, `PYTHONPATH`/`VIRTUAL_ENV` if set) plus keys explicitly listed in `runner.env_allowlist`. Secret loaders (`LD_PRELOAD`, `PYTHONPATH`, `SWARM_*`, etc.) cannot be allowlisted.
 - **No global reads or secret leakage**: `GET /healthz` returns only `{"status":"alive","mode":"service"}`. Global `/v1/campaigns` and `/v1/events` routes are disabled in service mode. Every `/v1/projects/{project_id}/...` route enforces its project's distinct owner-only bearer token file (`0600`). API responses omit host filesystem paths, token paths, raw tokens, and supervisor ownership IDs.
 - **Remote compute limits**: Existing backend factories (`LocalBackend`, `WarmBackend`, `SSHPoolBackend`, `SkyPilotBackend`) can be configured server-side in a `RunnerProfile`. Service mode does **not** implement arbitrary remote GPU provisioning, multi-node data staging, or container/cgroup sandboxing; configure dedicated hosts/environments on the server side.
@@ -37,9 +37,53 @@ Standalone local execution (`research run`, `research swarm run`, `research serv
 - Lifecycle transitions:
   - `created` -> `start` -> `running`
   - `running` -> `pause` -> `paused` (waits for graceful unwind and checkpoint flush)
+  - `paused` or `completed` due to a trial or time limit -> `extend` -> `paused`
   - `paused` or `failed` -> `resume` -> `running`
   - `created`, `running`, `paused`, or `failed` -> `cancel` -> `cancelled` (terminal; rejects `start`, `resume`, and candidate submission with `409`)
 - `GET .../artifacts` and `GET .../artifacts/{artifact_id}` serve only verified content-addressed files inside that campaign's `swarm.sqlite.files` directory with an `X-Artifact-SHA256` header (`sha256:<64-hex>`). `ResearchClient.download_campaign_artifact()` verifies the SHA-256 digest before atomically moving the file into place.
+
+### Raising trial and time limits
+
+Use `service extend` to give the same campaign more budget. Pause a running
+campaign first and check that `runtime_state` is `paused`. You can also extend
+a `completed` campaign **only** if it stopped at its trial or time limit. An
+extension leaves the campaign paused; `resume` is a separate decision.
+
+```sh
+service() {
+  research --controller https://service.example.ts.net \
+    --token-file ~/.config/research/example-project.token service "$@"
+}
+# request.yaml names campaign_id: run-1 and the approved runner and revision.
+service create example-project --file request.yaml --max-trials 20 --max-hours 2 --start
+# After the trial cap is reached, or after pausing:
+service status example-project run-1
+service extend example-project run-1 --max-trials 40 --max-hours 6
+service resume example-project run-1
+```
+
+Both numbers are **absolute ceilings**, not increments. The example permits 40
+trials total, not 60. Hours count from the original start, including pauses:
+after five hours, a six-hour limit leaves one hour. Raise at least one ceiling;
+omit any dimension you want to keep unchanged. You cannot lower a limit, reset
+the clock, or restore a finite limit after removing it.
+
+`POST /v1/projects/{project_id}/campaigns/{campaign_id}/extend` takes a JSON
+object such as `{"max_trials":40,"max_hours":6}`. The same budget fields work in
+the create request file. On create, numeric flags override the corresponding
+numeric fields in the file. Both `ResearchClient` and `AsyncResearchClient`
+accept `extend_campaign(project_id, campaign_id, request)` with this object.
+
+Project ceilings default to 100 trials and 24 hours. To permit unlimited trials
+or time, the operator must explicitly set `max_trials_limit: null` or
+`max_hours_limit: null`, respectively, under the project in the service YAML.
+This permits the choice; it does not request it. On create or extend, pass
+`--unlimited-trials` or `--unlimited-hours` (JSON: `"unlimited_trials": true`
+or `"unlimited_hours": true`). Never pair an unlimited flag with a number for
+the same dimension, including one in the create file. For example,
+`service extend example-project run-1 --unlimited-trials --max-hours 12`
+removes the trial ceiling but retains a deadline. Other stop conditions and
+project controls still apply.
 
 ## Publishing campaigns run elsewhere
 
@@ -83,7 +127,7 @@ exactly that campaign (`400` otherwise). An upload whose evidence counters are l
 than the stored copy returns `409`; otherwise the stored copy is replaced atomically.
 The campaign is listed with `desired_state` and `runtime_state` `published`, and its
 provenance records the reported `host_label`, upload time, revision and SHA-256.
-Every read route works unchanged; `start`, `pause`, `resume`, `cancel` and candidate
+Every read route works unchanged; `start`, `pause`, `extend`, `resume`, `cancel` and candidate
 submission return `409`, as does publishing over a campaign the service runs itself.
 
 The service only sees what the publishing machine reports: published results are
@@ -327,7 +371,7 @@ Bind the service to loopback (`127.0.0.1:8765`) under a dedicated service accoun
 
 Set `require_auth: false` in the service config to turn off bearer authentication.
 Every route then acts with admin scope: anyone who can reach the port can list and
-read all projects and also create, start, pause, resume and cancel campaigns and
+read all projects and also create, start, pause, extend, resume and cancel campaigns and
 submit candidates, which run approved commands and may spend model or compute budget.
 The web workbench skips sign-in and loads every project; API clients may omit the
 `Authorization` header (a presented one is ignored). Token files stay configured, so

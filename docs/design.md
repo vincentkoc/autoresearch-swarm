@@ -33,7 +33,7 @@ The path to the YAML file provides the base for its task directory.
 | `candidates`, `search_space`, `search` | Named starting recipes, finite grid dimensions, or adaptive search/ensemble configuration |
 | `verify` | Optional anti-reward-hacking static diff guards and LLM promotion auditor |
 | `seed`, `fidelity` | Default random seed and amount of work for a trial |
-| `max_trials`, `max_workers` | Total distinct trials and concurrent work |
+| `max_trials`, `max_workers` | Total distinct trials (`null` for no ceiling) and concurrent work |
 | `max_hours` | Wall-clock limit for new work, measured from campaign creation |
 | `max_attempts` | Maximum executions of each trial, including the first |
 | `trial_timeout_seconds` | Workload deadline |
@@ -130,6 +130,24 @@ reads existing trial IDs and recovers the selected trial from SQLite.
 Replaying a completed finite campaign reuses its recorded trials.
 Resuming preserves the original wall-clock deadline. After that deadline,
 the queue refuses new claims and the coordinator collects active attempts.
+
+### Extending a campaign
+
+A normal resume still checks the saved spec. An explicit extension may only
+increase `max_trials` or `max_hours`, including removing either ceiling. It
+cannot change the workload, cost ceiling, workers, revision or search strategy.
+The saved creation event remains the time origin. A 72-hour ceiling includes
+paused time; if the campaign was created four days ago, use 168 total hours to
+allow another three days. No time limit means no deadline for **new** work;
+per-attempt timeouts still apply.
+
+The service serializes extensions with pause, resume and worker claims in the
+registry. Only a fully paused campaign or one completed at its trial or time
+limit is eligible. An extension records the new absolute ceilings and leaves
+it paused. An explicit resume starts a runner which reconciles the queue with
+the registry before scheduling new work. Retrying a staged extension cannot
+add the same hours twice. The original create request stays unchanged for
+idempotency; use the status `budget` field for current ceilings.
 
 ### Search memory recovery
 

@@ -148,6 +148,7 @@ def public_campaign_view(row: dict[str, Any]) -> dict[str, Any]:
     summary = json.loads(row["summary_json"]) if row.get("summary_json") else None
     provenance = json.loads(row["provenance_json"])
     requested = json.loads(row["requested_json"])
+    spec = json.loads(row["spec_json"])
     return {
         "project_id": row["project_id"],
         "campaign_id": row["campaign_id"],
@@ -162,6 +163,7 @@ def public_campaign_view(row: dict[str, Any]) -> dict[str, Any]:
         "summary": summary,
         "provenance": provenance,
         "request": requested,
+        "budget": {key: spec.get(key) for key in ("max_trials", "max_hours")},
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "started_at": row.get("started_at"),
@@ -486,6 +488,75 @@ class ServiceRegistry:
                 (gen, now, project_id, campaign_id),
             )
             _event(db, project_id, campaign_id, "started", gen)
+            return dict(
+                db.execute(
+                    "SELECT * FROM service_campaigns WHERE project_id=? AND campaign_id=?",
+                    (project_id, campaign_id),
+                ).fetchone()
+            )
+
+    def request_extension(
+        self,
+        project_id: str,
+        campaign_id: str,
+        *,
+        changes: dict[str, int | float | None],
+        max_trials_limit: int | None,
+        max_hours_limit: float | None,
+    ) -> dict[str, Any]:
+        """Stage a larger budget for the next runner, never start one here.
+
+        The registry owns the intended spec. The runner reconciles the queue
+        on registration, including after a service restart.
+        """
+        limits = {"max_trials": max_trials_limit, "max_hours": max_hours_limit}
+        if not changes or changes.keys() - limits.keys():
+            raise ValueError("Specify a trial or hour budget to extend")
+        with _connect(self.path, write=True) as db:
+            row = db.execute(
+                "SELECT * FROM service_campaigns WHERE project_id=? AND campaign_id=?",
+                (project_id, campaign_id),
+            ).fetchone()
+            if row is None:
+                raise RegistryNotFound(f"Unknown campaign {campaign_id!r}")
+            _require_managed(row)
+            state = row["desired_state"]
+            stopped_by = {"trial_limit": "max_trials", "time_limit": "max_hours"}.get(row["reason"])
+            if (
+                row["owner_id"] is not None
+                or row["runtime_state"] != state
+                or not (state == "paused" or (state == "completed" and stopped_by))
+            ):
+                raise RegistryConflict("Pause and stop the runner or extend a budget-limited run")
+            spec = json.loads(row["spec_json"])
+            before = {key: spec.get(key) for key in limits}
+            after = {**before, **changes}
+            for key, limit in limits.items():
+                old, new = before[key], after[key]
+                if new is not None and (
+                    type(new) not in (int, float)
+                    or (key == "max_trials" and type(new) is not int)
+                    or new <= 0
+                    or not math.isfinite(new)
+                ):
+                    raise ValueError(f"Invalid {key}")
+                if limit is not None and (new is None or new > limit):
+                    raise ValueError(f"{key} exceeds project limit {limit}")
+                if new is not None and (old is None or new < old):
+                    raise RegistryConflict(f"Cannot reduce {key} on extension")
+            if state == "completed" and stopped_by and after[stopped_by] == before[stopped_by]:
+                raise RegistryConflict(f"Increase {stopped_by} to reopen this campaign")
+            if after == before:
+                return dict(row)  # replay of a successful absolute extension
+            gen = int(row["generation"]) + 1
+            spec.update(after)
+            db.execute(
+                "UPDATE service_campaigns SET desired_state='paused', runtime_state='paused', "
+                "spec_json=?, generation=?, reason='paused', finished_at=NULL, updated_at=? "
+                "WHERE project_id=? AND campaign_id=?",
+                (_spec_json(spec), gen, time.time(), project_id, campaign_id),
+            )
+            _event(db, project_id, campaign_id, "extended", gen, {"before": before, "after": after})
             return dict(
                 db.execute(
                     "SELECT * FROM service_campaigns WHERE project_id=? AND campaign_id=?",
