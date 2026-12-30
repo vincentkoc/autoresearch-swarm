@@ -1,0 +1,1 @@
+try{const t=(JSON.parse(localStorage.getItem('swarm-workbench-prefs')||'{}')||{}).theme;if(['mono','night','ink'].includes(t)){document.body.classList.remove('overprint-pop');document.body.classList.add('overprint-'+t);}}catch{}
