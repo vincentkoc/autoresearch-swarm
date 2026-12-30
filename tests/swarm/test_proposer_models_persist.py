@@ -5,13 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from research_swarm.swarm.spec import CampaignSpec
-from research_swarm.swarm.store import TrialQueue
+from research_swarm.swarm.store import SQLiteStore
 
 
 def _make_spec(campaign_id: str = "pm-persist") -> CampaignSpec:
     return CampaignSpec(
         campaign_id=campaign_id,
-        command=["python3", "-c", "print('score=1')"],
+        command=("python3", "-c", "print('score=1')"),
         metric="score",
         direction="maximize",
         max_trials=10,
@@ -23,8 +23,8 @@ def test_proposer_models_persist_and_aggregate_across_reopens(tmp_path: Path) ->
     db = tmp_path / "swarm.sqlite"
     spec = _make_spec()
 
-    q1 = TrialQueue(db)
-    q1.register_campaign(spec)
+    q1 = SQLiteStore(db)
+    q1.create_campaign(spec)
     # Legacy event without models field must remain readable and safe.
     q1.record_proposer_usage(
         spec.campaign_id,
@@ -62,7 +62,7 @@ def test_proposer_models_persist_and_aggregate_across_reopens(tmp_path: Path) ->
     )
 
     # Simulate a fresh process opening the same SQLite database.
-    q2 = TrialQueue(db)
+    q2 = SQLiteStore(db)
     q2.record_proposer_usage(
         spec.campaign_id,
         requests=4,
@@ -119,6 +119,6 @@ def test_proposer_models_persist_and_aggregate_across_reopens(tmp_path: Path) ->
 def test_proposer_models_empty_when_absent(tmp_path: Path) -> None:
     db = tmp_path / "swarm.sqlite"
     spec = _make_spec("pm-empty")
-    q = TrialQueue(db)
-    q.register_campaign(spec)
+    q = SQLiteStore(db)
+    q.create_campaign(spec)
     assert q.proposer_models(spec.campaign_id) == {}
