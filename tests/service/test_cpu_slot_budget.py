@@ -12,15 +12,19 @@ from research_swarm.service.registry import ServiceRegistry
 
 def _create_campaign(reg: ServiceRegistry, tmp_path: Path, pid: str, cid: str, rid: str) -> None:
     db = tmp_path / f"{pid}-{cid}.sqlite"
-    reg.create_campaign(
+    reg.create(
         project_id=pid,
         campaign_id=cid,
+        idempotency_key=None,
+        request_digest=f"{pid}-{cid}",
         runner_id=rid,
-        request_digest="a" * 64,
-        request_json="{}",
-        spec_json="{}",
-        campaign_db=db,
         start=True,
+        campaign_db=db,
+        staged_dir=tmp_path,
+        workspace_dir=tmp_path,
+        provenance={"resolved_revision": "0" * 40},
+        spec_dict={},
+        requested={},
     )
 
 
