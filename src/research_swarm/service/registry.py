@@ -765,22 +765,27 @@ class ServiceRegistry:
         global_max: int,
         project_limits: dict[str, int],
         lease_seconds: float,
+        max_cpu_slots: int | None = None,
+        runner_cpu_slots: dict[str, int] | None = None,
     ) -> tuple[dict[str, Any], int] | None:
         """Atomically claim one eligible running campaign respecting global/project caps."""
         now = time.time()
         with _connect(self.path, write=True) as db:
             active_rows = db.execute(
-                "SELECT project_id, owner_id FROM service_campaigns "
+                "SELECT project_id, runner_id, owner_id FROM service_campaigns "
                 "WHERE owner_id IS NOT NULL AND lease_expires_at > ? "
                 "AND runtime_state IN ('starting', 'running', 'stopping')",
                 (now,),
             ).fetchall()
             if len(active_rows) >= global_max:
                 return None
+            slot_map = runner_cpu_slots or {}
             per_project: dict[str, int] = {}
+            used_slots = 0
             for active in active_rows:
                 pid = str(active["project_id"])
                 per_project[pid] = per_project.get(pid, 0) + 1
+                used_slots += slot_map.get(str(active["runner_id"]), 1)
 
             candidates = db.execute(
                 "SELECT * FROM service_campaigns WHERE desired_state='running' "
@@ -793,6 +798,10 @@ class ServiceRegistry:
                 cap = project_limits.get(pid, 0)
                 if cap <= 0 or per_project.get(pid, 0) >= cap:
                     continue
+                if max_cpu_slots is not None:
+                    need = slot_map.get(str(candidate["runner_id"]), 1)
+                    if need > 0 and used_slots + need > max_cpu_slots:
+                        continue
                 cid = str(candidate["campaign_id"])
                 was_recovered = candidate["owner_id"] is not None
                 gen = int(candidate["generation"]) + 1
