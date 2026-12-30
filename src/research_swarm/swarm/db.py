@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from research_swarm.swarm.store_backend import StoreOptions
 
@@ -187,6 +187,48 @@ def read_proposer_usage(db: sqlite3.Connection, campaign_id: str) -> dict[str, i
         "output_tokens": output_tokens,
         "cost": float(cost),
     }
+
+
+def read_proposer_models(db: sqlite3.Connection, campaign_id: str) -> dict[str, dict[str, Any]]:
+    """Aggregate per-model proposer usage across all persisted proposer_usage events."""
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(swarm_events)")}
+    if "proposer_usage" not in columns:
+        return {}
+    rows = db.execute(
+        "SELECT proposer_usage FROM swarm_events "
+        "WHERE campaign_id=? AND kind='proposer_usage' AND proposer_usage IS NOT NULL "
+        "ORDER BY id",
+        (campaign_id,),
+    ).fetchall()
+    totals: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        data = json.loads(row[0])
+        models = data.get("models")
+        if not isinstance(models, dict):
+            continue
+        for label, item in models.items():
+            if not isinstance(item, dict):
+                continue
+            entry = totals.get(label)
+            if entry is None:
+                entry = {
+                    "provider": item.get("provider"),
+                    "model": item.get("model"),
+                    "reasoning": item.get("reasoning"),
+                    "priority": item.get("priority", "default"),
+                    "requests": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                }
+                totals[label] = entry
+            else:
+                for meta in ("provider", "model", "reasoning", "priority"):
+                    if item.get(meta) is not None:
+                        entry[meta] = item[meta]
+            entry["requests"] += int(item.get("requests", 0))
+            entry["input_tokens"] += int(item.get("input_tokens", 0))
+            entry["output_tokens"] += int(item.get("output_tokens", 0))
+    return totals
 
 
 def retry_busy(operation: Callable[[], _T], *, attempts: int = 5) -> _T:

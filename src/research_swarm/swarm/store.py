@@ -21,7 +21,12 @@ from pydantic import TypeAdapter
 
 from research_swarm.swarm.db import QUEUE_SCHEMA as _SCHEMA  # noqa: F401
 from research_swarm.swarm.db import LegacyDatabaseError as LegacyDatabaseError
-from research_swarm.swarm.db import connection, proposer_usage_totals, read_proposer_usage
+from research_swarm.swarm.db import (
+    connection,
+    proposer_usage_totals,
+    read_proposer_models,
+    read_proposer_usage,
+)
 from research_swarm.swarm.events import event_payloads, search_checkpoint
 from research_swarm.swarm.interfaces import Attempt, CampaignSpec, Candidate, Result, Trial
 from research_swarm.swarm.panels import Calibration, Decision
@@ -445,6 +450,7 @@ class SQLiteStore:
         input_tokens: int,
         output_tokens: int,
         cost: float = 0.0,
+        models: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Persist one incremental LLM proposer usage record for a campaign."""
         req = _nonnegative_int(requests, "requests")
@@ -455,14 +461,34 @@ class SQLiteStore:
             _spec(db, campaign_id)
             if not (req or in_tok or out_tok or charge):
                 return
-            payload = _json(
-                {
-                    "requests": req,
-                    "input_tokens": in_tok,
-                    "output_tokens": out_tok,
-                    "cost": charge,
-                }
-            )
+            record: dict[str, Any] = {
+                "requests": req,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cost": charge,
+            }
+            if models:
+                normalized: dict[str, dict[str, Any]] = {}
+                for label, item in models.items():
+                    m_req = _nonnegative_int(int(item.get("requests", 0)), "model.requests")
+                    m_in = _nonnegative_int(int(item.get("input_tokens", 0)), "model.input_tokens")
+                    m_out = _nonnegative_int(
+                        int(item.get("output_tokens", 0)), "model.output_tokens"
+                    )
+                    if not (m_req or m_in or m_out):
+                        continue
+                    normalized[str(label)] = {
+                        "provider": item.get("provider"),
+                        "model": item.get("model"),
+                        "reasoning": item.get("reasoning"),
+                        "priority": item.get("priority", "default"),
+                        "requests": m_req,
+                        "input_tokens": m_in,
+                        "output_tokens": m_out,
+                    }
+                if normalized:
+                    record["models"] = normalized
+            payload = _json(record)
             db.execute(
                 "INSERT INTO swarm_events(campaign_id,kind,at,proposer_usage) "
                 "VALUES(?, 'proposer_usage', ?, ?)",
@@ -473,6 +499,11 @@ class SQLiteStore:
         """Return cumulative persisted LLM proposer usage and cost for a campaign."""
         with connection(self.path, options=self.options) as db:
             return read_proposer_usage(db, campaign_id)
+
+    def proposer_models(self, campaign_id: str) -> dict[str, dict[str, Any]]:
+        """Return cumulative persisted per-model LLM proposer usage for a campaign."""
+        with connection(self.path, options=self.options) as db:
+            return read_proposer_models(db, campaign_id)
 
     def spent_cost(self, campaign_id: str) -> float:
         """Return cumulative attempt charges (including active reserves) plus proposer cost."""
