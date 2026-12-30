@@ -139,6 +139,8 @@ class RunnerProfile(BaseModel):
     search: dict[str, Any] = Field(default_factory=dict)
     verify: dict[str, Any] = Field(default_factory=dict)
     max_workers: StrictInt = Field(default=1, ge=1, le=256)
+    # Host CPU slots reserved while this runner executes locally; remote runners use 0.
+    cpu_slots: StrictInt = Field(default=1, ge=1, le=1024)
     max_trials: StrictInt = Field(default=100, ge=1, le=100_000)
     trial_timeout_seconds: FiniteFloat = Field(default=300.0, gt=0)
     proposal_timeout_seconds: FiniteFloat = Field(default=10.0, gt=0)
@@ -379,6 +381,8 @@ class ServiceConfig(BaseModel):
     host: str = "127.0.0.1"
     port: StrictInt = Field(default=8765, ge=1, le=65535)
     max_active_campaigns: StrictInt = Field(default=4, ge=1, le=256)
+    # Optional global host CPU-slot ceiling across active local campaigns (None disables).
+    max_cpu_slots: StrictInt | None = Field(default=None, ge=1, le=4096)
     poll_interval_seconds: FiniteFloat = Field(default=0.25, gt=0)
     shutdown_grace_seconds: FiniteFloat = Field(default=5.0, gt=0, le=300.0)
     lease_seconds: FiniteFloat = Field(default=30.0, gt=1.0, le=3600.0)
@@ -415,6 +419,13 @@ class ServiceConfig(BaseModel):
         return value
 
     def model_post_init(self, __context: Any) -> None:
+        if self.max_cpu_slots is not None:
+            for runner in self.runners.values():
+                if runner.execution == "local" and runner.cpu_slots > self.max_cpu_slots:
+                    raise ValueError(
+                        f"Runner {runner.runner_id!r} requires {runner.cpu_slots} cpu_slots, "
+                        f"exceeding service max_cpu_slots {self.max_cpu_slots}"
+                    )
         for project in self.projects.values():
             for runner_id in project.allowed_runners:
                 if runner_id not in self.runners:

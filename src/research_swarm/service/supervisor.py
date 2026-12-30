@@ -98,6 +98,10 @@ class CampaignSupervisor:
         self._stop_event = asyncio.Event()
         self._wakeup = asyncio.Event()
         self._shutting_down = False
+        self._runner_cpu_slots = {
+            rid: (0 if runner.execution == "remote" else runner.cpu_slots)
+            for rid, runner in config.runners.items()
+        }
         self._project_limits = {
             pid: project.max_active_campaigns for pid, project in config.projects.items()
         }
@@ -173,6 +177,8 @@ class CampaignSupervisor:
                 global_max=self.config.max_active_campaigns,
                 project_limits=self._project_limits,
                 lease_seconds=self.config.lease_seconds,
+                max_cpu_slots=self.config.max_cpu_slots,
+                runner_cpu_slots=self._runner_cpu_slots,
             )
             if claimed is None:
                 break
