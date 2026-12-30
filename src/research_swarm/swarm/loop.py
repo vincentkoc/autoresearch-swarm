@@ -181,7 +181,7 @@ class RunSummary:
     selected: Ranked | None
     top: tuple[Ranked, ...]
     proposer_usage: dict[str, int] | None = None
-    # Usage and effective reasoning/priority per model label for this process run.
+    # Cumulative usage and effective reasoning/priority per model label.
     proposer_models: dict[str, dict[str, Any]] | None = None
 
 
@@ -715,6 +715,7 @@ class SwarmLoop:
         read_usage = getattr(proposer, "proposer_usage", None)
         record_proposer_usage = getattr(self.store, "record_proposer_usage", None)
         read_store_usage = getattr(self.store, "proposer_usage", None)
+        read_store_models = getattr(self.store, "proposer_models", None)
         read_spent_cost = getattr(self.store, "spent_cost", None)
         read_model_priced = getattr(proposer, "proposer_priced", None)
         read_model_usage = getattr(proposer, "proposer_usage_by_model", None)
@@ -737,7 +738,22 @@ class SwarmLoop:
                 float(raw.get("cost", 0.0)),
             )
 
+        def _read_model_map() -> dict[str, dict[str, Any]]:
+            if not callable(read_model_usage):
+                return {}
+            raw = read_model_usage()
+            return raw if isinstance(raw, dict) else {}
+
         prev_counts = _read_proposer_counts() or (0, 0, 0, 0, 0, 0.0)
+        prev_models: dict[str, tuple[int, int, int]] = {
+            str(label): (
+                int(item.get("requests", 0)),
+                int(item.get("input_tokens", 0)),
+                int(item.get("output_tokens", 0)),
+            )
+            for label, item in _read_model_map().items()
+            if isinstance(item, dict)
+        }
 
         def _flush_proposer_usage() -> None:
             nonlocal prev_counts
@@ -753,13 +769,46 @@ class SwarmLoop:
                 return
             # Model-priced tokens carry their own cost; campaign rates price the rest.
             campaign_cost = _price(s, 0.0, max(0, d_in - d_priced_in), max(0, d_out - d_priced_out))
-            record_proposer_usage(
-                s.campaign_id,
-                requests=d_req,
-                input_tokens=d_in,
-                output_tokens=d_out,
-                cost=campaign_cost + d_model_cost,
-            )
+            current_models = _read_model_map()
+            model_deltas: dict[str, dict[str, Any]] = {}
+            for label, item in current_models.items():
+                if not isinstance(item, dict):
+                    continue
+                cur_m = (
+                    int(item.get("requests", 0)),
+                    int(item.get("input_tokens", 0)),
+                    int(item.get("output_tokens", 0)),
+                )
+                old_m = prev_models.get(str(label), (0, 0, 0))
+                dm_req, dm_in, dm_out = (max(0, c - p) for c, p in zip(cur_m, old_m, strict=True))
+                prev_models[str(label)] = cur_m
+                if dm_req or dm_in or dm_out:
+                    model_deltas[str(label)] = {
+                        "provider": item.get("provider"),
+                        "model": item.get("model"),
+                        "reasoning": item.get("reasoning"),
+                        "priority": item.get("priority", "default"),
+                        "requests": dm_req,
+                        "input_tokens": dm_in,
+                        "output_tokens": dm_out,
+                    }
+            if model_deltas:
+                record_proposer_usage(
+                    s.campaign_id,
+                    requests=d_req,
+                    input_tokens=d_in,
+                    output_tokens=d_out,
+                    cost=campaign_cost + d_model_cost,
+                    models=model_deltas,
+                )
+            else:
+                record_proposer_usage(
+                    s.campaign_id,
+                    requests=d_req,
+                    input_tokens=d_in,
+                    output_tokens=d_out,
+                    cost=campaign_cost + d_model_cost,
+                )
 
         def _cost_exhausted() -> bool:
             if s.max_cost is None or not callable(read_spent_cost):
@@ -965,5 +1014,7 @@ class SwarmLoop:
             self.incumbent,
             tuple(self.population.top()),
             self._collect_proposer_usage(read_usage, read_store_usage),
-            (read_model_usage() or None) if callable(read_model_usage) else None,
+            (read_store_models(self.spec.campaign_id) or None)
+            if callable(read_store_models)
+            else ((read_model_usage() or None) if callable(read_model_usage) else None),
         )
